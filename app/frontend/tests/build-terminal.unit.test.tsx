@@ -53,6 +53,8 @@ describe('BuildTerminal', () => {
     await userEvent.click(screen.getByRole('button', { name: /构建终端/ }));
 
     expect(screen.getByText(/开始生成计划/)).toBeInTheDocument();
+    // 开关关闭时后端不下发 agent_label，阶段行文案必须与旧版逐字一致。
+    expect(screen.getByText('▸ 计划：开始生成计划')).toBeInTheDocument();
     expect(screen.getByText(/120 ms/)).toBeInTheDocument();
     expect(screen.getByText(/token 320/)).toBeInTheDocument();
     expect(screen.getByText(/index\.html · 2\.0 KB/)).toBeInTheDocument();

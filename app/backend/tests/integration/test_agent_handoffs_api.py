@@ -129,6 +129,18 @@ async def test_overdue_approval_is_archived_without_blocking(client, monkeypatch
     assert plan_row["status"] == "expired"
     assert plan_row["error_code"] == "AGENT_APPROVAL_EXPIRED"
 
+    # 幂等：再次进入生成阶段时，已归档记录不会被重复更新（updated_at 保持不变）。
+    archived_at = plan_row["updated_at"]
+    again = await client.post(
+        f"{API}/projects/{project_id}/outline",
+        json={"requirement": REQ, "plan_summary": _plan_request_text(fixture["plan"])},
+    )
+    assert again.status_code == 200, again.text
+    again_row = next(row for row in await _handoffs(client, project_id) if row["stage"] == "plan")
+    assert again_row["status"] == "expired"
+    assert again_row["error_code"] == "AGENT_APPROVAL_EXPIRED"
+    assert again_row["updated_at"] == archived_at
+
 
 async def test_failed_stage_records_error_code_and_rethrows(client, monkeypatch):
     """③ 失败：provider 失败仍写 failed 记录（统一错误码 + 耗时），接口返回 502。"""

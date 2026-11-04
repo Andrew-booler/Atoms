@@ -9,7 +9,6 @@
 """
 
 import httpx
-import pytest
 from openai import RateLimitError
 
 from schemas.aihub import ChatMessage, GenTxtRequest
@@ -162,7 +161,7 @@ async def test_studio_gentxt_uses_profile_bound_provider(monkeypatch):
         def __init__(self, providers=None, client_factory=None):
             captured.extend(providers or [])
 
-        async def gentxt(self, request):
+        async def gentxt(self, request, timeout=None):
             from types import SimpleNamespace
 
             return SimpleNamespace(content="ok", usage=None)
@@ -175,7 +174,9 @@ async def test_studio_gentxt_uses_profile_bound_provider(monkeypatch):
         ("quality", "ark", "deepseek-v4-1-flash-economy-261017"),
     ):
         captured.clear()
-        await studio_ai._gentxt("s", "你好", profile=profile, max_completion_tokens=32)
+        await studio_ai._gentxt(
+            "s", "你好", stage="plan", profile=profile, max_completion_tokens=32
+        )
         assert captured[0].name == provider
         assert captured[0].model == model
         # 其余家保持各自模型，档位模型名只出现在首家。
@@ -190,12 +191,14 @@ async def test_studio_gentxt_profile_unknown_uses_default_provider(monkeypatch):
         def __init__(self, providers=None, client_factory=None):
             captured["providers"] = providers or []
 
-        async def gentxt(self, request):
+        async def gentxt(self, request, timeout=None):
             from types import SimpleNamespace
 
             return SimpleNamespace(content="ok", usage=None)
 
     monkeypatch.setattr(studio_ai, "AIHubService", _FakeService)
-    await studio_ai._gentxt("s", "你好", profile="unknown", max_completion_tokens=32)
+    await studio_ai._gentxt(
+        "s", "你好", stage="plan", profile="unknown", max_completion_tokens=32
+    )
     assert captured["providers"][0].name == "aliyun"
     assert captured["providers"][0].model == "qwen3.8-flash"
