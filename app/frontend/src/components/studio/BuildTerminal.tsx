@@ -35,8 +35,11 @@ function EventRow({ event }: { event: BuildEvent }) {
   const duration = formatDuration(data.duration_ms);
 
   switch (event.type) {
-    case 'stage_started':
-      return <p>▸ {stage}：{event.message}</p>;
+    case 'stage_started': {
+      // 多 Agent 开关打开时后端才下发角色字段；关闭时渲染结果与既有终端一致。
+      const role = typeof data.agent_label === 'string' && data.agent_label ? data.agent_label : null;
+      return <p>▸ {stage}{role ? ` · ${role}` : ''}：{event.message}</p>;
+    }
     case 'stage_finished':
       return (
         <p>

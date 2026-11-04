@@ -92,6 +92,30 @@ describe('BuildTerminal', () => {
     expect(screen.getByText('构建失败')).toBeInTheDocument();
   });
 
+  it('多 Agent 开启时阶段行显示角色，未下发角色时保持原样', async () => {
+    render(
+      <BuildTerminal
+        events={[
+          {
+            seq: 1,
+            type: 'stage_started',
+            stage: 'plan',
+            message: '开始生成计划',
+            data: { agent_role: 'team_leader', agent_label: 'Team Leader' },
+          },
+          { seq: 2, type: 'stage_started', stage: 'outline', message: '开始生成页面结构', data: {} },
+        ]}
+        running={false}
+      />
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: /构建终端/ }));
+
+    expect(screen.getByText(/计划 · Team Leader：开始生成计划/)).toBeInTheDocument();
+    expect(screen.getByText(/结构：开始生成页面结构/)).toBeInTheDocument();
+    expect(screen.queryByText(/结构 · /)).not.toBeInTheDocument();
+  });
+
   it('连接中断时构建终端显示中文提示并标记失败', async () => {
     render(<BuildTerminal events={[]} running={false} error={STREAM_INTERRUPTED_MESSAGE} />);
 

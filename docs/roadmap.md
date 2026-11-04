@@ -445,6 +445,11 @@ Phase 17 ── 登录/会话 + 多用户数据隔离 + 越权访问控制
 - **决策点（Phase 5 启动时定）**：
   - 编排框架：LangGraph / AutoGen / 自研轻量编排器（需评估对 human-in-the-loop 和 checkpoint 的支持）。
   - 首批角色集合：建议先实现 Team Leader + Engineer 两个角色跑通交接，再逐步扩展 PM / Architect。
+- **当前实现进度（2026-11-04，Phase 5 增量）**：
+  - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
+  - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
+  - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
+  - 后续增量：PM / Data Analyst / Deep Researcher 角色、@mention 直接指派、交互卡片（Question / Plan / Version）、Reviewer 质检节点的交接记录、LangGraph 或 checkpoint 编排。
 
 ### Phase 6：工具与集成框架
 这是用户特别关注的"平台加载多种工具"的能力。参考 Atoms 的 Connector 机制和 MCP：
