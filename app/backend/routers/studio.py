@@ -50,7 +50,7 @@ from schemas.studio import (
     VersionDetail,
     VersionSummary,
 )
-from services import ai_usage, ai_usage_store, user_ai_config
+from services import agent_orchestrator, ai_usage, ai_usage_store, user_ai_config
 from services import build_events as build_log
 from services import studio_output as studio_ai
 from services.aihub import AllProvidersFailedError
@@ -581,8 +581,9 @@ async def plan(
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
+            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
             try:
-                raw_plan = await studio_ai.get_provider().plan(
+                raw_plan = await orchestrator.plan(
                     data.requirement, project_name=project_name, profile=data.profile
                 )
             except AppError:
@@ -666,8 +667,9 @@ async def outline(
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
+            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
             try:
-                raw = await studio_ai.get_provider().outline(
+                raw = await orchestrator.outline(
                     data.requirement,
                     {"summary": data.plan_summary, "steps": []},
                     profile=data.profile,
@@ -748,8 +750,9 @@ async def artifact(
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
+            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
             try:
-                artifact_html = await studio_ai.get_provider().artifact(
+                artifact_html = await orchestrator.artifact(
                     data.requirement,
                     {"summary": data.plan_summary, "steps": []},
                     data.outline.model_dump(),
