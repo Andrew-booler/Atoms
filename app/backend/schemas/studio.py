@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ModelOption(BaseModel):
@@ -238,3 +238,36 @@ class KnowledgeEntryCreate(BaseModel):
 class KnowledgeListResponse(BaseModel):
     entries: List[KnowledgeEntryOut] = []
     count: int = 0
+
+
+# ---------- Phase 12：任务队列 ----------
+class TaskEnqueueRequest(BaseModel):
+    #: plan / outline / artifact；编辑产物不进入队列（可能携带完整 HTML）。
+    kind: str = Field(pattern="^(plan|outline|artifact)$")
+    payload: Dict[str, Any] = {}
+
+
+class TaskReorderRequest(BaseModel):
+    position: int = Field(ge=0)
+
+
+class TaskQueueOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    kind: str
+    status: str
+    paused: bool = False
+    position: int = 0
+    enqueued_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    error_reason: Optional[str] = None
+    error_message: Optional[str] = None
+    result: Dict[str, Any] = {}
+
+
+class TaskQueueListResponse(BaseModel):
+    enabled: bool = False
+    tasks: List[TaskQueueOut] = []

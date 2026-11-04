@@ -110,6 +110,20 @@ async def lifespan(app: FastAPI):
     cleanup_interval = get_env_int("SANDBOX_CLEANUP_INTERVAL", default=60)
     cleanup_task = asyncio.create_task(_sandbox_cleanup_loop(cleanup_interval))
 
+    # Phase 12：任务队列默认关闭；打开时启动重启恢复与进程内调度循环。
+    from services import task_queue as task_queue_service
+
+    queue_task = None
+    if task_queue_service.is_task_queue_enabled():
+        from core.database import db_manager
+
+        try:
+            async with db_manager.session() as session:
+                await task_queue_service.recover_after_restart(session)
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不阻断启动
+            logger.warning("任务队列重启恢复失败：%s", exc, exc_info=True)
+        queue_task = asyncio.create_task(task_queue_service.worker_loop())
+
     logger.info("=== Application startup completed successfully ===")
     yield
     cleanup_task.cancel()
@@ -117,6 +131,12 @@ async def lifespan(app: FastAPI):
         await cleanup_task
     except asyncio.CancelledError:
         pass
+    if queue_task is not None:
+        queue_task.cancel()
+        try:
+            await queue_task
+        except asyncio.CancelledError:
+            pass
     if not get_env_bool("MGX_IGNORE_MODULE_INIT", default=True):
         # MODULE_SHUTDOWN_START
         await close_database()

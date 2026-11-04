@@ -22,7 +22,7 @@
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
 | 10 | 构建终端与实时反馈 | 预览区旁实时展示构建 stdout/stderr、文件创建、错误日志，让用户看到 Agent 实际在做什么。 | 5 | 约 1 周 | Phase 1 | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 5） |
 | 11 | 知识库与工作区上下文 | 工作区级持久 system prompt + 知识库（RAG）+ 文件引用，所有对话继承上下文，提升生成质量与一致性。 | 13 | 2-3 周 | Phase 4 | 已完成首期（2026-11-04：持久说明 + BM25 知识检索 + 产物摘要；无向量库，仅后端接口） |
-| 12 | 消息队列与任务编排 | Agent 工作中用户可排队后续指令，支持重排、编辑、暂停/恢复，不打断当前任务。 | 5 | 约 1 周 | Phase 5（或 Phase 4） | 方向已确认 |
+| 12 | 消息队列与任务编排 | Agent 工作中用户可排队后续指令，支持重排、编辑、暂停/恢复，不打断当前任务。 | 5 | 约 1 周 | Phase 5（或 Phase 4） | 已完成首期（2026-11-05：进程内队列 + PostgreSQL 持久化、排队/重排/暂停恢复/取消；无 Redis/Celery；重启 running→failed） |
 | 13 | 用户自选 AI API（能力扩展） | 用户/工作区级配置自己的 base_url + key + model，预设主流 OpenAI 兼容厂商；密钥加密存储、不落日志。 | 8 | 1-2 周 | Phase 4 | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 11） |
 | 14 | 动态后端 / 前后端分离（能力扩展） | 支持生成带后端逻辑的应用（Node/FastAPI），产物有 API + 状态；沙箱扩展为可运行进程 + 出站隔离。 | 21 | 3-5 周 | Phase 1（沙箱扩展） | 方向已确认 |
 | 15 | 多语言 / 多文件项目（能力扩展） | 单文件 HTML → 多文件项目 + 构建流水线（React/Vue 等），含文件树、依赖安装、构建、产物托管闭环。 | 34 | 5 周+ | Phase 1 + Phase 14 | 方向已确认 |
@@ -119,7 +119,7 @@
 | 12 | 发布与部署（公开 URL、自定义域名、回滚、自托管导出） | Phase 9 | **暂缓（连带于 Phase 8）** | Phase 8、Phase 7 | 依赖生产预览通道；Phase 8 暂缓则本项无法独立开工 |
 | 13 | 构建终端与实时反馈（stdout/stderr、文件创建、错误日志） | Phase 10 | 已完成（2026-11-04，临时提前） | Phase 1 | 只依赖沙箱与任务执行；已完成 SSE 事件流、构建终端面板与刷新回看，Phase 5 仍为下一轮首位 |
 | 14 | 知识库与工作区上下文（持久 prompt + RAG + 文件引用） | Phase 11 | Phase 4 之后，可与 Phase 5/6 并行 | Phase 4 | 已完成首期（2026-11-04）：工作区说明、知识条目 CRUD、确定性 BM25 Top-5 注入、产物摘要引用；向量库与文件解析未做 |
-| 15 | 消息队列与任务编排（排队、重排、暂停/恢复） | Phase 12 | Phase 5 稳定后 | Phase 5（或 Phase 4） | 需多 Agent/长任务才有排队价值；过早做缺少真实队列场景 |
+| 15 | 消息队列与任务编排（排队、重排、暂停/恢复） | Phase 12 | Phase 5 稳定后 | Phase 5（或 Phase 4） | 已完成首期（2026-11-05）：单实例进程内队列 + DB 持久化；重排/暂停恢复/取消、重启恢复语义与开关等价性已测试。优先级抢占、跨实例共享、前端拖拽 UI 未做 |
 | 16 | 用户自选 AI API（工作区级 base_url + key + model） | Phase 13 | 已完成（2026-11-04，临时提前） | Phase 4 | 与供应商层相邻、体量可控；已完成加密存储、掩码、连接测试、优先级与回退、设置页区块 |
 | 17 | 动态后端 / 前后端分离（Node/FastAPI 产物 + 出站隔离） | Phase 14 | Phase 7 之后或与能力扩展并行 | Phase 1（沙箱扩展） | 高风险高成本，需先有安全扫描与沙箱扩展基础 |
 | 18 | 多语言 / 多文件项目（多文件 + 构建流水线） | Phase 15 | Phase 14 之后 | Phase 1 + Phase 14 | 依赖动态后端与多文件沙箱，属长期能力 |
@@ -133,6 +133,8 @@
 **临时顺序调整（2026-11-04，P0 横切补强提前）**：本轮在 Phase 13 之后先完成 P0 横切补强（实现顺序表第 7 项，原定与 Phase 16/17 同期、已逾期），Phase 5（多 Agent）与 Phase 11（知识库 + RAG）继续顺延。理由：Phase 5/11 均为大工程，当前交付窗口无法完整完成；横切补强是安全底线、体量可控，可完整实现、测试与文档收口。该调整不改变 Phase 编号与依赖，**下一轮首位仍是 Phase 5，其次 Phase 11**。
 
 **临时顺序调整（2026-11-04，Phase 11 首期完成）**：Phase 13 之后的窗口先交付 Phase 11 的最小闭环（工作区说明 + 知识条目 + 产物摘要注入）。**决策：不引入向量库/embedding**，改用确定性 BM25 式纯函数，理由见 Phase 11「实施结果」；向量检索、文件解析与分块、前端知识库 UI 仍待后续。该调整不改变编号与依赖，**下一轮首位仍是 Phase 5，其次 Phase 11 扩展**。
+
+**临时顺序调整（2026-11-05，Phase 12 首期提前）**：Phase 11 之后继续交付 Phase 12 的最小闭环（单实例进程内队列 + DB 持久化 + 排队/重排/暂停恢复/取消 + 重启语义）。**决策：不引入 Redis/Celery/RQ/RabbitMQ**，理由见 Phase 12「实施结果」；分布式调度、跨实例共享、优先级抢占、前端拖拽 UI 留待后续。该调整不改变编号与依赖，**Phase 5 仍是路线图下一轮首位**。
 
 **P0 跨切面约定（2026-11-04）**：
 - 限流：仅覆盖生成类接口（plan/outline/artifact、artifact/edit、builds、versions/{id}/run、user/ai-config/test），已登录按 `user_id`、未登录按 IP 使用令牌桶；默认登录 10 次/分钟、未登录 20 次/分钟/IP，超限 429 `RATE_LIMITED` + `Retry-After`。健康检查、SSE 已建立连接不计入。
@@ -583,6 +585,18 @@ Phase 17 ── 登录/会话 + 多用户数据隔离 + 越权访问控制
 - Agent 工作中，用户可输入后续指令并排队，不打断当前任务。
 - 队列支持：重排、编辑、删除、暂停处理、恢复处理、立即发送。
 - 依赖：Phase 5（多 Agent 协作，队列主要在多任务场景有价值）。
+
+**实施结果（首期，2026-11-05）**：
+
+- **决策：不引入 Redis / Celery / RQ / RabbitMQ**。本机内存紧张（WSL 上限 6GB、15 小时内两次蓝屏），加中间件只会放大不稳定；队列改为**进程内调度 + PostgreSQL 持久化**，明确只支持单实例。进程内调度锁保证「检查并发 → 占用执行槽/入队」的判定串行。
+- 数据：新增 `task_queue_items`（`user_id + project_id` 隔离、`kind/status/paused/position/payload/result/error_reason`、`enqueued_at/started_at/finished_at`），迁移 `k1f2a3b4c5d6`。
+- 状态机：`queued → running → succeeded | failed`、`queued → cancelled`；终态不可再转换。非法转换统一 409 `TASK_INVALID_TRANSITION`（details 保留 `from/to`）。暂停不是状态，只是 queued 上的 `paused` 标记。
+- 调度：同项目同时最多 1 个 running；单用户并发上限 `APP_TASK_QUEUE_USER_CONCURRENCY` 默认 1。空闲时生成请求同步执行并登记为 running→succeeded/failed；项目忙或前面有未暂停排队项时入队并返回 202。worker 按 `position` 领取，跳过 paused。
+- 接口：`GET/POST /projects/{id}/tasks`、`GET /tasks/{task_id}`、`POST /tasks/{task_id}/reorder|pause|resume|cancel`；全部按 `user_id + project_id` 过滤，越权与不存在统一 404。
+- 重启语义：进程启动时把残留 running 统一标记 failed（原因 `WORKER_RESTARTED`），queued 原样保留并按原顺序继续；**不提供断点续跑**（无法恢复模型调用现场）。
+- 开关：`APP_TASK_QUEUE_ENABLED` 默认关闭；关闭时生成接口零队列查询、零写入，响应形状与同步执行路径逐字一致，并用测试断言 `admit_or_enqueue` 从未被调用。
+- 未做：分布式调度/跨实例共享队列、任务优先级抢占、执行中任务的协作式取消、队列项编辑、前端拖拽 UI、产物编辑（`artifact/edit`）入队。
+
 
 ### Phase 16：统一业务异常体系（横切加固，建议 P0 前置）
 

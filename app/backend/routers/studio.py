@@ -1,5 +1,6 @@
 """Atoms Cloud 业务接口：全部要求登录，所有查询按 user_id 隔离。"""
 import asyncio
+import functools
 import json
 import logging
 import time
@@ -7,7 +8,7 @@ import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,6 +16,7 @@ from core import error_codes
 from core.database import get_db
 from core.exceptions import (
     AppError,
+    ConflictError,
     InternalError,
     NotFoundError,
     ProviderError,
@@ -55,6 +57,10 @@ from schemas.studio import (
     ProjectDetail,
     ProjectSummary,
     RestoreRequest,
+    TaskEnqueueRequest,
+    TaskQueueListResponse,
+    TaskQueueOut,
+    TaskReorderRequest,
     ToolDescriptorOut,
     ToolRunRequest,
     ToolRunResponse,
@@ -70,6 +76,7 @@ from services import (
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
     generation_tools,
     project_context,
+    task_queue,
     tool_executor,
     user_ai_config,
 )
@@ -487,6 +494,149 @@ async def _require_build(
 
 
 
+# ---------- Phase 12：任务队列接入 ----------
+class _QueueAdmission:
+    """一次生成请求的队列判定结果。
+
+    - queued_task 非 None：请求已被排队，调用方立即返回 202；
+    - inline_task_id 非 None：请求占用执行槽并同步执行，收尾时更新任务状态；
+    - 两者均为 None：开关关闭或由 worker 执行，不触碰队列。
+    """
+
+    __slots__ = ("queued_task", "inline_task_id")
+
+    def __init__(
+        self,
+        *,
+        queued_task: Optional[Any] = None,
+        inline_task_id: Optional[int] = None,
+    ):
+        self.queued_task = queued_task
+        self.inline_task_id = inline_task_id
+
+
+def _require_queue_enabled() -> None:
+    if not task_queue.is_task_queue_enabled():
+        raise ConflictError(error_codes.TASK_QUEUE_DISABLED)
+
+
+async def _queue_admission(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    kind: str,
+    payload: Dict[str, Any],
+) -> _QueueAdmission:
+    """关闭开关时零查询直接返回；打开时先校验项目归属再判定排队。"""
+    if not task_queue.is_task_queue_enabled() or task_queue.executing_task_id() is not None:
+        return _QueueAdmission()
+    # 越权/不存在在此统一 404，避免给他人项目写入队列记录。
+    await _load_project(db, project_id, user_id)
+    task, started = await task_queue.admit_or_enqueue(
+        db, user_id=user_id, project_id=project_id, kind=kind, payload=payload
+    )
+    if started:
+        return _QueueAdmission(inline_task_id=task.id)
+    return _QueueAdmission(queued_task=task)
+
+
+def _queued_response(task: Any) -> JSONResponse:
+    body = {
+        "queued": True,
+        "task": TaskQueueOut(**task_queue.serialize_task(task)).model_dump(mode="json"),
+    }
+    return JSONResponse(status_code=202, content=body)
+
+
+def _generation_task(kind: str, payload_builder, summary_builder):
+    """生成接口的队列装饰器：排队返回 202，立即执行则记录任务状态。
+
+    开关关闭时 ``_queue_admission`` 直接返回空结果，不创建任务、不写库，
+    因此请求路径与旧版同步执行完全一致。
+    """
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            db = kwargs["db"]
+            user = kwargs["current_user"]
+            project_id = kwargs["project_id"]
+            admission = await _queue_admission(
+                db,
+                user_id=user.id,
+                project_id=project_id,
+                kind=kind,
+                payload=payload_builder(kwargs),
+            )
+            if admission.queued_task is not None:
+                return _queued_response(admission.queued_task)
+            try:
+                result = await fn(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - 记录失败后原样抛出，保持错误契约
+                if admission.inline_task_id is not None:
+                    await task_queue.mark_inline_failed(db, admission.inline_task_id, exc)
+                raise
+            if admission.inline_task_id is not None:
+                await task_queue.mark_inline_succeeded(
+                    db, admission.inline_task_id, summary_builder(kwargs, result)
+                )
+            return result
+
+        return wrapper
+
+    return decorator
+
+
+def _plan_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    data = kwargs["data"]
+    return {
+        "requirement": data.requirement,
+        "profile": data.profile,
+        "build_id": kwargs.get("build_id"),
+        "final": bool(kwargs.get("final")),
+    }
+
+
+def _plan_task_summary(_kwargs: Dict[str, Any], result: Any) -> Dict[str, Any]:
+    return {"message_id": result.message.id, "model": result.model}
+
+
+def _outline_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    data = kwargs["data"]
+    return {
+        "requirement": data.requirement,
+        "plan_summary": data.plan_summary,
+        "profile": data.profile,
+        "build_id": kwargs.get("build_id"),
+    }
+
+
+def _outline_task_summary(_kwargs: Dict[str, Any], result: Any) -> Dict[str, Any]:
+    return {"title": result.outline.title, "model": result.model}
+
+
+def _artifact_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    data = kwargs["data"]
+    return {
+        "requirement": data.requirement,
+        "plan_summary": data.plan_summary,
+        "outline": data.outline.model_dump(),
+        "profile": data.profile,
+        "base_version_id": data.base_version_id,
+        "revision_note": data.revision_note,
+        "build_id": kwargs.get("build_id"),
+    }
+
+
+def _artifact_task_summary(_kwargs: Dict[str, Any], result: Any) -> Dict[str, Any]:
+    return {
+        "version_id": result.version.id,
+        "version_no": result.version.version_no,
+        "preview_url": result.preview_url,
+    }
+
+
 # ---------- Routes ----------
 @router.get("/models", response_model=ModelsResponse)
 async def list_models(
@@ -809,6 +959,161 @@ async def delete_knowledge(
     return {"deleted": True, "id": entry_id}
 
 
+# ---------- Phase 12：任务队列接口 ----------
+_TASK_PAYLOAD_MODELS = {
+    "plan": PlanRequest,
+    "outline": OutlineRequest,
+    "artifact": ArtifactRequest,
+}
+
+
+def _task_out(row: Any) -> TaskQueueOut:
+    return TaskQueueOut(**task_queue.serialize_task(row))
+
+
+def _validated_task_payload(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """用手动入队参数做一次与生成接口同源的校验，避免坏参数进队列。"""
+    model = _TASK_PAYLOAD_MODELS.get(kind)
+    if model is None:
+        raise ValidationError(error_codes.INTERNAL_VALIDATION_FAILED, details={"reason": "kind"})
+    try:
+        return model(**payload).model_dump()
+    except Exception as exc:  # noqa: BLE001 - Pydantic 校验失败统一转业务 422
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": type(exc).__name__},
+        ) from exc
+
+
+@router.get("/projects/{project_id}/tasks", response_model=TaskQueueListResponse)
+async def list_project_tasks(
+    project_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueListResponse:
+    """按项目列出任务；只返回当前用户自己的记录。"""
+    await _load_project(db, project_id, current_user.id)
+    rows = await task_queue.list_tasks(
+        db, user_id=current_user.id, project_id=project_id
+    )
+    return TaskQueueListResponse(
+        enabled=task_queue.is_task_queue_enabled(),
+        tasks=[_task_out(row) for row in rows],
+    )
+
+
+@router.post(
+    "/projects/{project_id}/tasks", response_model=TaskQueueOut, status_code=201
+)
+async def enqueue_project_task(
+    project_id: int,
+    data: TaskEnqueueRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    """手动入队后续指令；执行由进程内 worker 按顺序调度。"""
+    await _load_project(db, project_id, current_user.id)
+    _require_queue_enabled()
+    payload = _validated_task_payload(data.kind, data.payload)
+    row = await task_queue.enqueue(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        kind=data.kind,
+        payload=payload,
+    )
+    return _task_out(row)
+
+
+@router.get(
+    "/projects/{project_id}/tasks/{task_id}", response_model=TaskQueueOut
+)
+async def get_project_task(
+    project_id: int,
+    task_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    await _load_project(db, project_id, current_user.id)
+    row = await task_queue.get_task(
+        db, user_id=current_user.id, project_id=project_id, task_id=task_id
+    )
+    return _task_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/tasks/{task_id}/reorder", response_model=TaskQueueOut
+)
+async def reorder_project_task(
+    project_id: int,
+    task_id: int,
+    data: TaskReorderRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    await _load_project(db, project_id, current_user.id)
+    _require_queue_enabled()
+    row = await task_queue.get_task(
+        db, user_id=current_user.id, project_id=project_id, task_id=task_id
+    )
+    row = await task_queue.reorder(db, row, data.position)
+    return _task_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/tasks/{task_id}/pause", response_model=TaskQueueOut
+)
+async def pause_project_task(
+    project_id: int,
+    task_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    await _load_project(db, project_id, current_user.id)
+    _require_queue_enabled()
+    row = await task_queue.get_task(
+        db, user_id=current_user.id, project_id=project_id, task_id=task_id
+    )
+    row = await task_queue.pause(db, row)
+    return _task_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/tasks/{task_id}/resume", response_model=TaskQueueOut
+)
+async def resume_project_task(
+    project_id: int,
+    task_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    await _load_project(db, project_id, current_user.id)
+    _require_queue_enabled()
+    row = await task_queue.get_task(
+        db, user_id=current_user.id, project_id=project_id, task_id=task_id
+    )
+    row = await task_queue.resume(db, row)
+    return _task_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/tasks/{task_id}/cancel", response_model=TaskQueueOut
+)
+async def cancel_project_task(
+    project_id: int,
+    task_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskQueueOut:
+    await _load_project(db, project_id, current_user.id)
+    _require_queue_enabled()
+    row = await task_queue.get_task(
+        db, user_id=current_user.id, project_id=project_id, task_id=task_id
+    )
+    row = await task_queue.cancel(db, row)
+    return _task_out(row)
+
+
 @router.delete("/projects/{project_id}")
 async def delete_project(
     project_id: int,
@@ -832,6 +1137,9 @@ async def delete_project(
         ProjectKnowledge.project_id == project.id,
         ProjectKnowledge.user_id == current_user.id,
     ))
+    await task_queue.delete_project_tasks(
+        db, user_id=current_user.id, project_id=project.id
+    )
     await db.delete(project)
     await _commit(db)
     return {"deleted": True, "id": project_id}
@@ -859,6 +1167,7 @@ async def append_message(
 
 
 @router.post("/projects/{project_id}/plan", response_model=PlanResponse)
+@_generation_task("plan", _plan_task_payload, _plan_task_summary)
 async def plan(
     project_id: int,
     data: PlanRequest,
@@ -962,6 +1271,7 @@ async def plan(
 
 
 @router.post("/projects/{project_id}/outline", response_model=OutlineResponse)
+@_generation_task("outline", _outline_task_payload, _outline_task_summary)
 async def outline(
     project_id: int,
     data: OutlineRequest,
@@ -1038,6 +1348,7 @@ async def _try_run_preview(
 
 
 @router.post("/projects/{project_id}/artifact", response_model=BuildResponse)
+@_generation_task("artifact", _artifact_task_payload, _artifact_task_summary)
 async def artifact(
     project_id: int,
     data: ArtifactRequest,
@@ -1560,3 +1871,54 @@ async def restore_version(
     )
     await _commit(db)
     return await _summary(db, project)
+
+
+# ---------- Phase 12：队列执行器注册 ----------
+def _task_user(user_id: str) -> UserResponse:
+    """worker 内直接调用生成函数时使用的身份对象，仅用于 user_id 过滤。"""
+    return UserResponse(id=user_id, email="", name=None, role="user")
+
+
+async def _execute_plan_task(
+    db: AsyncSession, *, user_id: str, project_id: int, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    result = await plan(
+        project_id=project_id,
+        data=PlanRequest(**payload),
+        build_id=payload.get("build_id"),
+        final=bool(payload.get("final")),
+        current_user=_task_user(user_id),
+        db=db,
+    )
+    return _plan_task_summary({}, result)
+
+
+async def _execute_outline_task(
+    db: AsyncSession, *, user_id: str, project_id: int, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    result = await outline(
+        project_id=project_id,
+        data=OutlineRequest(**payload),
+        build_id=payload.get("build_id"),
+        current_user=_task_user(user_id),
+        db=db,
+    )
+    return _outline_task_summary({}, result)
+
+
+async def _execute_artifact_task(
+    db: AsyncSession, *, user_id: str, project_id: int, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    result = await artifact(
+        project_id=project_id,
+        data=ArtifactRequest(**payload),
+        build_id=payload.get("build_id"),
+        current_user=_task_user(user_id),
+        db=db,
+    )
+    return _artifact_task_summary({}, result)
+
+
+task_queue.register_executor("plan", _execute_plan_task)
+task_queue.register_executor("outline", _execute_outline_task)
+task_queue.register_executor("artifact", _execute_artifact_task)

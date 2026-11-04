@@ -18,6 +18,7 @@ from models.auth import User
 from models.build_events import BuildEvent
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
+from models.task_queue import TaskQueueItem
 from models.user_ai_config import UserAIConfig
 from routers import studio, user_ai, user_usage
 from services import studio_output
@@ -109,6 +110,7 @@ TABLES = [
     AgentHandoff.__table__,
     ProjectContext.__table__,
     ProjectKnowledge.__table__,
+    TaskQueueItem.__table__,
 ]
 
 
@@ -165,7 +167,7 @@ async def reset():
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 
