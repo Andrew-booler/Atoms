@@ -161,3 +161,22 @@ class BuildEventOut(BaseModel):
 class BuildEventsResponse(BaseModel):
     build_id: Optional[str] = None
     events: List[BuildEventOut] = []
+
+
+class AgentHandoffOut(BaseModel):
+    id: int
+    run_id: str
+    seq: int
+    from_role: Optional[str] = None
+    to_role: Optional[str] = None
+    stage: str
+    status: str
+    payload: Dict[str, Any] = {}
+    error_code: Optional[str] = None
+    duration_ms: Optional[int] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class AgentHandoffsResponse(BaseModel):
+    handoffs: List[AgentHandoffOut] = []

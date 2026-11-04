@@ -27,6 +27,8 @@ from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
 from schemas.auth import UserResponse
 from schemas.studio import (
+    AgentHandoffOut,
+    AgentHandoffsResponse,
     ArtifactRequest,
     BuildEventOut,
     BuildEventsResponse,
@@ -50,7 +52,7 @@ from schemas.studio import (
     VersionDetail,
     VersionSummary,
 )
-from services import agent_orchestrator, ai_usage, ai_usage_store, user_ai_config
+from services import agent_handoffs, agent_orchestrator, ai_usage, ai_usage_store, user_ai_config
 from services import build_events as build_log
 from services import studio_output as studio_ai
 from services.aihub import AllProvidersFailedError
@@ -267,6 +269,26 @@ def _usage_ctx(db: AsyncSession, *, user_id: str, build_id: Optional[str]) -> Di
     return {"db": db, "user_id": user_id, "build_id": build_id}
 
 
+def _run_id(build_id: Optional[str]) -> str:
+    """交接记录的 run 标识：优先沿用构建会话，未开构建终端时按请求生成。"""
+    return build_id or f"adhoc-{uuid.uuid4().hex[:12]}"
+
+
+def _agent_runner(
+    db: AsyncSession, *, user_id: str, project_id: int, run_id: str, provider: Any
+) -> agent_orchestrator.AgentOrchestrator:
+    """开关打开时附带交接记录器；关闭时 recorder=None，保证零写入。"""
+    enabled = agent_orchestrator.is_multi_agent_enabled()
+    recorder = (
+        agent_handoffs.HandoffRecorder(
+            db, user_id=user_id, project_id=project_id, run_id=run_id
+        )
+        if enabled
+        else None
+    )
+    return agent_orchestrator.AgentOrchestrator(provider, enabled=enabled, handoffs=recorder)
+
+
 async def _persist_usage(
     ctx: Optional[Dict[str, Any]], stage: str, entries: List[Dict[str, Any]]
 ) -> None:
@@ -319,7 +341,16 @@ class _BuildStage:
     async def __aenter__(self) -> "_BuildStage":
         self._started_at = time.monotonic()
         self._usage_token = ai_usage.begin_stage(self.stage)
-        await _emit_event(self.ctx, build_log.STAGE_STARTED, stage=self.stage, message=self.start_message)
+        # 仅在多 Agent 开关打开时附带角色信息；关闭时事件 data 与既有形态一致。
+        role = agent_orchestrator.stage_role(self.stage)
+        data = {"agent_role": role.key, "agent_label": role.label} if role else None
+        await _emit_event(
+            self.ctx,
+            build_log.STAGE_STARTED,
+            stage=self.stage,
+            message=self.start_message,
+            data=data,
+        )
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
@@ -514,6 +545,31 @@ async def get_project(
     )
 
 
+@router.get(
+    "/projects/{project_id}/agents/handoffs",
+    response_model=AgentHandoffsResponse,
+)
+async def list_agent_handoffs(
+    project_id: int,
+    run_id: Optional[str] = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgentHandoffsResponse:
+    """只读查询项目的角色交接记录；越权与不存在统一 404，不泄露存在性。"""
+    await _load_project(db, project_id, current_user.id)
+    rows = await agent_handoffs.list_handoffs(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        run_id=run_id,
+        limit=limit,
+    )
+    return AgentHandoffsResponse(
+        handoffs=[AgentHandoffOut(**agent_handoffs.serialize_handoff(row)) for row in rows]
+    )
+
+
 @router.delete("/projects/{project_id}")
 async def delete_project(
     project_id: int,
@@ -575,13 +631,20 @@ async def plan(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
     await _commit(db)
+    run_id = _run_id(build_id)
 
     async with _BuildStage(
         ctx, "plan", *_STAGE_TEXT["plan"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
-            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
+            orchestrator = _agent_runner(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                run_id=run_id,
+                provider=studio_ai.get_provider(),
+            )
             try:
                 raw_plan = await orchestrator.plan(
                     data.requirement, project_name=project_name, profile=data.profile
@@ -641,6 +704,10 @@ async def plan(
 
             response = PlanResponse(plan=payload, message=_message_out(message), model=model)
 
+        # 计划已落库，交接记录进入“等待审批”；用户确认后由 outline/artifact 置为已通过。
+        if orchestrator.handoffs is not None:
+            await orchestrator.handoffs.mark_awaiting_approval()
+
         if final and ctx is not None:
             await _emit_event(ctx, build_log.DONE, message="计划已生成，等待确认执行。")
 
@@ -661,13 +728,23 @@ async def outline(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
     await _commit(db)
+    run_id = _run_id(build_id)
 
     async with _BuildStage(
         ctx, "outline", *_STAGE_TEXT["outline"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
-            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
+            orchestrator = _agent_runner(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                run_id=run_id,
+                provider=studio_ai.get_provider(),
+            )
+            # 用户已确认计划并进入下一阶段：结算等待审批的记录（超时仅审计，不阻断）。
+            if orchestrator.handoffs is not None:
+                await orchestrator.handoffs.approve_pending()
             try:
                 raw = await orchestrator.outline(
                     data.requirement,
@@ -727,6 +804,7 @@ async def artifact(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
     await _commit(db)
+    run_id = _run_id(build_id)
 
     base_version = None
     if data.base_version_id is not None:
@@ -750,7 +828,16 @@ async def artifact(
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
         async with user_ai_config.activate_user_provider(db, current_user.id):
-            orchestrator = agent_orchestrator.AgentOrchestrator(studio_ai.get_provider())
+            orchestrator = _agent_runner(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                run_id=run_id,
+                provider=studio_ai.get_provider(),
+            )
+            # 直接进入产物阶段时同样结算审批；已有 outline 结算过则此处为空操作。
+            if orchestrator.handoffs is not None:
+                await orchestrator.handoffs.approve_pending()
             try:
                 artifact_html = await orchestrator.artifact(
                     data.requirement,

@@ -28,9 +28,11 @@ class AgentHandoff(Base):
     from_role: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     to_role: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     stage: Mapped[str] = mapped_column(String(32), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
     payload: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    #: 该阶段本次交接的耗时（毫秒）；审批类记录或历史数据可能为空。
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[Optional[PyDateTime]] = mapped_column(
         DateTime(timezone=True), default=PyDateTime.now
     )
