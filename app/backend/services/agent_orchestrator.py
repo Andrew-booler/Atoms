@@ -91,6 +91,7 @@ class AgentOrchestrator:
         enabled: Optional[bool] = None,
         handoffs: Optional[agent_handoffs.HandoffRecorder] = None,
         tool_context: Optional[generation_tools.GenerationToolContext] = None,
+        project_context: Any = None,
     ):
         self.provider = provider
         self.enabled = is_multi_agent_enabled() if enabled is None else enabled
@@ -98,6 +99,8 @@ class AgentOrchestrator:
         self.handoffs = handoffs if self.enabled else None
         # 工具上下文只在多 Agent 开关打开时注入；关闭时该字段不参与任何调用。
         self.tool_context = tool_context if self.enabled else None
+        # Phase 11 上下文由路由在开关打开时才创建；None 表示零额外查询。
+        self.project_context = project_context
 
     def role_for_stage(self, stage: str) -> Optional[AgentRole]:
         if not self.enabled:
@@ -110,10 +113,19 @@ class AgentOrchestrator:
             return None
         return agent_roles.role_for_stage(PIPELINE_STAGES[index - 1])
 
-    async def _run(self, stage: str, factory: Callable[[dict], Any]) -> Any:
+    async def _run(self, stage: str, factory: Callable[[dict], Any], *, query: str = "") -> Any:
+        extra: Dict[str, Any] = {}
+        if self.project_context is not None:
+            try:
+                context_result = await self.project_context.collect(query)
+                if context_result.text:
+                    extra["project_context"] = context_result.text
+            except Exception:  # noqa: BLE001 - 上下文失败不得阻断生成
+                logger.warning("构建项目上下文失败，已降级继续生成：stage=%s", stage, exc_info=True)
+
         if not self.enabled:
-            # 关闭时参数与既有单 Agent 路径逐字一致，且不触碰角色表与交接表。
-            return await factory({})
+            # 开关关闭时 extra 恒为空，参数与既有单 Agent 路径逐字一致。
+            return await factory(extra)
 
         role = agent_roles.role_for_stage(stage)
         if role is None:
@@ -137,7 +149,7 @@ class AgentOrchestrator:
                     duration_ms=0,
                 )
 
-        params: Dict[str, Any] = {"agent_role": role.key}
+        params: Dict[str, Any] = {"agent_role": role.key, **extra}
         if tools_context:
             params["tools_context"] = tools_context
         try:
@@ -173,16 +185,19 @@ class AgentOrchestrator:
 
     async def plan(self, requirement: str, **kwargs: Any) -> Any:
         return await self._run(
-            "plan", lambda role: self.provider.plan(requirement, **kwargs, **role)
+            "plan", lambda role: self.provider.plan(requirement, **kwargs, **role), query=requirement
         )
 
     async def outline(self, requirement: str, plan: dict, **kwargs: Any) -> Any:
         return await self._run(
-            "outline", lambda role: self.provider.outline(requirement, plan, **kwargs, **role)
+            "outline",
+            lambda role: self.provider.outline(requirement, plan, **kwargs, **role),
+            query=requirement,
         )
 
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs: Any) -> Any:
         return await self._run(
             "artifact",
             lambda role: self.provider.artifact(requirement, plan, outline, **kwargs, **role),
+            query=requirement,
         )

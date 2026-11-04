@@ -61,19 +61,24 @@ class RealOutputProvider:
         example = match_example(requirement)
         if example is not None:
             return deepcopy(example["plan"])
-        return await studio_ai.generate_plan(
-            requirement,
-            project_name=kwargs.get("project_name", ""),
-            context=kwargs.get("tools_context") or kwargs.get("context", ""),
-            profile=kwargs.get("profile"),
-        )
+        plan_kwargs = {
+            "project_name": kwargs.get("project_name", ""),
+            "context": kwargs.get("tools_context") or kwargs.get("context", ""),
+            "profile": kwargs.get("profile"),
+        }
+        if kwargs.get("project_context"):
+            plan_kwargs["project_context"] = kwargs["project_context"]
+        return await studio_ai.generate_plan(requirement, **plan_kwargs)
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
         example = match_example(requirement)
         if example is not None:
             return deepcopy(example["outline"])
-        tools = kwargs.get("tools_context")
-        extra = {"tools_context": tools} if tools else {}
+        extra = {}
+        if kwargs.get("tools_context"):
+            extra["tools_context"] = kwargs["tools_context"]
+        if kwargs.get("project_context"):
+            extra["project_context"] = kwargs["project_context"]
         return await studio_ai.generate_outline(
             requirement, plan, profile=kwargs.get("profile"), **extra
         )
@@ -82,8 +87,11 @@ class RealOutputProvider:
         example = match_example(requirement)
         if example is not None:
             return example["html"]
-        tools = kwargs.get("tools_context")
-        extra = {"tools_context": tools} if tools else {}
+        extra = {}
+        if kwargs.get("tools_context"):
+            extra["tools_context"] = kwargs["tools_context"]
+        if kwargs.get("project_context"):
+            extra["project_context"] = kwargs["project_context"]
         return await studio_ai.generate_artifact(
             requirement,
             plan,

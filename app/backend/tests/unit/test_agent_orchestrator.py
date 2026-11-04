@@ -1,5 +1,5 @@
 """Phase 5 ②③：编排器开关、单 Agent 等价性与交接记录。"""
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -209,4 +209,117 @@ def test_stage_role_is_none_when_disabled(monkeypatch):
 
     monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
     assert agent_orchestrator.stage_role("plan").key == "team_leader"
+
+
+class _StubContext:
+    """项目上下文替身：记录查询词，按设定返回文本或抛错。"""
+
+    def __init__(self, text: str = "", error: Optional[Exception] = None):
+        self.text = text
+        self.error = error
+        self.queries: List[str] = []
+
+    async def collect(self, query: str):
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+
+        class _Result:
+            pass
+
+        result = _Result()
+        result.text = self.text
+        return result
+
+
+async def test_project_context_is_injected_even_when_multi_agent_disabled(monkeypatch):
+    """Phase 11 不依赖多 Agent 开关：关闭时也能注入，且参数只多出 project_context。"""
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+    context = _StubContext(text="【工作区长期说明】使用蓝色主色")
+
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        provider, enabled=False, project_context=context
+    )
+
+    await orchestrator.plan("做一个待办清单", project_name="待办", profile="balanced")
+
+    assert context.queries == ["做一个待办清单"]
+    assert provider.calls == [
+        {
+            "method": "plan",
+            "requirement": "做一个待办清单",
+            "project_name": "待办",
+            "profile": "balanced",
+            "project_context": "【工作区长期说明】使用蓝色主色",
+        }
+    ]
+
+
+async def test_project_context_empty_text_keeps_provider_kwargs_unchanged(monkeypatch):
+    """上下文为空时不附加任何参数，与关闭开关时逐字一致。"""
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+    context = _StubContext(text="")
+
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, project_context=context)
+
+    await orchestrator.artifact("需求", {"summary": "s"}, {"title": "t"}, profile="balanced")
+
+    assert provider.calls == [
+        {
+            "method": "artifact",
+            "requirement": "需求",
+            "plan": {"summary": "s"},
+            "outline": {"title": "t"},
+            "profile": "balanced",
+        }
+    ]
+
+
+async def test_project_context_failure_degrades_without_blocking(monkeypatch):
+    """上下文构建失败只记日志：生成继续，provider 参数不包含上下文。"""
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+    context = _StubContext(error=RuntimeError("retrieval boom"))
+
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, project_context=context)
+
+    result = await orchestrator.outline("需求", {"summary": "s"}, profile="balanced")
+
+    assert result == {"title": "outline", "sections": [{"name": "s"}]}
+    assert provider.calls == [
+        {"method": "outline", "requirement": "需求", "plan": {"summary": "s"}, "profile": "balanced"}
+    ]
+
+
+async def test_project_context_injected_with_multi_agent_role(monkeypatch):
+    """多 Agent 开启时上下文与 agent_role 并列传入，不相互覆盖。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+    context = _StubContext(text="知识：勾选后置灰")
+
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, project_context=context)
+
+    await orchestrator.outline("需求", {"summary": "s"}, profile="balanced")
+
+    assert provider.calls[0]["agent_role"] == "architect"
+    assert provider.calls[0]["project_context"] == "知识：勾选后置灰"
+
+
+async def test_no_context_builder_when_feature_disabled():
+    """开关关闭时路由传 None：不调用构建器、零额外查询。"""
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, project_context=None)
+
+    await orchestrator.plan("需求", project_name="项目", profile="balanced")
+
+    assert provider.calls == [
+        {
+            "method": "plan",
+            "requirement": "需求",
+            "project_name": "项目",
+            "profile": "balanced",
+        }
+    ]
 

@@ -340,12 +340,17 @@ async def generate_plan(
     project_name: str,
     context: str = "",
     profile: Optional[str] = None,
+    project_context: Optional[str] = None,
 ) -> Dict[str, Any]:
+    project_block = ""
+    if project_context:
+        project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
     user = f"""把下面这条需求拆解成可执行的单文件原型开发计划。
 
 项目名：{project_name}
 需求：{requirement}
 已有上下文：{context or "无，这是第一个版本"}
+{project_block}
 
 返回 JSON，字段：
 - summary: 一句话说明这次要交付什么（中文，≤40 字）
@@ -367,16 +372,21 @@ async def generate_outline(
     *,
     profile: Optional[str] = None,
     tools_context: Optional[str] = None,
+    project_context: Optional[str] = None,
 ) -> Dict[str, Any]:
     tools_block = ""
     if tools_context:
         tools_block = f"\n可用项目上下文（只读工具提供）：{tools_context}\n"
+    project_block = ""
+    if project_context:
+        project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
     user = f"""根据需求和计划，设计这个原型的界面结构与示例数据。
 
 需求：{requirement}
 计划摘要：{plan.get("summary", "")}
 计划步骤：{json.dumps(plan.get("steps", []), ensure_ascii=False)}
 {tools_block}
+{project_block}
 
 返回 JSON，字段：
 - title: 产品内显示的应用名（≤14 字）
@@ -400,6 +410,7 @@ async def generate_artifact(
     profile: Optional[str] = None,
     context: Optional[str] = None,
     tools_context: Optional[str] = None,
+    project_context: Optional[str] = None,
 ) -> str:
     context_block = ""
     if context:
@@ -410,6 +421,9 @@ async def generate_artifact(
     tools_block = ""
     if tools_context:
         tools_block = f"\n可用项目上下文（只读工具提供）：{tools_context}\n"
+    project_block = ""
+    if project_context:
+        project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
     user = f"""实现下面这个原型，输出完整的单文件 HTML 应用。
 
 需求：{requirement}
@@ -419,6 +433,7 @@ async def generate_artifact(
 必须可用的交互：{json.dumps(outline.get("interactions", []), ensure_ascii=False)}
 示例数据：{json.dumps(outline.get("seed_data", []), ensure_ascii=False)}
 {tools_block}
+{project_block}
 {context_block}
 界面语言与需求语言保持一致。现在直接输出 HTML。"""
 

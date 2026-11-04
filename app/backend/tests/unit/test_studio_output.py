@@ -118,3 +118,38 @@ async def test_real_output_provider_delegates(monkeypatch):
     assert await provider.outline("做个完全无关的东西", {}, profile=None) == {"title": "结构"}
     assert await provider.artifact("做个完全无关的东西", {}, {}, profile=None) == "<html></html>"
     assert [c[0] for c in calls] == ["plan", "outline", "artifact"]
+
+
+async def test_real_output_provider_only_forwards_context_when_present(monkeypatch):
+    """Phase 11：无上下文时参数形状不变；有上下文时只多出一个关键字。"""
+    calls = []
+    _patch_ai(monkeypatch, calls)
+    provider = studio_output.RealOutputProvider()
+
+    await provider.plan("做个完全无关的东西", project_name="x", profile=None)
+    assert calls[-1][2] == {"project_name": "x", "context": "", "profile": None}
+
+    await provider.plan(
+        "做个完全无关的东西", context="工具注入", profile=None, project_context="长期说明"
+    )
+    assert calls[-1][2] == {
+        "project_name": "",
+        "context": "工具注入",
+        "profile": None,
+        "project_context": "长期说明",
+    }
+
+    await provider.outline("做个完全无关的东西", {}, profile=None)
+    assert "project_context" not in calls[-1][2]
+
+    await provider.outline("做个完全无关的东西", {}, profile=None, project_context="长期说明")
+    assert calls[-1][2] == {"profile": None, "project_context": "长期说明"}
+
+    await provider.artifact("做个完全无关的东西", {}, {}, profile=None)
+    assert "project_context" not in calls[-1][2]
+
+    await provider.artifact(
+        "做个完全无关的东西", {}, {}, profile=None, context="续写", project_context="长期说明"
+    )
+    assert calls[-1][2]["project_context"] == "长期说明"
+    assert calls[-1][2]["context"] == "续写"

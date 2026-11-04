@@ -22,6 +22,7 @@ from core.exceptions import (
     ValidationError,
 )
 from dependencies.auth import get_current_user, get_stream_user
+from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
@@ -36,6 +37,9 @@ from schemas.studio import (
     BuildStartResponse,
     EditArtifactRequest,
     ExecutionResponse,
+    KnowledgeEntryCreate,
+    KnowledgeEntryOut,
+    KnowledgeListResponse,
     MessageCreate,
     MessageOut,
     ModelOption,
@@ -45,6 +49,8 @@ from schemas.studio import (
     PlanPayload,
     PlanRequest,
     PlanResponse,
+    ProjectContextOut,
+    ProjectContextUpdate,
     ProjectCreate,
     ProjectDetail,
     ProjectSummary,
@@ -63,6 +69,7 @@ from services import (
     ai_usage_store,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
     generation_tools,
+    project_context,
     tool_executor,
     user_ai_config,
 )
@@ -306,8 +313,20 @@ def _agent_runner(
         if enabled and tool_executor.is_tool_framework_enabled()
         else None
     )
+    # 上下文开关关闭时保持 None：不创建、不查询，provider 参数与旧版逐字一致。
+    context_builder = (
+        project_context.ProjectContextBuilder(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project_context.is_project_context_enabled()
+        else None
+    )
     return agent_orchestrator.AgentOrchestrator(
-        provider, enabled=enabled, handoffs=recorder, tool_context=tool_context
+        provider,
+        enabled=enabled,
+        handoffs=recorder,
+        tool_context=tool_context,
+        project_context=context_builder,
     )
 
 
@@ -636,6 +655,160 @@ async def run_tool(
     )
 
 
+async def _context_out(
+    db: AsyncSession, *, project_id: int, user_id: str
+) -> ProjectContextOut:
+    """读取项目上下文快照；不存在时返回空说明与 0 条知识。"""
+    row = (
+        await db.execute(
+            select(ProjectContext).where(
+                ProjectContext.user_id == user_id,
+                ProjectContext.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    count = await db.scalar(
+        select(func.count(ProjectKnowledge.id)).where(
+            ProjectKnowledge.user_id == user_id,
+            ProjectKnowledge.project_id == project_id,
+        )
+    )
+    return ProjectContextOut(
+        project_id=project_id,
+        system_prompt=row.system_prompt if row is not None else "",
+        enabled=project_context.is_project_context_enabled(),
+        knowledge_count=int(count or 0),
+        prompt_char_limit=project_context.MAX_PROMPT_CHARS,
+        updated_at=row.updated_at if row is not None else None,
+    )
+
+
+@router.get("/projects/{project_id}/context", response_model=ProjectContextOut)
+async def get_project_context(
+    project_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectContextOut:
+    """读取工作区级长期说明；越权与不存在统一 404。"""
+    await _load_project(db, project_id, current_user.id)
+    return await _context_out(db, project_id=project_id, user_id=current_user.id)
+
+
+@router.put("/projects/{project_id}/context", response_model=ProjectContextOut)
+async def update_project_context(
+    project_id: int,
+    data: ProjectContextUpdate,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectContextOut:
+    """写入或覆盖工作区长期说明（每个项目一条，按 user_id + project_id 隔离）。"""
+    await _load_project(db, project_id, current_user.id)
+    row = (
+        await db.execute(
+            select(ProjectContext).where(
+                ProjectContext.user_id == current_user.id,
+                ProjectContext.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        row = ProjectContext(
+            user_id=current_user.id, project_id=project_id, system_prompt=data.system_prompt
+        )
+        db.add(row)
+    else:
+        row.system_prompt = data.system_prompt
+    await _commit(db)
+    await db.refresh(row)
+    return await _context_out(db, project_id=project_id, user_id=current_user.id)
+
+
+@router.get("/projects/{project_id}/knowledge", response_model=KnowledgeListResponse)
+async def list_knowledge(
+    project_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> KnowledgeListResponse:
+    """列出项目知识条目（最新在前，最多 200 条，与检索候选上限一致）。"""
+    await _load_project(db, project_id, current_user.id)
+    rows = (
+        await db.execute(
+            select(ProjectKnowledge)
+            .where(
+                ProjectKnowledge.user_id == current_user.id,
+                ProjectKnowledge.project_id == project_id,
+            )
+            .order_by(ProjectKnowledge.id.desc())
+            .limit(project_context.KNOWLEDGE_QUERY_LIMIT)
+        )
+    ).scalars().all()
+    total = await db.scalar(
+        select(func.count(ProjectKnowledge.id)).where(
+            ProjectKnowledge.user_id == current_user.id,
+            ProjectKnowledge.project_id == project_id,
+        )
+    )
+    return KnowledgeListResponse(
+        entries=[
+            KnowledgeEntryOut(
+                id=row.id, title=row.title or "", content=row.content, created_at=row.created_at
+            )
+            for row in rows
+        ],
+        count=int(total or 0),
+    )
+
+
+@router.post(
+    "/projects/{project_id}/knowledge", response_model=KnowledgeEntryOut, status_code=201
+)
+async def create_knowledge(
+    project_id: int,
+    data: KnowledgeEntryCreate,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> KnowledgeEntryOut:
+    """新增一条知识文本；不做向量化，生成时按 BM25 检索注入。"""
+    await _load_project(db, project_id, current_user.id)
+    row = ProjectKnowledge(
+        user_id=current_user.id,
+        project_id=project_id,
+        title=data.title,
+        content=data.content,
+    )
+    db.add(row)
+    await _commit(db)
+    await db.refresh(row)
+    return KnowledgeEntryOut(
+        id=row.id, title=row.title or "", content=row.content, created_at=row.created_at
+    )
+
+
+@router.delete("/projects/{project_id}/knowledge/{entry_id}")
+async def delete_knowledge(
+    project_id: int,
+    entry_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """删除知识条目；不属于当前用户/项目时按不存在处理。"""
+    await _load_project(db, project_id, current_user.id)
+    row = (
+        await db.execute(
+            select(ProjectKnowledge).where(
+                ProjectKnowledge.id == entry_id,
+                ProjectKnowledge.user_id == current_user.id,
+                ProjectKnowledge.project_id == project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise NotFoundError(error_codes.STUDIO_KNOWLEDGE_NOT_FOUND)
+    await db.delete(row)
+    await _commit(db)
+    return {"deleted": True, "id": entry_id}
+
+
 @router.delete("/projects/{project_id}")
 async def delete_project(
     project_id: int,
@@ -650,6 +823,14 @@ async def delete_project(
     await db.execute(delete(Studio_versions).where(
         Studio_versions.project_id == project.id,
         Studio_versions.user_id == current_user.id,
+    ))
+    await db.execute(delete(ProjectContext).where(
+        ProjectContext.project_id == project.id,
+        ProjectContext.user_id == current_user.id,
+    ))
+    await db.execute(delete(ProjectKnowledge).where(
+        ProjectKnowledge.project_id == project.id,
+        ProjectKnowledge.user_id == current_user.id,
     ))
     await db.delete(project)
     await _commit(db)

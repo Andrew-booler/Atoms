@@ -205,3 +205,36 @@ class ToolRunResponse(BaseModel):
     name: str
     output: Dict[str, Any] = {}
     duration_ms: int
+
+
+# ---------- Phase 11：工作区上下文与知识条目 ----------
+class ProjectContextOut(BaseModel):
+    project_id: int
+    system_prompt: str = ""
+    #: 是否会在生成时注入（读开关 APP_PROJECT_CONTEXT_ENABLED，仅表示能力状态）。
+    enabled: bool = False
+    knowledge_count: int = 0
+    #: 与 services.project_context.MAX_PROMPT_CHARS 一致，便于前端提示。
+    prompt_char_limit: int = 1000
+    updated_at: Optional[datetime] = None
+
+
+class ProjectContextUpdate(BaseModel):
+    system_prompt: str = Field(default="", max_length=1000)
+
+
+class KnowledgeEntryOut(BaseModel):
+    id: int
+    title: str = ""
+    content: str
+    created_at: Optional[datetime] = None
+
+
+class KnowledgeEntryCreate(BaseModel):
+    title: str = Field(default="", max_length=120)
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class KnowledgeListResponse(BaseModel):
+    entries: List[KnowledgeEntryOut] = []
+    count: int = 0
