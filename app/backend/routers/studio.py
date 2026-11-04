@@ -49,10 +49,22 @@ from schemas.studio import (
     ProjectDetail,
     ProjectSummary,
     RestoreRequest,
+    ToolDescriptorOut,
+    ToolRunRequest,
+    ToolRunResponse,
+    ToolsResponse,
     VersionDetail,
     VersionSummary,
 )
-from services import agent_handoffs, agent_orchestrator, ai_usage, ai_usage_store, user_ai_config
+from services import (
+    agent_handoffs,
+    agent_orchestrator,
+    ai_usage,
+    ai_usage_store,
+    builtin_tools,  # noqa: F401 - 导入即注册内置工具
+    tool_executor,
+    user_ai_config,
+)
 from services import build_events as build_log
 from services import studio_output as studio_ai
 from services.aihub import AllProvidersFailedError
@@ -567,6 +579,46 @@ async def list_agent_handoffs(
     )
     return AgentHandoffsResponse(
         handoffs=[AgentHandoffOut(**agent_handoffs.serialize_handoff(row)) for row in rows]
+    )
+
+
+@router.get("/tools", response_model=ToolsResponse)
+async def list_tools(
+    _current_user: UserResponse = Depends(get_current_user),
+) -> ToolsResponse:
+    """列出当前可用工具；开关关闭时返回空列表（能力未启用）。"""
+    return ToolsResponse(
+        tools=[
+            ToolDescriptorOut(**spec.to_dict())
+            for spec in tool_executor.list_available_tools()
+        ]
+    )
+
+
+@router.post(
+    "/projects/{project_id}/tools/{tool_name}/run",
+    response_model=ToolRunResponse,
+)
+async def run_tool(
+    project_id: int,
+    tool_name: str,
+    data: ToolRunRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ToolRunResponse:
+    """在指定项目上执行内置工具；先校验项目归属，越权与不存在统一 404。"""
+    await _load_project(db, project_id, current_user.id)
+    context = tool_executor.ToolContext(
+        db=db, user_id=current_user.id, project_id=project_id
+    )
+    result = await tool_executor.execute_tool(
+        tool_name,
+        context=context,
+        permissions=tool_executor.permissions_for_user(current_user),
+        raw_input=data.input,
+    )
+    return ToolRunResponse(
+        name=result.name, output=result.output, duration_ms=result.duration_ms
     )
 
 

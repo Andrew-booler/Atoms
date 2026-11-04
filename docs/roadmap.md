@@ -16,7 +16,7 @@
 | 3 | 代码编辑器 | 前端嵌入 Monaco/CodeMirror，允许直接编辑 artifact 源码，保存后重跑预览。支持文件树、编辑会话、Diff 对比。 | 8 | 1-2 周 | Phase 1 | ✅ 已完成 |
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
 | 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 方向已确认 |
-| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 方向已确认 |
+| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（第一块已完成，2026-11-04） |
 | 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 方向已确认 |
 | 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过，2026-11-04 决策：缺域名/DNS/反代外部资源） |
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
@@ -477,6 +477,13 @@ Phase 17 ── 登录/会话 + 多用户数据隔离 + 越权访问控制
   - MCP 客户端库选型（Python 生态的 MCP SDK）。
   - 外部连接器的 OAuth 授权流程与 token 存储方案。
   - 工具权限分级：只读工具自动放行；写操作工具需用户确认卡。
+- **当前实现进度（2026-11-04，Phase 6 第一块）**：
+  - 已完成工具注册表 `services/tool_registry.py`：`ToolSpec`（名称、描述、来源、权限、是否项目级、Pydantic 输入模型、handler、超时），来源枚举 `builtin/mcp/connector`，注册时校验名称唯一、handler 为 async、来源合法。
+  - 已完成执行框架 `services/tool_executor.py`：`APP_TOOL_FRAMEWORK_ENABLED` 默认关闭；关闭时 `GET /tools` 返回空列表、执行统一 404 `TOOL_NOT_FOUND`。权限按 `project:read`/`artifact:read` 判定，项目级工具缺 `project_id` 直接拒绝；输入用 Pydantic `extra="forbid"` 校验；`asyncio.wait_for` 超时映射 504 `TOOL_TIMEOUT`；业务异常透传，其余异常统一 `TOOL_EXECUTION_FAILED` 并记录日志。
+  - 已完成最小可用内置工具集 `services/builtin_tools.py`：`project_overview`、`version_history`（`limit` 1–20）、`artifact_digest`（仅返回字节数、sha256 前 16 位、是否含 doctype、标题计数，不返回 HTML）；全部只读、按 `Project.id + user_id` 做多租户过滤。
+  - 已完成只读/执行路由：`GET /api/v1/studio/tools` 与 `POST /api/v1/studio/projects/{project_id}/tools/{tool_name}/run`；错误码新增 `TOOL_NOT_FOUND`/`TOOL_PERMISSION_DENIED`/`TOOL_INPUT_INVALID`/`TOOL_EXECUTION_FAILED`/`TOOL_TIMEOUT`。
+  - 测试：后端单元新增 11 条、接口集成新增 5 条，已全部通过；本轮为零真实 AI 调用。
+  - 后续增量：MCP 客户端与连接器来源、工具启停配置与前端选择器、写工具确认卡、Agent function-calling 接入。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

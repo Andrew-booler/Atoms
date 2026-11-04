@@ -180,3 +180,25 @@ class AgentHandoffOut(BaseModel):
 
 class AgentHandoffsResponse(BaseModel):
     handoffs: List[AgentHandoffOut] = []
+
+
+class ToolDescriptorOut(BaseModel):
+    name: str
+    description: str
+    source: str
+    permission: str
+    project_scoped: bool
+
+
+class ToolsResponse(BaseModel):
+    tools: List[ToolDescriptorOut] = []
+
+
+class ToolRunRequest(BaseModel):
+    input: Dict[str, Any] = {}
+
+
+class ToolRunResponse(BaseModel):
+    name: str
+    output: Dict[str, Any] = {}
+    duration_ms: int
