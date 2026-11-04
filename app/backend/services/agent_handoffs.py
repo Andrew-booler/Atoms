@@ -20,6 +20,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import error_codes
@@ -36,6 +37,10 @@ STATUS_EXPIRED = "expired"
 #: 审批等待上限（分钟）；超时只做审计标记，不阻断后续生成。
 APPROVAL_TIMEOUT_FLAG = "APP_AGENT_APPROVAL_TIMEOUT_MINUTES"
 DEFAULT_APPROVAL_TIMEOUT_MINUTES = 1440
+
+#: seq 冲突后的最大重试次数；同 run 并发写入时由数据库唯一约束兜底。
+SEQ_MAX_RETRIES = 20
+UNIQUE_RUN_SEQ = "uq_agent_handoffs_run_seq"
 
 
 def approval_timeout_minutes() -> int:
@@ -91,22 +96,47 @@ class HandoffRecorder:
         error_code: Optional[str] = None,
         duration_ms: Optional[int] = None,
     ) -> Optional[AgentHandoff]:
-        row = AgentHandoff(
-            user_id=self.user_id,
-            project_id=self.project_id,
-            run_id=self.run_id,
-            seq=await _next_seq(self.db, self.run_id),
-            from_role=from_role,
-            to_role=to_role,
-            stage=stage,
-            status=status,
-            payload=json.dumps(payload, ensure_ascii=False) if payload is not None else None,
-            error_code=error_code,
-            duration_ms=duration_ms,
+        payload_json = (
+            json.dumps(payload, ensure_ascii=False) if payload is not None else None
         )
-        self.db.add(row)
-        await self._commit_quietly()
-        return row
+        # seq 由「读 max + 1」计算，并发时可能撞唯一约束 uq_agent_handoffs_run_seq。
+        # 最终正确性交给数据库：INSERT ... ON CONFLICT DO NOTHING + 取回 id，
+        # 冲突则重新取 max 重试，不依赖调用方串行。
+        for _ in range(SEQ_MAX_RETRIES):
+            seq = await _next_seq(self.db, self.run_id)
+            stmt = (
+                pg_insert(AgentHandoff)
+                .values(
+                    user_id=self.user_id,
+                    project_id=self.project_id,
+                    run_id=self.run_id,
+                    seq=seq,
+                    from_role=from_role,
+                    to_role=to_role,
+                    stage=stage,
+                    status=status,
+                    payload=payload_json,
+                    error_code=error_code,
+                    duration_ms=duration_ms,
+                    created_at=PyDateTime.now(),
+                    updated_at=PyDateTime.now(),
+                )
+                .on_conflict_do_nothing(constraint=UNIQUE_RUN_SEQ)
+                .returning(AgentHandoff.id)
+            )
+            inserted_id = (await self.db.execute(stmt)).scalar_one_or_none()
+            if inserted_id is None:
+                continue
+            await self._commit_quietly()
+            return await self.db.get(AgentHandoff, inserted_id)
+
+        logger.warning(
+            "Agent 交接记录 seq 重试耗尽：user=%s project=%s run=%s",
+            self.user_id,
+            self.project_id,
+            self.run_id,
+        )
+        return None
 
     def _plan_where(self):
         return (

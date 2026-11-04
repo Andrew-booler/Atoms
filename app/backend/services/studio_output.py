@@ -64,7 +64,7 @@ class RealOutputProvider:
         return await studio_ai.generate_plan(
             requirement,
             project_name=kwargs.get("project_name", ""),
-            context=kwargs.get("context", ""),
+            context=kwargs.get("tools_context") or kwargs.get("context", ""),
             profile=kwargs.get("profile"),
         )
 
@@ -72,18 +72,25 @@ class RealOutputProvider:
         example = match_example(requirement)
         if example is not None:
             return deepcopy(example["outline"])
-        return await studio_ai.generate_outline(requirement, plan, profile=kwargs.get("profile"))
+        tools = kwargs.get("tools_context")
+        extra = {"tools_context": tools} if tools else {}
+        return await studio_ai.generate_outline(
+            requirement, plan, profile=kwargs.get("profile"), **extra
+        )
 
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str:
         example = match_example(requirement)
         if example is not None:
             return example["html"]
+        tools = kwargs.get("tools_context")
+        extra = {"tools_context": tools} if tools else {}
         return await studio_ai.generate_artifact(
             requirement,
             plan,
             outline,
             profile=kwargs.get("profile"),
             context=kwargs.get("context"),
+            **extra,
         )
 
 

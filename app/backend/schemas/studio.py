@@ -188,6 +188,8 @@ class ToolDescriptorOut(BaseModel):
     source: str
     permission: str
     project_scoped: bool
+    operation: str = "read"
+    available: bool = True
 
 
 class ToolsResponse(BaseModel):
@@ -196,6 +198,7 @@ class ToolsResponse(BaseModel):
 
 class ToolRunRequest(BaseModel):
     input: Dict[str, Any] = {}
+    confirm: bool = False
 
 
 class ToolRunResponse(BaseModel):

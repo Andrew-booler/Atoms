@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core import error_codes
 from core.exceptions import AppError
-from services import agent_handoffs, agent_roles
+from services import agent_handoffs, agent_roles, generation_tools
 from services.agent_roles import AgentRole
 
 logger = logging.getLogger(__name__)
@@ -90,11 +90,14 @@ class AgentOrchestrator:
         *,
         enabled: Optional[bool] = None,
         handoffs: Optional[agent_handoffs.HandoffRecorder] = None,
+        tool_context: Optional[generation_tools.GenerationToolContext] = None,
     ):
         self.provider = provider
         self.enabled = is_multi_agent_enabled() if enabled is None else enabled
         # 关闭时强制丢弃记录器，从入口保证「开关关闭 → 零写入」。
         self.handoffs = handoffs if self.enabled else None
+        # 工具上下文只在多 Agent 开关打开时注入；关闭时该字段不参与任何调用。
+        self.tool_context = tool_context if self.enabled else None
 
     def role_for_stage(self, stage: str) -> Optional[AgentRole]:
         if not self.enabled:
@@ -118,8 +121,27 @@ class AgentOrchestrator:
 
         started = time.monotonic()
         previous = self._previous_role(stage)
+        tool_result = None
+        tools_context = None
+        if self.tool_context is not None:
+            tool_result = await self.tool_context.collect(stage)
+            tools_context = tool_result.text
+            if tool_result.error_code:
+                await self._record(
+                    stage=stage,
+                    from_role=previous.key if previous else None,
+                    to_role=role.key,
+                    status=agent_handoffs.STATUS_FAILED,
+                    payload={"tool": tool_result.tool, "reason": tool_result.reason},
+                    error_code=tool_result.error_code,
+                    duration_ms=0,
+                )
+
+        params: Dict[str, Any] = {"agent_role": role.key}
+        if tools_context:
+            params["tools_context"] = tools_context
         try:
-            result = await factory({"agent_role": role.key})
+            result = await factory(params)
         except Exception as exc:
             await self._record(
                 stage=stage,

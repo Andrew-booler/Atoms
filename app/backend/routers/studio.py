@@ -62,6 +62,7 @@ from services import (
     ai_usage,
     ai_usage_store,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
+    generation_tools,
     tool_executor,
     user_ai_config,
 )
@@ -298,7 +299,16 @@ def _agent_runner(
         if enabled
         else None
     )
-    return agent_orchestrator.AgentOrchestrator(provider, enabled=enabled, handoffs=recorder)
+    tool_context = (
+        generation_tools.GenerationToolContext(
+            db, user_id=user_id, project_id=project_id, run_id=run_id
+        )
+        if enabled and tool_executor.is_tool_framework_enabled()
+        else None
+    )
+    return agent_orchestrator.AgentOrchestrator(
+        provider, enabled=enabled, handoffs=recorder, tool_context=tool_context
+    )
 
 
 async def _persist_usage(
@@ -589,7 +599,10 @@ async def list_tools(
     """列出当前可用工具；开关关闭时返回空列表（能力未启用）。"""
     return ToolsResponse(
         tools=[
-            ToolDescriptorOut(**spec.to_dict())
+            ToolDescriptorOut(
+                **spec.to_dict(),
+                available=tool_executor.is_tool_available(spec),
+            )
             for spec in tool_executor.list_available_tools()
         ]
     )
@@ -616,6 +629,7 @@ async def run_tool(
         context=context,
         permissions=tool_executor.permissions_for_user(current_user),
         raw_input=data.input,
+        confirmed=data.confirm,
     )
     return ToolRunResponse(
         name=result.name, output=result.output, duration_ms=result.duration_ms

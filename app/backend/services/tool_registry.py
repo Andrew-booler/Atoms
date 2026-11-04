@@ -14,6 +14,11 @@ TOOL_SOURCE_BUILTIN = "builtin"
 TOOL_SOURCE_MCP = "mcp"
 TOOL_SOURCE_CONNECTOR = "connector"
 
+#: 工具副作用分类：读类可直接执行，写类必须显式确认且不得在生成过程中静默执行。
+TOOL_OPERATION_READ = "read"
+TOOL_OPERATION_WRITE = "write"
+_OPERATIONS = (TOOL_OPERATION_READ, TOOL_OPERATION_WRITE)
+
 #: 来源排序仅用于稳定展示顺序。
 _SOURCE_ORDER = (TOOL_SOURCE_BUILTIN, TOOL_SOURCE_MCP, TOOL_SOURCE_CONNECTOR)
 
@@ -35,6 +40,7 @@ class ToolSpec:
     project_scoped: bool
     input_model: Type[BaseModel]
     handler: Callable[..., Awaitable[Dict[str, Any]]]
+    operation: str = TOOL_OPERATION_READ
     timeout_seconds: float = 5.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -44,6 +50,7 @@ class ToolSpec:
             "source": self.source,
             "permission": self.permission,
             "project_scoped": self.project_scoped,
+            "operation": self.operation,
         }
 
 
@@ -57,6 +64,8 @@ def register_tool(spec: ToolSpec) -> None:
         raise ValueError(f"工具已注册：{spec.name}")
     if spec.source not in _SOURCE_ORDER:
         raise ValueError(f"未知工具来源：{spec.source}")
+    if spec.operation not in _OPERATIONS:
+        raise ValueError(f"未知工具类型：{spec.operation}")
     if not inspect.iscoroutinefunction(spec.handler):
         raise ValueError(f"工具 handler 必须为 async：{spec.name}")
     _TOOLS[spec.name] = spec
@@ -86,4 +95,6 @@ def validate_registry() -> List[str]:
             problems.append(f"{name} 的超时必须为正数")
         if not spec.permission:
             problems.append(f"{name} 缺少权限声明")
+        if spec.operation not in _OPERATIONS:
+            problems.append(f"{name} 的工具类型不合法：{spec.operation}")
     return problems

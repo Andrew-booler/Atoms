@@ -2,12 +2,16 @@
 
 真实路由 + 真实 PostgreSQL；AI 边界仍由测试宿主受控提供者（零真实调用）。
 """
+from core import error_codes
+from core.exceptions import AppError
 from routers.studio import _plan_request_text
-from services import studio_output, tool_executor
-from testing import studio_app as host  # noqa: F401 - 触发测试宿主建表
+from services import studio_output, tool_executor, tool_registry
+from services.tool_registry import ToolInput, ToolSpec, register_tool, unregister_tool
+from testing import studio_app as host
 
 API = "/api/v1/studio"
 FLAG = tool_executor.TOOL_FRAMEWORK_FLAG
+MULTI_FLAG = "APP_MULTI_AGENT_ENABLED"
 REQ = "增加备注"
 
 
@@ -141,3 +145,169 @@ async def test_tool_execution_is_user_scoped(client, other_headers, monkeypatch)
     )
     assert own.status_code == 200
     assert own.json()["output"]["version_count"] == 0
+
+
+async def test_disabled_tool_is_hidden_and_rejected(client, monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.setenv(tool_executor.TOOL_DISABLED_FLAG, "project_overview")
+    project_id = await _create_project(client)
+
+    listing = await client.get(f"{API}/tools")
+    names = [tool["name"] for tool in listing.json()["tools"]]
+    assert "project_overview" not in names
+    assert names == ["artifact_digest", "version_history"]
+
+    response = await _run_tool(client, project_id, "project_overview")
+    assert response.status_code == 404
+    assert response.json()["code"] == "TOOL_DISABLED"
+
+
+async def test_write_tool_requires_confirmation(client, monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+
+    class _WriteInput(ToolInput):
+        pass
+
+    async def _write(ctx, payload):
+        return {"written": True}
+
+    unregister_tool("test_write")
+    register_tool(
+        ToolSpec(
+            name="test_write",
+            description="测试写工具",
+            source=tool_registry.TOOL_SOURCE_BUILTIN,
+            permission=tool_executor.PROJECT_READ,
+            project_scoped=True,
+            input_model=_WriteInput,
+            handler=_write,
+            operation=tool_registry.TOOL_OPERATION_WRITE,
+        )
+    )
+    try:
+        project_id = await _create_project(client)
+        denied = await _run_tool(client, project_id, "test_write")
+        assert denied.status_code == 409
+        assert denied.json()["code"] == "TOOL_CONFIRMATION_REQUIRED"
+
+        allowed = await client.post(
+            f"{API}/projects/{project_id}/tools/test_write/run",
+            json={"input": {}, "confirm": True},
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["output"] == {"written": True}
+    finally:
+        unregister_tool("test_write")
+
+
+async def test_mcp_tool_is_listed_as_unavailable(client, monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+
+    async def _external(ctx, payload):
+        return {"ok": True}
+
+    unregister_tool("test_mcp")
+    register_tool(
+        ToolSpec(
+            name="test_mcp",
+            description="预留的 MCP 工具",
+            source=tool_registry.TOOL_SOURCE_MCP,
+            permission=tool_executor.PROJECT_READ,
+            project_scoped=True,
+            input_model=ToolInput,
+            handler=_external,
+        )
+    )
+    try:
+        listing = await client.get(f"{API}/tools")
+        tools = {tool["name"]: tool for tool in listing.json()["tools"]}
+        assert tools["test_mcp"]["source"] == "mcp"
+        assert tools["test_mcp"]["available"] is False
+
+        project_id = await _create_project(client)
+        response = await _run_tool(client, project_id, "test_mcp")
+        assert response.status_code == 503
+        assert response.json()["code"] == "TOOL_SOURCE_UNAVAILABLE"
+    finally:
+        unregister_tool("test_mcp")
+
+
+async def test_generation_has_zero_tool_calls_when_framework_disabled(
+    client, monkeypatch
+):
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    project_id = await _create_project(client, "零工具")
+
+    calls = {"count": 0}
+    original = tool_executor.execute_tool
+
+    async def counted(*args, **kwargs):
+        calls["count"] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(tool_executor, "execute_tool", counted)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": REQ}
+    )
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 0
+    plan_calls = [call for call in host.state["calls"] if call["stage"] == "plan"]
+    assert plan_calls and "tools_context" not in plan_calls[-1]["kwargs"]
+
+
+async def test_generation_injects_readonly_tool_context(client, monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    project_id = await _create_project(client, "工具注入")
+
+    calls = {"count": 0}
+    original = tool_executor.execute_tool
+
+    async def counted(*args, **kwargs):
+        calls["count"] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(tool_executor, "execute_tool", counted)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": REQ}
+    )
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 1
+
+    plan_calls = [call for call in host.state["calls"] if call["stage"] == "plan"]
+    context = plan_calls[-1]["kwargs"].get("tools_context")
+    assert context and "工具注入" in context
+
+
+async def test_generation_tool_failure_degrades_and_records_handoff(
+    client, monkeypatch
+):
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    project_id = await _create_project(client, "工具降级")
+
+    async def failing(*args, **kwargs):
+        raise AppError(
+            error_codes.TOOL_TIMEOUT, http_status=504, details={"tool": "project_overview"}
+        )
+
+    monkeypatch.setattr(tool_executor, "execute_tool", failing)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": REQ}
+    )
+    assert response.status_code == 200, response.text
+    plan_calls = [call for call in host.state["calls"] if call["stage"] == "plan"]
+    assert "tools_context" not in plan_calls[-1]["kwargs"]
+
+    handoffs = await client.get(f"{API}/projects/{project_id}/agents/handoffs")
+    assert handoffs.status_code == 200, handoffs.text
+    failed = [row for row in handoffs.json()["handoffs"] if row["status"] == "failed"]
+    assert len(failed) == 1
+    assert failed[0]["stage"] == "plan"
+    assert failed[0]["to_role"] == "team_leader"
+    assert failed[0]["error_code"] == "TOOL_TIMEOUT"
+    assert failed[0]["duration_ms"] == 0

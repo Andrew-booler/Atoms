@@ -44,7 +44,7 @@ engine = create_async_engine(
     execution_options={"schema_translate_map": {None: SCHEMA}},
     poolclass=NullPool,
 )
-state = {"stage": "", "mode": "", "remaining": 0}
+state = {"stage": "", "mode": "", "remaining": 0, "calls": []}
 
 
 class TestSession(AsyncSession):
@@ -78,16 +78,19 @@ class ControlledProvider(studio_output.MockOutputProvider):
         return False
 
     async def plan(self, requirement, **kwargs):
+        state["calls"].append({"stage": "plan", "kwargs": dict(kwargs)})
         if await self.control("plan"):
             return {"summary": "缺字段"}
         return await super().plan(requirement, **kwargs)
 
     async def outline(self, requirement, plan, **kwargs):
+        state["calls"].append({"stage": "outline", "kwargs": dict(kwargs)})
         if await self.control("outline"):
             return {"title": "缺字段"}
         return await super().outline(requirement, plan, **kwargs)
 
     async def artifact(self, requirement, plan, outline, **kwargs):
+        state["calls"].append({"stage": "artifact", "kwargs": dict(kwargs)})
         if await self.control("artifact"):
             return ""
         return await super().artifact(requirement, plan, outline, **kwargs)
@@ -136,6 +139,7 @@ async def lifespan(app):
     async with engine.begin() as connection:
         await rebuild_schema(connection)
     studio_output._provider = ControlledProvider()
+    state["calls"].clear()
     yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()
