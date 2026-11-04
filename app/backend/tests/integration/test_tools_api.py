@@ -75,6 +75,7 @@ async def test_enabled_framework_lists_builtin_tools(client, monkeypatch):
     assert [tool["name"] for tool in tools] == [
         "artifact_digest",
         "project_overview",
+        "security_scan",
         "version_history",
     ]
     assert all(tool["source"] == "builtin" and tool["project_scoped"] for tool in tools)
@@ -155,7 +156,7 @@ async def test_disabled_tool_is_hidden_and_rejected(client, monkeypatch):
     listing = await client.get(f"{API}/tools")
     names = [tool["name"] for tool in listing.json()["tools"]]
     assert "project_overview" not in names
-    assert names == ["artifact_digest", "version_history"]
+    assert names == ["artifact_digest", "security_scan", "version_history"]
 
     response = await _run_tool(client, project_id, "project_overview")
     assert response.status_code == 404

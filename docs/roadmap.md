@@ -17,7 +17,7 @@
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
 | 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 方向已确认 |
 | 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（第一、二块已完成，2026-11-04） |
-| 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 方向已确认 |
+| 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期（2026-11-04，扫描纯函数 + 内置工具 + 测试/CI 门禁；发布 UI 待 Phase 9） |
 | 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过，2026-11-04 决策：缺域名/DNS/反代外部资源） |
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
 | 10 | 构建终端与实时反馈 | 预览区旁实时展示构建 stdout/stderr、文件创建、错误日志，让用户看到 Agent 实际在做什么。 | 5 | 约 1 周 | Phase 1 | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 5） |
@@ -114,7 +114,7 @@
 | 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 5/11） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；已完成 429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁 |
 | 8 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批） | Phase 5 | Phase 17 之后 | Phase 4 | 核心差异化能力，但先保证可安全对外 |
 | 9 | 工具与集成框架（内置工具、MCP、外部连接器） | Phase 6 | Phase 5 之后（可提前做内置工具） | Phase 4（或 Phase 5） | 多 Agent 需要工具才能落地；先内置后扩展 |
-| 10 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | Phase 6 之后、发布前 | Phase 1、Phase 6 | 作为内置工具实现；为 Phase 9 发布提供门禁 |
+| 10 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期（2026-11-04） | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
 | 11 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | **跳过 / 暂缓** | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
 | 12 | 发布与部署（公开 URL、自定义域名、回滚、自托管导出） | Phase 9 | **暂缓（连带于 Phase 8）** | Phase 8、Phase 7 | 依赖生产预览通道；Phase 8 暂缓则本项无法独立开工 |
 | 13 | 构建终端与实时反馈（stdout/stderr、文件创建、错误日志） | Phase 10 | 已完成（2026-11-04，临时提前） | Phase 1 | 只依赖沙箱与任务执行；已完成 SSE 事件流、构建终端面板与刷新回看，Phase 5 仍为下一轮首位 |
@@ -186,7 +186,7 @@
 | 请求体大小限制 | artifact_html 无上限 | 限制 artifact 最大体积（如 5MB），超限 413 `ARTIFACT_TOO_LARGE` | 与 Phase 16 同期（已逾期） |
 | 速率限制 | 无 | auth 接口防暴力破解；artifact/build 接口防 DoS；按 IP + 用户限流 | 与 Phase 16 同期（已逾期） |
 | 沙箱资源隔离 | ✅ 已实施 | Docker `--read-only`、`--cap-drop=ALL`、CPU/内存/PID 限制、只读挂载 | Phase 1（已完成） |
-| artifact HTML 安全 | 沙箱内渲染已实施；发布前扫描未实施 | 沙箱内渲染（脱离主站同源）+ 发布前安全扫描 | Phase 1（已完成）+ Phase 7（待排期） |
+| artifact HTML 安全 | 沙箱内渲染已实施；发布前扫描已实施首期（纯函数 + 内置工具 + 测试/CI 门禁） | 沙箱内渲染（脱离主站同源）+ 发布前安全扫描 | Phase 1 + Phase 7 首期（均已完成） |
 
 ### P1 — 多用户与数据安全（随核心功能落地）
 
@@ -222,7 +222,7 @@ Phase 16 ── 统一错误响应契约 + 前端可读错误 + 日志脱敏
 Phase 17 ── 登录/会话 + 多用户数据隔离 + 越权访问控制
 ```
 
-> **说明**：当前应用尚未跑过自动化安全扫描（SAST/DAST）。Phase 7 的安全扫描工具是面向"产物 HTML"的；对"平台自身代码"的安全扫描建议在 Phase 8/9 前引入 CI 级别的 SAST（如 Semgrep/Bandit）和依赖审计（pip-audit），作为质量门禁的一部分。
+> **说明**：Phase 7 首期已对"产物 HTML"做扫描，并把密钥/`.env`/日志脱敏与沙箱参数检查接入 `pytest` 与安全 CI 工作流；仍未引入对"平台自身代码"的 SAST/DAST（如 Semgrep/Bandit）与依赖审计（pip-audit），建议在 Phase 8/9 前补齐。
 
 ## 代码质量门禁（横切关注点）
 
@@ -504,6 +504,15 @@ Phase 17 ── 登录/会话 + 多用户数据隔离 + 越权访问控制
   - 扫描规则集与覆盖范围（密钥正则、CSP、XSS、外链白名单等）。
   - 严重等级阈值与发布门禁策略（哪些级别阻断、哪些允许带风险发布）。
   - 首期可简化为不依赖 Phase 6、直接在 artifact 路由后调用扫描函数。
+- **首期实施结果（2026-11-04）**：
+  - 决策落地：`high`/`critical` 阻断，`medium`/`low` 只提示；产物扫描不依赖网络与外部服务，纯函数放在 `services/security_scan.py`。
+  - HTML 判定：外链资源、外部 `<script src>`、`javascript:`/危险 `data:` 协议、`on*` 内联事件、内联脚本、`eval`/`new Function`/`document.write`、iframe/object/embed、外部表单 action、`base`、meta refresh、外部样式 `@import`/`url()`、`target=_blank` 缺 `noopener`、缺失 CSP 与 `unsafe-inline`/`unsafe-eval`/`script-src *`。
+  - 密钥扫描：私钥、AWS/GitHub/Slack/Google/模型供应商 key、硬编码凭据赋值、带密码连接串、Bearer token；证据掩码，不回显完整值。
+  - 仓库与日志门禁：生产代码全量扫描、`.env` 是否被 git 跟踪、日志脱敏回归，均在 `pytest tests` 中失败即失败。
+  - 沙箱门禁：`build_run_command` 抽出纯函数，`evaluate_sandbox_policy` 检查 `--read-only`、`--cap-drop=ALL`、`no-new-privileges`、CPU/内存/PID、`:ro` 挂载、`--tmpfs noexec`、`127.0.0.1` 端口绑定；`--network=bridge` 作为中危出站风险记录，改 `none` 前需确认 nginx 不依赖外网。
+  - 工具接入：`security_scan` 注册为只读、`artifact:read`、项目级内置工具，扫描当前版本产物并返回 `status`/`blocked`/`counts`/`findings`/`summary`。
+  - 自动化：新增 `tests/security/` 门禁目录与 `.github/workflows/security-gate.yml`（ruff + 纯函数/仓库/沙箱测试），不依赖 PostgreSQL/Docker。
+  - 未做：一键修复建议、扫描中/通过/发现的 UI、发布前阻断交互；这些依赖 Phase 9 发布流程，待其恢复后接。
 
 ### Phase 8：生产预览通道
 - 当前 `preview_url` 绑定 `127.0.0.1`，仅本机可访问。

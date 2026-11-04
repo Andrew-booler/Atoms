@@ -15,7 +15,7 @@ def test_builtin_tools_are_registered_and_valid(monkeypatch):
     builtin_tools.register_builtin_tools()
 
     names = [spec.name for spec in tool_registry.list_tools(tool_registry.TOOL_SOURCE_BUILTIN)]
-    assert names == ["artifact_digest", "project_overview", "version_history"]
+    assert names == ["artifact_digest", "project_overview", "security_scan", "version_history"]
     assert tool_registry.validate_registry() == []
     assert all(spec.project_scoped for spec in tool_registry.list_tools())
 

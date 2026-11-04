@@ -74,6 +74,47 @@ http {
 """
 
 
+#: 静态预览容器的网络模式。bridge 具备出站能力，风险由 Phase 7 的
+#: ``evaluate_sandbox_policy`` 识别；收紧为 none 前需确认 nginx 不再依赖外部网络。
+SANDBOX_NETWORK_MODE = "bridge"
+
+
+def build_run_command(
+    *,
+    container_name: str,
+    sandbox_id: str,
+    cpu_limit: float,
+    memory_limit: str,
+    pids_limit: int,
+    port: int,
+    workspace: Path,
+    nginx_conf: Path,
+    sandbox_image: str,
+) -> list[str]:
+    """构造 ``docker run`` 命令；抽成纯函数供安全门禁直接检查实际参数。"""
+    return [
+        "docker", "run", "-d",
+        "--name", container_name,
+        "--rm",
+        "--label", f"{CONTAINER_LABEL}={CONTAINER_LABEL_VALUE}",
+        "--label", f"{EXECUTION_LABEL}={sandbox_id}",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--cpus={cpu_limit}",
+        f"--memory={memory_limit}",
+        f"--pids-limit={pids_limit}",
+        f"--network={SANDBOX_NETWORK_MODE}",
+        "-p", f"127.0.0.1:{port}:80",
+        "-v", f"{workspace}:/usr/share/nginx/html:ro",
+        "-v", f"{nginx_conf}:/etc/nginx/nginx.conf:ro",
+        "--tmpfs", "/tmp:rw,noexec,size=16m",
+        "--entrypoint", "nginx",
+        sandbox_image,
+        "-g", "daemon off;",
+    ]
+
+
 def _env_int(name: str, default: int) -> int:
     """读取整型环境变量，缓存到 settings 避免重复查。"""
     return get_env_int(name, default=default)
@@ -290,27 +331,17 @@ class ExecutionService:
             nginx_conf = self._ensure_nginx_conf()
             container_name = f"{CONTAINER_PREFIX}{sandbox_id}"
 
-            cmd = [
-                "docker", "run", "-d",
-                "--name", container_name,
-                "--rm",
-                "--label", f"{CONTAINER_LABEL}={CONTAINER_LABEL_VALUE}",
-                "--label", f"{EXECUTION_LABEL}={sandbox_id}",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                f"--cpus={self.cpu_limit}",
-                f"--memory={self.memory_limit}",
-                f"--pids-limit={self.pids_limit}",
-                "--network=bridge",
-                "-p", f"127.0.0.1:{port}:80",
-                "-v", f"{workspace}:/usr/share/nginx/html:ro",
-                "-v", f"{nginx_conf}:/etc/nginx/nginx.conf:ro",
-                "--tmpfs", "/tmp:rw,noexec,size=16m",
-                "--entrypoint", "nginx",
-                self.sandbox_image,
-                "-g", "daemon off;",
-            ]
+            cmd = build_run_command(
+                container_name=container_name,
+                sandbox_id=sandbox_id,
+                cpu_limit=self.cpu_limit,
+                memory_limit=self.memory_limit,
+                pids_limit=self.pids_limit,
+                port=port,
+                workspace=workspace,
+                nginx_conf=nginx_conf,
+                sandbox_image=self.sandbox_image,
+            )
 
             try:
                 result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)

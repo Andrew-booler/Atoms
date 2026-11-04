@@ -1,11 +1,13 @@
-"""Phase 6 最小可用内置工具集（只读、无外部网络调用）。
+"""Phase 6/7 内置工具集（只读、无外部网络调用）。
 
-三个工具都按 user_id + project_id 查询，供 Agent 在生成前后获取项目上下文：
+四个工具都按 user_id + project_id 查询，供 Agent 与发布前检查使用：
 - ``project_overview``：项目摘要与版本数量；
 - ``version_history``：最近版本列表；
-- ``artifact_digest``：当前产物的大小、短哈希与结构指标（不返回 HTML 正文）。
+- ``artifact_digest``：当前产物的大小、短哈希与结构指标（不返回 HTML 正文）；
+- ``security_scan``：对当前产物做 XSS/外链/密钥扫描，返回结构化门禁报告。
 """
 import hashlib
+from typing import Any
 
 from pydantic import Field
 from sqlalchemy import func, select
@@ -14,6 +16,7 @@ from core import error_codes
 from core.exceptions import NotFoundError
 from models.projects import Projects
 from models.studio_versions import Studio_versions
+from services import security_scan
 from services.tool_executor import ARTIFACT_READ, PROJECT_READ, ToolContext
 from services.tool_registry import TOOL_SOURCE_BUILTIN, ToolInput, ToolSpec, register_tool
 
@@ -33,6 +36,19 @@ async def _load_owned_project(ctx: ToolContext) -> Projects:
     if project is None:
         raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     return project
+
+
+async def _load_current_version(ctx: ToolContext, project: Projects) -> Studio_versions | None:
+    """按 current_version（版本序号）取当前产物；无当前版本时返回 None。"""
+    if not project.current_version:
+        return None
+    return await ctx.db.scalar(
+        select(Studio_versions).where(
+            Studio_versions.version_no == project.current_version,
+            Studio_versions.user_id == ctx.user_id,
+            Studio_versions.project_id == ctx.project_id,
+        )
+    )
 
 
 async def project_overview(ctx: ToolContext, _payload: EmptyInput) -> dict:
@@ -82,15 +98,7 @@ async def version_history(ctx: ToolContext, payload: VersionHistoryInput) -> dic
 
 async def artifact_digest(ctx: ToolContext, _payload: EmptyInput) -> dict:
     project = await _load_owned_project(ctx)
-    if not project.current_version:
-        return {"available": False}
-    row = await ctx.db.scalar(
-        select(Studio_versions).where(
-            Studio_versions.version_no == project.current_version,
-            Studio_versions.user_id == ctx.user_id,
-            Studio_versions.project_id == ctx.project_id,
-        )
-    )
+    row = await _load_current_version(ctx, project)
     if row is None:
         return {"available": False}
     html = row.artifact_html or ""
@@ -104,6 +112,24 @@ async def artifact_digest(ctx: ToolContext, _payload: EmptyInput) -> dict:
         "has_doctype": lowered.lstrip().startswith("<!doctype"),
         "headings": lowered.count("<h1") + lowered.count("<h2") + lowered.count("<h3"),
     }
+
+
+async def security_scan_artifact(ctx: ToolContext, _payload: EmptyInput) -> dict[str, Any]:
+    """扫描当前版本 HTML，输出结构化发现与是否阻断发布。"""
+    project = await _load_owned_project(ctx)
+    row = await _load_current_version(ctx, project)
+    if row is None:
+        return {"available": False}
+    html = row.artifact_html or ""
+    report = security_scan.scan_artifact(html, source=f"version:{row.version_no}")
+    report.update(
+        {
+            "available": True,
+            "version_no": row.version_no,
+            "bytes": len(html.encode("utf-8")),
+        }
+    )
+    return report
 
 
 _BUILTIN_SPECS = (
@@ -133,6 +159,15 @@ _BUILTIN_SPECS = (
         project_scoped=True,
         input_model=EmptyInput,
         handler=artifact_digest,
+    ),
+    ToolSpec(
+        name="security_scan",
+        description="扫描当前版本产物的 XSS、外链、内联脚本与硬编码密钥，返回门禁报告。",
+        source=TOOL_SOURCE_BUILTIN,
+        permission=ARTIFACT_READ,
+        project_scoped=True,
+        input_model=EmptyInput,
+        handler=security_scan_artifact,
     ),
 )
 

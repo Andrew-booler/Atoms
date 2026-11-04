@@ -1,0 +1,30 @@
+name: Security Gate
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  security-gate:
+    name: Secret / XSS / Sandbox gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Ruff
+        run: ruff check .
+      - name: Security scanning tests
+        # 只跑不依赖 PostgreSQL/Docker 的纯函数与仓库门禁；失败即阻断。
+        run: pytest tests/security tests/unit/test_security_scan.py -o addopts="" -q
