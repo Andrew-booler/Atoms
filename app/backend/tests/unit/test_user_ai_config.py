@@ -126,6 +126,24 @@ def test_user_provider_is_first_in_chain(monkeypatch):
     assert aihub.has_configured_provider() is True
 
 
+def test_providers_for_returns_only_user_provider(monkeypatch):
+    """请求内激活用户配置时，生成链不得再追加系统供应商。"""
+    monkeypatch.setenv("APP_AI_ALIYUN_API_KEY", "system-key")
+    user = _provider(user_ai_config.USER_PROVIDER_NAME, "user-model")
+    token = aihub.set_user_provider(user)
+    try:
+        assert aihub.providers_for("aliyun", "qwen3.8-flash") == [user]
+    finally:
+        aihub.reset_user_provider(token)
+
+
+def test_default_name_uses_existing_count_and_skips_taken():
+    assert user_ai_config._default_name([]) == "模型1"
+    assert user_ai_config._default_name(["模型1", "模型2"]) == "模型3"
+    assert user_ai_config._default_name(["模型2"]) == "模型3"
+    assert user_ai_config._default_name(["我的模型", "模型2"]) == "模型3"
+
+
 async def test_user_provider_failure_falls_back_and_marks_system():
     user_client = _FakeClient([_auth_error()])
     system_client = _FakeClient(["系统默认回复"])

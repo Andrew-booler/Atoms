@@ -39,7 +39,8 @@ export function RequirementComposer({
     el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
   }, [value]);
 
-  const canSubmit = value.trim().length > 0 && !busy && !disabled;
+  const locked = disabled || models.length === 0;
+  const canSubmit = value.trim().length > 0 && !busy && !locked;
 
   return (
     <div className="border-t border-line bg-paper px-4 py-3">
@@ -50,7 +51,7 @@ export function RequirementComposer({
               <button
                 key={item}
                 type="button"
-                disabled={busy || disabled}
+                disabled={busy || locked}
                 onClick={() => {
                   onChange(item);
                   areaRef.current?.focus();
@@ -66,7 +67,7 @@ export function RequirementComposer({
         <div
           className={cn(
             'rounded-[10px] border bg-paper transition-colors',
-            disabled ? 'border-line opacity-60' : 'border-line-strong focus-within:border-ink-faint'
+            locked ? 'border-line opacity-60' : 'border-line-strong focus-within:border-ink-faint'
           )}
         >
           <textarea
@@ -80,7 +81,7 @@ export function RequirementComposer({
               }
             }}
             rows={2}
-            disabled={disabled}
+            disabled={locked}
             placeholder={placeholder}
             aria-label="描述你想要的应用"
             className="studio-scroll block max-h-[168px] w-full resize-none bg-transparent px-3 pt-2.5 text-[13.5px] leading-[1.6] text-ink placeholder:text-ink-faint focus:outline-none disabled:cursor-not-allowed"

@@ -109,6 +109,16 @@ _STAGE_TEXT: Dict[str, Tuple[str, str]] = {
 
 
 # ---------- Helpers ----------
+def _config_id(profile: Optional[str]) -> Optional[int]:
+    """前端把用户自选配置的 id 作为 profile 传入；非法值按未指定处理。"""
+    if not profile:
+        return None
+    try:
+        return int(profile)
+    except (TypeError, ValueError):
+        return None
+
+
 def _plan_request_text(plan: dict) -> str:
     return "\n".join([plan.get("summary", ""), "", *[
         f"{i}. {step.get('title', '')} — {step.get('detail', '')}"
@@ -641,11 +651,25 @@ def _artifact_task_summary(_kwargs: Dict[str, Any], result: Any) -> Dict[str, An
 @router.get("/models", response_model=ModelsResponse)
 async def list_models(
     current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> ModelsResponse:
-    """可切换的 AI 配置；前端只拿到 profile 与模型 id，不接触任何密钥。"""
+    """可切换的模型选项：数量与用户已添加的 API Key 一一对应。"""
+    rows = await user_ai_config.list_configs(db, current_user.id)
+    profiles = [
+        ModelOption(
+            key=str(row.id),
+            model=row.model,
+            label=row.name,
+            hint=f"自选接入 · {row.model}",
+            provider=user_ai_config.USER_PROVIDER_NAME,
+            provider_label="自选接入",
+            model_label=row.model,
+        )
+        for row in rows
+    ]
     return ModelsResponse(
-        profiles=[ModelOption(**item) for item in studio_ai.available_models()],
-        default_profile=studio_ai.DEFAULT_PROFILE,
+        profiles=profiles,
+        default_profile=profiles[0].key if profiles else "",
     )
 
 
@@ -1193,7 +1217,9 @@ async def plan(
         ctx, "plan", *_STAGE_TEXT["plan"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
-        async with user_ai_config.activate_user_provider(db, current_user.id):
+        async with user_ai_config.activate_user_provider(
+            db, current_user.id, _config_id(data.profile)
+        ) as provider:
             orchestrator = _agent_runner(
                 db,
                 user_id=current_user.id,
@@ -1223,7 +1249,7 @@ async def plan(
                 error_codes.STUDIO_PLAN_INVALID, details={"reason": str(exc)}
             ) from exc
         text = _plan_to_text(payload)
-        model = studio_ai.resolve_model(data.profile)
+        model = provider.model if provider is not None else studio_ai.resolve_model(data.profile)
 
         project = await _load_project(db, project_id, current_user.id)
         existing = (await db.execute(select(Studio_messages).where(
@@ -1291,7 +1317,9 @@ async def outline(
         ctx, "outline", *_STAGE_TEXT["outline"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
-        async with user_ai_config.activate_user_provider(db, current_user.id):
+        async with user_ai_config.activate_user_provider(
+            db, current_user.id, _config_id(data.profile)
+        ) as provider:
             orchestrator = _agent_runner(
                 db,
                 user_id=current_user.id,
@@ -1325,7 +1353,10 @@ async def outline(
             raise ProviderError(
                 error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
             ) from exc
-        return OutlineResponse(outline=payload, model=studio_ai.resolve_model(data.profile))
+        return OutlineResponse(
+            outline=payload,
+            model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
+        )
 
 
 async def _try_run_preview(
@@ -1385,7 +1416,9 @@ async def artifact(
         ctx, "artifact", *_STAGE_TEXT["artifact"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
     ):
-        async with user_ai_config.activate_user_provider(db, current_user.id):
+        async with user_ai_config.activate_user_provider(
+            db, current_user.id, _config_id(data.profile)
+        ) as provider:
             orchestrator = _agent_runner(
                 db,
                 user_id=current_user.id,
@@ -1415,6 +1448,7 @@ async def artifact(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio artifact failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+            model = provider.model if provider is not None else "mock-fixed-v1"
 
         try:
             artifact_html = validate_artifact_html(artifact_html)
@@ -1493,7 +1527,7 @@ async def artifact(
                     "title": title,
                     "sections": [section.get("name") for section in data.outline.sections],
                     "interactions": data.outline.interactions,
-                    "model": studio_ai.resolve_model(data.profile),
+                    "model": model,
                     "base_version_id": data.base_version_id,
                 },
             )

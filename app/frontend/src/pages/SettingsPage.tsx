@@ -28,8 +28,8 @@ export default function SettingsPage() {
             AI 接入
           </h1>
           <p className="mt-2.5 max-w-[560px] text-[13.5px] leading-[1.7] text-ink-soft">
-            默认使用系统内置的多供应商降级链。你也可以配置自己的 OpenAI 兼容服务，
-            保存后生成调用会优先使用你的配置。
+            必须添加你自己的 OpenAI 兼容 API Key 才能生成。最多可添加 4 个，
+            模型选项数量与 API Key 数量一致，生成调用只使用你配置的服务。
           </p>
 
           <div className="mt-6">
@@ -37,7 +37,7 @@ export default function SettingsPage() {
           </div>
 
           <p className="mt-4 text-[12px] leading-[1.6] text-ink-faint">
-            密钥在服务端加密保存，界面只展示掩码；清除配置后立即回退系统默认供应商。
+            密钥在服务端加密保存，界面只展示掩码；未添加 API Key 时只能查看已有项目，无法生成。
           </p>
 
           <div className="mt-10">

@@ -53,6 +53,8 @@ AUTH_EMAIL_TAKEN = "AUTH_EMAIL_TAKEN"
 AUTH_FORBIDDEN = "AUTH_FORBIDDEN"
 AUTH_PROVIDER_UNAVAILABLE = "AUTH_PROVIDER_UNAVAILABLE"
 
+AI_CONFIG_LIMIT = "AI_CONFIG_LIMIT"
+
 #: 越权与资源不存在统一使用 404，避免泄露“该资源存在但不属于你”。
 RESOURCE_NOT_FOUND = "RESOURCE_NOT_FOUND"
 
@@ -113,6 +115,7 @@ ERROR_MESSAGES: dict[str, str] = {
     AUTH_FORBIDDEN: "没有权限执行该操作。",
     RESOURCE_NOT_FOUND: "资源不存在或已被删除。",
     AUTH_PROVIDER_UNAVAILABLE: "登录服务暂时不可用，请稍后重试。",
+    AI_CONFIG_LIMIT: "最多只能添加 4 个 API Key，请先删除后再添加。",
     RATE_LIMITED: "操作过于频繁，请稍后再试。",
     INTERNAL_ERROR: "服务器内部错误，请稍后重试。",
     INTERNAL_VALIDATION_FAILED: "请求参数有误，请检查后重试。",

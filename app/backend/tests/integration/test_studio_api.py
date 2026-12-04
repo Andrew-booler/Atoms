@@ -188,13 +188,34 @@ async def test_integration_07_outline_route(client):
     assert data["outline"]["sections"]
 
 
-# 集成-08：list_models —— 可切换模型配置
+# 集成-08：list_models —— 未配置 API Key 时没有任何模型选项
 async def test_integration_08_list_models(client):
     resp = await client.get(f"{API}/models")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["default_profile"] == "balanced"
-    assert [p["key"] for p in data["profiles"]] == ["balanced", "fast", "quality"]
+    assert data["default_profile"] == ""
+    assert data["profiles"] == []
+
+
+# 集成-08b：list_models —— 选项数量与用户添加的 API Key 一一对应
+async def test_integration_08b_list_models_follows_user_configs(client):
+    payload = {
+        "base_url": "https://api.example/v1",
+        "api_key": "sk-1234567890abcd",
+        "model": "demo-model",
+    }
+    first = await client.post(
+        "/api/v1/user/ai-config", json={**payload, "name": "我的模型"}
+    )
+    assert first.status_code == 201
+    second = await client.post("/api/v1/user/ai-config", json=payload)
+    assert second.status_code == 201
+
+    data = (await client.get(f"{API}/models")).json()
+    assert [p["key"] for p in data["profiles"]] == ["1", "2"]
+    assert [p["label"] for p in data["profiles"]] == ["我的模型", "模型2"]
+    assert data["profiles"][0]["model"] == "demo-model"
+    assert data["default_profile"] == "1"
 
 
 # 集成-09：get_version + get_project current_artifact + restore 404

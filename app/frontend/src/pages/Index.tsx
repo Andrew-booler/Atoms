@@ -27,7 +27,7 @@ export default function StudioPage() {
   const [requirement, setRequirement] = useState('');
   const [revision, setRevision] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [profile, setProfile] = useState('balanced');
+  const [profile, setProfile] = useState('');
   const [busy, setBusy] = useState(false);
   const [stageLabel, setStageLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -55,12 +55,12 @@ export default function StudioPage() {
 
   useEffect(() => {
     void operation.run(async () => {
-      setStageLabel('正在读取共享项目与模拟配置…');
+      setStageLabel('正在读取共享项目与模型配置…');
       try {
         setProjects(await studioApi.listProjects());
         const response = await studioApi.models();
         setModels(response.profiles);
-        setProfile(response.default_profile);
+        setProfile(response.profiles[0]?.key ?? response.default_profile);
       } finally { setStageLabel(''); }
     });
   }, [operation]);
@@ -94,7 +94,7 @@ export default function StudioPage() {
 
   const submitRequirement = () => {
     const text = requirement.trim();
-    if (!text || operation.busy) return;
+    if (!text || operation.busy || models.length === 0) return;
     const selectedProfile = profile;
     let project = activeProject;
     let savedMessage: StudioMessage | null = null;
@@ -197,7 +197,7 @@ export default function StudioPage() {
 
   const submitRevision = () => {
     const note = revision.trim();
-    if (!note || operation.busy || !activeProject || activeVersion == null) return;
+    if (!note || operation.busy || !activeProject || activeVersion == null || models.length === 0) return;
     const projectId = activeProject.id;
     const selectedProfile = profile;
     const baseVersion = versions.find(item => item.version_no === activeVersion);
@@ -262,12 +262,34 @@ export default function StudioPage() {
     <main className="flex min-w-0 flex-1 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-4">
         <button aria-label="打开项目列表" disabled={busy} onClick={() => setDrawer(true)} className="p-2 md:hidden"><Menu size={18} /></button>
-        <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `v${activeProject.current_version ?? 0} · ${activeProject.version_count} 个版本` : '共享工作台 · 预置模拟输出'}</p></div>
+        <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `v${activeProject.current_version ?? 0} · ${activeProject.version_count} 个版本` : '共享工作台'}</p></div>
         <div className="ml-auto flex gap-1 lg:hidden">{(['chat', 'preview'] as const).map(tab => <button key={tab} disabled={busy} onClick={() => setMobileTab(tab)} className={cn('rounded px-2 py-1 text-xs', mobileTab === tab ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft')}>{tab === 'chat' ? '对话' : '预览'}</button>)}</div>
       </header>
       <div className="flex min-h-0 flex-1">
         <section aria-label="需求对话" className={cn('flex min-h-0 w-full flex-col lg:w-[46%] lg:border-r lg:border-line', mobileTab === 'preview' && 'hidden lg:flex')}>
-          {messages.length === 0 && !busy && !error ? <div className="flex flex-1 flex-col justify-center px-6"><h2 className="text-[22px] font-semibold text-ink">描述需求，先看计划，<br />确认后查看固定预览。</h2><p className="mt-3 text-sm leading-7 text-ink-soft">本阶段使用预置模拟计划、结构和HTML，不调用真实模型。每次成功构建保存为独立历史版本。</p></div> : <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} />}
+          {messages.length === 0 && !busy && !error ? (
+            <div className="flex flex-1 flex-col justify-center px-6">
+              <h2 className="text-[22px] font-semibold text-ink">
+                描述需求，先看计划，<br />确认后查看固定预览。
+              </h2>
+              <p className="mt-3 text-sm leading-7 text-ink-soft">
+                {models.length === 0
+                  ? '请先在设置中添加自己的 API Key。添加前输入框不可用，只能查看已有项目。'
+                  : '生成会调用你配置的 API。每次成功构建会保存为独立历史版本。'}
+              </p>
+              {models.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings')}
+                  className="mt-4 inline-flex h-9 w-fit items-center rounded-md bg-brand px-3 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90"
+                >
+                  去设置添加 API Key
+                </button>
+              )}
+            </div>
+          ) : (
+            <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} />
+          )}
           <BuildTerminal events={terminal.events} running={terminal.running} error={terminal.error} />
           {activeProject && activeVersion != null && (
             <div className="border-t border-line bg-paper px-4 py-2">
@@ -278,13 +300,13 @@ export default function StudioPage() {
                   onKeyDown={event => { if (event.key === 'Enter' && !operation.busy && revision.trim()) submitRevision(); }}
                   placeholder="对当前成品提修改意见，例如：把标题改成红色"
                   aria-label="修改意见"
-                  disabled={busy}
+                  disabled={busy || models.length === 0}
                   className="min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-3 py-2 text-[13px] leading-[1.5] text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-ink-faint disabled:opacity-60"
                 />
                 <button
                   type="button"
                   onClick={submitRevision}
-                  disabled={!revision.trim() || busy}
+                  disabled={!revision.trim() || busy || models.length === 0}
                   className="inline-flex h-9 shrink-0 items-center rounded-md bg-brand px-3 text-[12.5px] font-medium text-white transition-colors hover:bg-[#A93A0A] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   生成新版本
@@ -292,7 +314,19 @@ export default function StudioPage() {
               </div>
             </div>
           )}
-          <RequirementComposer value={requirement} onChange={value => { if (!operation.busy) setRequirement(value); }} onSubmit={submitRequirement} busy={busy} disabled={busy} placeholder={activeProject ? '继续输入，例如：增加备注' : '输入需求，例如：记录饮水'} models={models} profile={profile} onProfileChange={value => { if (!operation.busy) setProfile(value); }} suggestions={!messages.length ? SUGGESTIONS : []} hint="先取得模拟计划，确认后保存模拟HTML与版本。" />
+          <RequirementComposer
+            value={requirement}
+            onChange={value => { if (!operation.busy && models.length > 0) setRequirement(value); }}
+            onSubmit={submitRequirement}
+            busy={busy}
+            disabled={busy || models.length === 0}
+            placeholder={models.length === 0 ? '请先在设置中添加 API Key' : activeProject ? '继续输入，例如：增加备注' : '输入需求，例如：记录饮水'}
+            models={models}
+            profile={profile}
+            onProfileChange={value => { if (!operation.busy) setProfile(value); }}
+            suggestions={!messages.length && models.length > 0 ? SUGGESTIONS : []}
+            hint={models.length === 0 ? '添加 API Key 后才能输入并生成。' : '先取得计划，确认后保存 HTML 与版本。'}
+          />
         </section>
         <div className={cn('min-h-0 flex-1 lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>
           {editing && artifactHtml ? (

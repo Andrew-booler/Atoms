@@ -2,7 +2,7 @@
 
 纯函数与实例方法，不连接数据库、不发网络请求。
 """
-from services import studio_output
+from services import aihub, studio_output
 
 HYDRATION_REQ = "一个记录每日饮水量的追踪器，带进度环"
 
@@ -67,13 +67,21 @@ async def test_artifact_returns_example_html():
     assert "每日饮水追踪器" in html
 
 
-def test_resolve_model_and_available_models():
-    models = studio_output.available_models()
-    assert [m["key"] for m in models] == ["balanced", "fast", "quality"]
-    for m in models:
-        assert m["model"] == "mock-fixed-v1"
-    for profile in (None, "balanced", "fast", "quality", "unknown"):
-        assert studio_output.resolve_model(profile) == "mock-fixed-v1"
+def test_resolve_model_follows_active_user_provider():
+    assert studio_output.resolve_model(None) == "mock-fixed-v1"
+
+    provider = aihub.ProviderConfig(
+        name="user_custom",
+        base_url="https://api.example/v1",
+        api_key="sk-secret",
+        model="user-model",
+    )
+    token = aihub.set_user_provider(provider)
+    try:
+        assert studio_output.resolve_model("1") == "user-model"
+        assert isinstance(studio_output.get_provider(), studio_output.RealOutputProvider)
+    finally:
+        aihub.reset_user_provider(token)
 
 
 def _patch_ai(monkeypatch, calls):
@@ -94,19 +102,17 @@ def _patch_ai(monkeypatch, calls):
     monkeypatch.setattr(studio_output.studio_ai, "generate_artifact", fake_artifact)
 
 
-async def test_real_output_provider_short_circuits_example(monkeypatch):
+async def test_real_output_provider_never_short_circuits_example(monkeypatch):
+    """已配置用户 API 后，即使命中示例文本也必须真实调用。"""
     calls = []
     _patch_ai(monkeypatch, calls)
     provider = studio_output.RealOutputProvider()
 
     plan = await provider.plan(HYDRATION_REQ)
-    assert plan["summary"] == "做一个带进度环的每日饮水追踪器"
-    outline = await provider.outline(HYDRATION_REQ, plan)
-    assert outline["title"] == "每日饮水追踪器"
-    html = await provider.artifact(HYDRATION_REQ, plan, outline)
-    assert "每日饮水追踪器" in html
-    assert "进度环" in html
-    assert calls == []
+    assert plan == {"summary": "计划"}
+    assert await provider.outline(HYDRATION_REQ, plan) == {"title": "结构"}
+    assert await provider.artifact(HYDRATION_REQ, plan, {}) == "<html></html>"
+    assert [c[0] for c in calls] == ["plan", "outline", "artifact"]
 
 
 async def test_real_output_provider_delegates(monkeypatch):

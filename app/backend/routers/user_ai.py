@@ -12,11 +12,10 @@ from core.user_ai_crypto import decrypt_api_key
 from dependencies.auth import get_current_user
 from schemas.auth import UserResponse
 from schemas.user_ai import (
-    AIConfigDeleteResponse,
+    AIConfigCreate,
     AIConfigResponse,
     AIConfigTestRequest,
     AIConfigTestResponse,
-    AIConfigUpsert,
 )
 from services import user_ai_config
 
@@ -26,42 +25,44 @@ router = APIRouter(prefix="/api/v1/user/ai-config", tags=["user-ai"])
 
 
 @router.get("", response_model=AIConfigResponse)
-async def read_config(
+async def read_configs(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> AIConfigResponse:
-    row = await user_ai_config.load_config(db, current_user.id)
-    return AIConfigResponse(**user_ai_config.response_payload(row))
+    rows = await user_ai_config.list_configs(db, current_user.id)
+    return AIConfigResponse(**user_ai_config.list_payload(rows))
 
 
-@router.put("", response_model=AIConfigResponse)
-async def upsert_config(
-    data: AIConfigUpsert,
+@router.post("", response_model=AIConfigResponse, status_code=201)
+async def create_config(
+    data: AIConfigCreate,
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> AIConfigResponse:
-    row = await user_ai_config.save_config(
+    await user_ai_config.create_config(
         db,
         current_user.id,
+        name=data.name,
         base_url=data.base_url,
         api_key=data.api_key,
         model=data.model,
     )
+    rows = await user_ai_config.list_configs(db, current_user.id)
     return AIConfigResponse(
-        **user_ai_config.response_payload(row, message="已启用自选接入。")
+        **user_ai_config.list_payload(rows, message="已添加自选模型。")
     )
 
 
-@router.delete("", response_model=AIConfigDeleteResponse)
-async def clear_config(
+@router.delete("/{config_id}", response_model=AIConfigResponse)
+async def delete_config(
+    config_id: int,
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> AIConfigDeleteResponse:
-    deleted = await user_ai_config.delete_config(db, current_user.id)
-    if not deleted:
-        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
-    return AIConfigDeleteResponse(
-        deleted=True, message="已清除自选接入，后续将使用系统默认供应商。"
+) -> AIConfigResponse:
+    await user_ai_config.delete_config(db, current_user.id, config_id)
+    rows = await user_ai_config.list_configs(db, current_user.id)
+    return AIConfigResponse(
+        **user_ai_config.list_payload(rows, message="已删除该模型配置。")
     )
 
 
@@ -71,8 +72,12 @@ async def test_config(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> AIConfigTestResponse:
-    """测试连通性：可传未保存的草稿，缺省时使用已保存配置。"""
-    row = await user_ai_config.load_config(db, current_user.id)
+    """测试连通性：可传未保存的草稿或指定已保存配置；缺省时使用第一条。"""
+    config_id = data.config_id if data else None
+    row = await user_ai_config.load_config(db, current_user.id, config_id)
+    if config_id is not None and row is None:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+
     base_url = (data.base_url if data else None) or (row.base_url if row else None)
     model = (data.model if data else None) or (row.model if row else None)
     api_key = (data.api_key if data else None) or None
