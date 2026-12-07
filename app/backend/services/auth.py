@@ -12,6 +12,7 @@ from core import error_codes
 from core.auth import create_access_token
 from core.config import settings
 from core.exceptions import AuthError, ConflictError
+from core.log_redaction import mask_email
 from core.password import hash_password, verify_password
 from models.auth import User
 from schemas.auth import UserResponse
@@ -34,6 +35,11 @@ class AuthService:
             await self.db.execute(select(User.id).where(User.email == normalized))
         ).scalar_one_or_none()
         if existing is not None:
+            logger.warning(
+                "注册失败：邮箱已存在 email=%s code=%s",
+                mask_email(normalized),
+                error_codes.AUTH_EMAIL_TAKEN,
+            )
             raise ConflictError(error_codes.AUTH_EMAIL_TAKEN)
 
         display_name = (name or "").strip() or normalized.split("@", 1)[0]
@@ -52,6 +58,11 @@ class AuthService:
         except IntegrityError as exc:
             # 并发注册同一邮箱时由唯一索引兜底。
             await self.db.rollback()
+            logger.warning(
+                "注册失败：邮箱唯一约束冲突 email=%s exception=%s",
+                mask_email(normalized),
+                type(exc).__name__,
+            )
             raise ConflictError(error_codes.AUTH_EMAIL_TAKEN) from exc
         await self.db.refresh(user)
         return user
@@ -63,6 +74,12 @@ class AuthService:
             await self.db.execute(select(User).where(User.email == normalized))
         ).scalar_one_or_none()
         if user is None or not verify_password(password, user.password_hash):
+            logger.warning(
+                "登录失败：凭据无效 email=%s code=%s user_exists=%s",
+                mask_email(normalized),
+                error_codes.AUTH_INVALID_CREDENTIALS,
+                user is not None,
+            )
             raise AuthError(error_codes.AUTH_INVALID_CREDENTIALS)
 
         user.last_login = _now()

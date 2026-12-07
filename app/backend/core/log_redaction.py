@@ -31,6 +31,19 @@ def _redact_arg(value: object) -> object:
     return redact_sensitive_text(value) if isinstance(value, str) else value
 
 
+def mask_email(email: str | None) -> str:
+    """邮箱脱敏：保留首字符与域名，既能定位账号又不落盘完整地址。"""
+    if not email:
+        return "[未提供]"
+    value = str(email).strip()
+    local, separator, domain = value.partition("@")
+    if not separator:
+        return "***"
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
 def redact_sensitive_text(text: str) -> str:
     """对日志文本做敏感信息替换与长度截断。"""
 

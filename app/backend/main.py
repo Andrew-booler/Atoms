@@ -253,6 +253,12 @@ def health_check():
     return {"status": "healthy"}
 
 
+@app.get("/api/config", include_in_schema=False)
+def runtime_config():
+    """前端运行时配置：同源部署返回空基址，避免前端硬编码端口。"""
+    return {"API_BASE_URL": os.environ.get("VITE_API_BASE_URL", "")}
+
+
 # 可选静态托管：设置 STATIC_DIR 指向前端构建产物目录后启用（同源单镜像部署）。
 _STATIC_DIR = os.environ.get("STATIC_DIR", "").strip()
 if _STATIC_DIR and os.path.isdir(_STATIC_DIR):

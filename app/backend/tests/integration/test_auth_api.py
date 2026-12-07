@@ -61,12 +61,17 @@ async def test_register_duplicate_email_returns_409(api_client):
 async def test_register_rejects_invalid_email(api_client, email):
     response = await _register(api_client, email=email)
     assert response.status_code == 422
-    assert response.json()["code"] == "INTERNAL_VALIDATION_FAILED"
+    body = response.json()
+    assert body["code"] == "INTERNAL_VALIDATION_FAILED"
+    assert body["message"] == "请输入有效的邮箱地址。"
 
 
 async def test_register_rejects_short_password(api_client):
     response = await _register(api_client, password="short")
     assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "INTERNAL_VALIDATION_FAILED"
+    assert body["message"] == "密码至少需要 8 个字符。"
 
 
 async def test_login_succeeds_with_correct_credentials(api_client):
@@ -102,7 +107,9 @@ async def test_login_unknown_email_is_generic_401(api_client):
     )
 
     assert response.status_code == 401
-    assert response.json()["code"] == "AUTH_INVALID_CREDENTIALS"
+    body = response.json()
+    assert body["code"] == "AUTH_INVALID_CREDENTIALS"
+    assert body["message"] == "邮箱或密码不正确，请检查后重试。"
 
 
 async def test_legacy_user_cannot_login(api_client):

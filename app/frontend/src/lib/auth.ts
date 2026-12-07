@@ -41,11 +41,27 @@ export function redirectToLogin(): void {
   window.location.assign(`${LOGIN_PATH}?from=${encodeURIComponent(from)}`);
 }
 
+interface ErrorBody {
+  message?: string;
+  code?: string;
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   if (axios.isAxiosError(error)) {
-    const body = error.response?.data as { message?: string } | undefined;
-    if (body?.message) return body.message;
+    const body = error.response?.data as ErrorBody | undefined;
+    if (body?.message) {
+      // 系统内部错误附带错误码，方便用户向开发者反馈；校验类错误只展示具体原因。
+      if (body.code && body.message.includes('内部错误')) {
+        return `${body.message}（错误码：${body.code}）`;
+      }
+      return body.message;
+    }
+    if (!error.response) {
+      return '无法连接服务器，请确认服务已启动后重试。';
+    }
+    return `请求失败（HTTP ${error.response.status}），请稍后重试。`;
   }
+  if (error instanceof Error && error.message) return error.message;
   return fallback;
 }
 

@@ -5,6 +5,7 @@
 避免测试与线上契约漂移。
 """
 
+import json
 import logging
 import traceback
 
@@ -21,10 +22,48 @@ from core.error_codes import (
     INTERNAL_VALIDATION_FAILED,
 )
 from core.exceptions import AppError, ProviderError
-from core.log_redaction import redact_sensitive_text
+from core.log_redaction import mask_email, redact_sensitive_text
 from services.aihub import AllProvidersFailedError
 
 logger = logging.getLogger(__name__)
+
+_AUTH_VALIDATION_PATHS = ("/api/v1/auth/login", "/api/v1/auth/register")
+
+
+def _auth_validation_message(path: str, errors: list[dict]) -> str | None:
+    """认证接口的校验失败返回具体原因，避免只提示“请求参数有误”。"""
+    if not any(path.startswith(prefix) for prefix in _AUTH_VALIDATION_PATHS):
+        return None
+    for item in errors:
+        loc = [str(part) for part in item.get("loc", ())]
+        field = loc[-1] if loc else ""
+        error_type = item.get("type") or ""
+        ctx = item.get("ctx") or {}
+        if field == "email":
+            return "请输入有效的邮箱地址。"
+        if field == "password":
+            if error_type == "missing":
+                return "请输入密码。"
+            if error_type == "string_too_short":
+                min_length = ctx.get("min_length", 8)
+                return f"密码至少需要 {min_length} 个字符。"
+            if error_type == "string_too_long":
+                return "密码长度超出限制，请缩短后重试。"
+            return "密码格式不正确，请检查后重试。"
+        if field == "name" and error_type == "string_too_long":
+            return "昵称不能超过 255 个字符。"
+    return None
+
+
+def _masked_email_from_body(raw: bytes) -> str:
+    """从请求体中尽力提取邮箱并脱敏；解析失败时返回占位符。"""
+    try:
+        payload = json.loads(raw) if raw else None
+    except (ValueError, UnicodeDecodeError):
+        return mask_email(None)
+    if isinstance(payload, dict) and isinstance(payload.get("email"), str):
+        return mask_email(payload["email"])
+    return mask_email(None)
 
 
 def _error_response(code: str, message: str, http_status: int, details: dict | None = None) -> JSONResponse:
@@ -51,15 +90,28 @@ async def all_providers_failed_handler(request: Request, exc: AllProvidersFailed
 
 
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = exc.errors()
     fields = []
-    for item in exc.errors():
+    for item in errors:
         loc = ".".join(str(part) for part in item.get("loc", ()))
         if loc:
             fields.append(loc)
-    logger.info("%s %s -> %s %s", request.method, request.url.path, INTERNAL_VALIDATION_FAILED, fields)
+    try:
+        raw_body = await request.body()
+    except Exception:  # pragma: no cover - 请求体不可读时仍要返回统一错误
+        raw_body = b""
+    logger.warning(
+        "%s %s -> %s fields=%s email=%s",
+        request.method,
+        request.url.path,
+        INTERNAL_VALIDATION_FAILED,
+        fields,
+        _masked_email_from_body(raw_body),
+    )
+    message = _auth_validation_message(request.url.path, errors) or ERROR_MESSAGES[INTERNAL_VALIDATION_FAILED]
     return _error_response(
         INTERNAL_VALIDATION_FAILED,
-        ERROR_MESSAGES[INTERNAL_VALIDATION_FAILED],
+        message,
         status.HTTP_422_UNPROCESSABLE_ENTITY,
         {"fields": fields} if fields else None,
     )
