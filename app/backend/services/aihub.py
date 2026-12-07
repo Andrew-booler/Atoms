@@ -193,16 +193,29 @@ class ProviderConfig:
     thinking_enabled: bool = False
     thinking_budget: Optional[int] = None
 
+    def _thinking_vendor(self) -> Optional[str]:
+        """识别供应商厂商；自定义配置按 base_url 归类，避免思考参数漏发。"""
+        name = (self.name or "").lower()
+        if name in THINKING_EXTRA_BODY:
+            return name
+        url = (self.base_url or "").lower()
+        if "aliyuncs.com" in url or "dashscope" in url:
+            return "aliyun"
+        if "volces.com" in url or "ark.cn" in url:
+            return "ark"
+        return None
+
     def thinking_extra_body(self) -> Optional[Dict[str, Any]]:
         """按供应商生成独占的思考参数；不支持的供应商返回 None（不传）。"""
-        extra = THINKING_EXTRA_BODY.get(self.name)
+        vendor = self._thinking_vendor()
+        extra = THINKING_EXTRA_BODY.get(vendor) if vendor else None
         if extra is None:
             return None
         body = dict(extra)
-        if self.name == "aliyun" and self.thinking_enabled:
+        if vendor == "aliyun" and self.thinking_enabled:
             body["enable_thinking"] = True
             body["thinking_budget"] = self.thinking_budget or STUDIO_THINKING_BUDGET
-        elif self.name == "ark" and self.thinking_enabled:
+        elif vendor == "ark" and self.thinking_enabled:
             body["reasoning_effort"] = ARK_REASONING_EFFORT
         return body
 

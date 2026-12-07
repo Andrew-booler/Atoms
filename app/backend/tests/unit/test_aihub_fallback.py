@@ -317,6 +317,24 @@ async def test_thinking_disabled_sends_extra_body_per_provider():
     assert "extra_body" not in zhipu.calls[0]
 
 
+async def test_user_custom_aliyun_endpoint_disables_thinking():
+    """自定义接入阿里云兼容端点时，也必须显式关闭思考，避免推理耗尽产物预算。"""
+    client = _FakeClient(["ok"])
+    provider = aihub.ProviderConfig(
+        name="user_custom",
+        base_url="https://ws-example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key="test-key",
+        model="qwen3.8-flash",
+        max_completion_tokens=16,
+        max_concurrency=1,
+        timeout=5.0,
+    )
+
+    await _service([provider], {"user_custom": client}).gentxt(_request())
+
+    assert client.calls[0]["extra_body"] == {"enable_thinking": False}
+
+
 async def test_thinking_enabled_sends_provider_specific_params():
     """开启思考：百炼带 thinking_budget，方舟带 reasoning_effort=high，且互斥。"""
     aliyun = _FakeClient(["ok"])
