@@ -56,13 +56,15 @@ async def test_changes_initial_creates_iteration_and_version_link(client):
         version = await session.get(Studio_versions, body["version"]["id"])
     assert iteration is not None and version is not None
     assert iteration.project_id == project_id
-    assert iteration.generation_mode == "initial"
+    assert iteration.change_kind == "initial"
+    assert iteration.generation_mode == "full"
     assert iteration.iteration_no == 1
     assert iteration.result_version_id == version.id
     assert iteration.plan_payload()["summary"]
     assert iteration.outline_payload()["title"] == fixture["outline"]["title"]
     assert version.iteration_id == iteration.id
-    assert version.generation_mode == "initial"
+    assert version.change_kind == "initial"
+    assert version.generation_mode == "full"
     assert version.outline_json
     manifest = iteration.context_manifest_dict()
     assert manifest is not None
@@ -109,13 +111,13 @@ async def test_changes_revision_persists_revision_note_and_parent(client):
         iteration = await session.get(StudioIteration, body["iteration_id"])
         version = await session.get(Studio_versions, body["version"]["id"])
     assert iteration is not None and version is not None
-    assert iteration.generation_mode == "revision"
+    assert iteration.change_kind == "revision"
     assert iteration.iteration_no == 2
     assert iteration.revision_note == note
     assert iteration.parent_version_id == base_version_id
     assert version.revision_note == note
     assert version.parent_version_id == base_version_id
-    assert version.generation_mode == "revision"
+    assert version.change_kind == "revision"
 
 
 async def test_changes_manual_html_creates_manual_edit_iteration(client):
@@ -150,10 +152,10 @@ async def test_changes_manual_html_creates_manual_edit_iteration(client):
         iteration = await session.get(StudioIteration, body["iteration_id"])
         version = await session.get(Studio_versions, body["version"]["id"])
     assert iteration is not None and version is not None
-    assert iteration.generation_mode == "manual_edit"
+    assert iteration.change_kind == "manual_edit"
     assert iteration.revision_note == "加了标题"
     assert iteration.result_version_id == version.id
-    assert version.generation_mode == "manual_edit"
+    assert version.change_kind == "manual_edit"
     assert version.revision_note == "加了标题"
     assert "加了标题" in version.label
 
@@ -229,7 +231,8 @@ async def test_legacy_artifact_returns_iteration_id(client):
         version = await session.get(Studio_versions, body["version"]["id"])
     assert version is not None
     assert version.iteration_id == body["iteration_id"]
-    assert version.generation_mode == "initial"
+    assert version.change_kind == "initial"
+    assert version.generation_mode == "full"
 
 
 async def test_changes_rejects_cross_user_base_version(client, other_headers):

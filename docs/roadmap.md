@@ -727,7 +727,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 18：多版本迭代稳定性（核心链路加固，下一轮首位）
 
-> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–3 已完成，后续批次按范围 5–8 继续。**
+> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–4 已完成，范围 5 的 revision 日志与集成测试、范围 6–8 待后续。**
 
 **核心问题**：
 
@@ -739,7 +739,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 **范围（做）**：
 
 1. **Iteration（变更单）语义层**：建立 Project → Iteration → Version → FeatureSnapshot 关系；持久化需求原文、修改意见、计划 JSON、Outline JSON、父版本/结果版本、摘要与 `context_manifest`。
-2. **扩展版本记录**：新增 `iteration_id`、`parent_version_id`、`outline_json`、`revision_note`、`feature_snapshot`、`generation_mode`。
+2. **扩展版本记录**：新增 `iteration_id`、`parent_version_id`、`outline_json`、`revision_note`、`feature_snapshot`；用 `change_kind` 表示变更类型（`initial` / `revision` / `feature` / `manual_edit`），用 `generation_mode` 表示生成方式（`full` / `outline_patch` / `section_patch` / `fallback`）。
 3. **统一入口**：主输入框与预览区“修改意见”统一为 `/changes` 入口；用规则判定 `initial` / `revision` / `feature` / `manual_edit`，手动编辑也创建 Iteration。
 4. **上下文分层与预算**：L0 常驻上下文（规则、功能契约、计划摘要、Outline 紧凑版）约 1200–1500 token；L1 用 BM25 检索约 500–800；L2 父产物相关分节 ≤2500；L3 工具上下文 ≤200；按阶段设上限，超限按固定顺序裁剪并记录 `context_manifest`。
 5. **生成模式**：`initial` / `feature` 重写整份产物 HTML；`revision` 基于父 Outline 做增量补丁并只替换受影响分节，失败回退整份；产物 HTML 顶层区块使用稳定标记。
@@ -776,6 +776,15 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **验证**：新增 5 个 ChangeContext 单测；`tests/integration/test_studio_changes.py` 增加 plan/outline/artifact 三阶段 manifest 断言。`pytest tests/unit` 343 passed，`test_studio_changes.py + test_studio_api.py` 20 passed，全部使用受控 provider，零真实 AI 调用。
 - 本批**未**实现增量补丁、功能覆盖检查、版本详情页与旧版本批量回填，这些按范围 5–8 在后续批次实施。
 - 下一批建议：范围 5「`revision` 基于父 Outline 的增量补丁与整份回退」。
+
+**实施进度（2026-12-12，批次 4：范围 5 核心 + 命名统一）**：
+
+- **命名统一与迁移**：新增迁移 `n4i5d6e7f8g9`，把 `studio_versions` / `studio_iterations` 的旧 `generation_mode`（实际存变更类型）重命名为 `change_kind`，并新增 `generation_mode` 存生成方式，默认 `full`；`alembic heads` 唯一为 `n4i5d6e7f8g9`。
+- **稳定标记与确定性补丁**：新增 `services/artifact_patching.py`，解析/校验 `<!-- atoms:section id=... -->` 顶层区块；实现 Outline `add/update/remove` 校验与应用，删除必须被本次需求明确要求；实现分节替换块解析、设计令牌提取与确定性应用，并在应用后校验 HTML、删除/替换生效及未受影响区块逐字保留。
+- **生成链路**：artifact 系统提示要求产物顶层区块使用稳定标记；`/outline` 在 `change_kind=revision` 且父 Outline 可用时尝试增量补丁；`/artifact` 与 `/changes` 在 revision 时尝试分节替换；无标记、结构损坏、非法补丁、超范围或应用失败均回退整份生成，并把 `generation_mode` 与 `fallback_reason` 写入 Iteration manifest、版本关联字段与构建消息。
+- **兼容**：旧 `/artifact`、`/changes` 继续接受 `generation_mode`；仅当值属于变更类型时按 `change_kind` 兼容处理。前端已改传 `change_kind`，并传递 `base_version_id` 与 `outline_mode`。
+- **验证**：新增 `tests/unit/test_artifact_patching.py`（标记解析、Outline 校验、非法删除、补丁应用、无标记/结构损坏）；`pytest tests/unit` 362 passed，`test_studio_changes.py + test_studio_api.py` 20 passed，`ruff` 通过，`tsc --noEmit` 通过；全部受控 provider，零真实 AI 调用。
+- **遗留**：revision 成功分节替换、无标记回退、非法补丁回退与旧功能保留的集成用例留到下一批；范围 6 功能契约、范围 7 版本详情、范围 8 历史回填未开始。
 
 **依赖关系**：Phase 2（迭代链路与版本保存）、Phase 3（手动编辑入口）、Phase 4（真实模型按上下文改稿）；可复用 Phase 11 的 BM25 检索。不依赖 Phase 5/6/8/9，因此可前置于 Phase 5。
 

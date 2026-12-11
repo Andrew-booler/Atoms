@@ -13,17 +13,30 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from core.database import Base
 
-GENERATION_MODE_INITIAL = "initial"
-GENERATION_MODE_REVISION = "revision"
-GENERATION_MODE_FEATURE = "feature"
-GENERATION_MODE_MANUAL_EDIT = "manual_edit"
+CHANGE_KIND_INITIAL = "initial"
+CHANGE_KIND_REVISION = "revision"
+CHANGE_KIND_FEATURE = "feature"
+CHANGE_KIND_MANUAL_EDIT = "manual_edit"
 
+CHANGE_KINDS = frozenset(
+    {
+        CHANGE_KIND_INITIAL,
+        CHANGE_KIND_REVISION,
+        CHANGE_KIND_FEATURE,
+        CHANGE_KIND_MANUAL_EDIT,
+    }
+)
+
+GENERATION_MODE_FULL = "full"
+GENERATION_MODE_OUTLINE_PATCH = "outline_patch"
+GENERATION_MODE_SECTION_PATCH = "section_patch"
+GENERATION_MODE_FALLBACK = "fallback"
 GENERATION_MODES = frozenset(
     {
-        GENERATION_MODE_INITIAL,
-        GENERATION_MODE_REVISION,
-        GENERATION_MODE_FEATURE,
-        GENERATION_MODE_MANUAL_EDIT,
+        GENERATION_MODE_FULL,
+        GENERATION_MODE_OUTLINE_PATCH,
+        GENERATION_MODE_SECTION_PATCH,
+        GENERATION_MODE_FALLBACK,
     }
 )
 
@@ -61,8 +74,10 @@ class StudioIteration(Base):
     project_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
     #: 同一用户同一项目内递增，用于稳定排序与版本追溯。
     iteration_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    #: initial / revision / feature / manual_edit。
-    generation_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: 变更类型：initial / revision / feature / manual_edit。
+    change_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: 生成方式：full / outline_patch / section_patch / fallback。
+    generation_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="full")
     #: 需求原文或修改意见原文，保留用户输入，不做改写。
     requirement: Mapped[str] = mapped_column(Text, nullable=False, default="")
     revision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

@@ -8,9 +8,10 @@ mock 还是真实模型。
 """
 
 from copy import deepcopy
+from html import escape
 from typing import Optional, Protocol
 
-from services import ai_usage, aihub, studio_ai
+from services import ai_usage, aihub, artifact_patching, studio_ai
 from services.studio_examples import fixture as example_fixture
 
 # 向后兼容的公开出口：历史调用方（测试、宿主注入）依赖 studio_output.fixture。
@@ -26,6 +27,8 @@ class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行�
     async def plan(self, requirement: str, **kwargs) -> dict: ...  # pragma: no cover
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict: ...  # pragma: no cover
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str: ...  # pragma: no cover
+    async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict: ...  # pragma: no cover
+    async def section_patch(self, requirement: str, plan: dict, outline: dict, operations: list, affected_html: str, design_tokens: str, **kwargs) -> str: ...  # pragma: no cover
 
 
 class MockOutputProvider:
@@ -47,6 +50,51 @@ class MockOutputProvider:
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str:
         self._record_call()
         return example_fixture(requirement)["html"]
+
+    async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict:
+        self._record_call()
+        parent = artifact_patching.ensure_outline_keys(parent_outline)
+        first = parent["sections"][0]
+        updated = deepcopy(first)
+        updated["name"] = f"{updated['name']}（已更新）"
+        return {
+            "operations": [
+                {
+                    "op": "update",
+                    "key": first["key"],
+                    "section": updated,
+                    "reason": "mock revision",
+                }
+            ]
+        }
+
+    async def section_patch(
+        self,
+        requirement: str,
+        plan: dict,
+        outline: dict,
+        operations: list,
+        affected_html: str,
+        design_tokens: str,
+        **kwargs,
+    ) -> str:
+        self._record_call()
+        blocks = []
+        for operation in operations:
+            if operation.get("op") not in {"add", "update"}:
+                continue
+            key = str(operation.get("key") or "").strip()
+            section = operation.get("section") or {}
+            name = escape(str(section.get("name") or key))
+            items = "".join(
+                f"<li>{escape(str(block))}</li>" for block in section.get("blocks") or []
+            )
+            blocks.append(
+                f"<!-- atoms:section id={key} -->\n"
+                f"<section><h2>{name}</h2><ul>{items}</ul></section>\n"
+                f"<!-- /atoms:section -->"
+            )
+        return "\n".join(blocks)
 
 
 class RealOutputProvider:
@@ -94,6 +142,37 @@ class RealOutputProvider:
             profile=kwargs.get("profile"),
             context=None if change_context else kwargs.get("context"),
             **extra,
+        )
+
+    async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict:
+        change_context = kwargs.get("change_context")
+        return await studio_ai.generate_outline_patch(
+            requirement,
+            parent_outline,
+            revision_note=kwargs.get("revision_note", ""),
+            profile=kwargs.get("profile"),
+            change_context=change_context,
+        )
+
+    async def section_patch(
+        self,
+        requirement: str,
+        plan: dict,
+        outline: dict,
+        operations: list,
+        affected_html: str,
+        design_tokens: str,
+        **kwargs,
+    ) -> str:
+        return await studio_ai.generate_section_patch(
+            requirement,
+            plan,
+            outline,
+            operations,
+            affected_html,
+            design_tokens,
+            profile=kwargs.get("profile"),
+            change_context=kwargs.get("change_context"),
         )
 
 

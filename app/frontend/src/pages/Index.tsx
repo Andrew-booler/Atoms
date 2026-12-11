@@ -137,7 +137,7 @@ export default function StudioPage() {
         const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
         await studioApi.plan(project.id, text, selectedProfile, buildId, {
           base_version_id: baseVersion?.id,
-          generation_mode: changeIntent === 'auto' ? undefined : changeIntent,
+          change_kind: changeIntent === 'auto' ? undefined : changeIntent,
         });
         applyDetail(await studioApi.getProject(project.id));
       } finally { setStageLabel(''); }
@@ -160,16 +160,21 @@ export default function StudioPage() {
     const buildId = await terminal.begin(params.projectId);
     terminal.watch(params.projectId, buildId);
     let outline = params.outline;
+    let outlineMode: 'full' | 'outline_patch' | 'fallback' | undefined;
     if (!params.html && !outline) {
       setStageLabel('正在取得模拟页面结构…');
-      outline = (await studioApi.outline(
+      const outlineResult = await studioApi.outline(
         params.projectId,
         params.requirement,
         params.planSummary,
         params.profileKey,
         buildId,
-        params.iterationId
-      )).outline;
+        params.iterationId,
+        params.baseVersionId,
+        params.generationMode
+      );
+      outline = outlineResult.outline;
+      outlineMode = outlineResult.outline_mode;
     }
     setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存新版本并重跑预览…');
     return studioApi.change(params.projectId, {
@@ -179,7 +184,8 @@ export default function StudioPage() {
       profile: params.profileKey,
       base_version_id: params.baseVersionId,
       revision_note: params.revisionNote,
-      generation_mode: params.generationMode,
+      change_kind: params.generationMode,
+      outline_mode: outlineMode,
       iteration_id: params.iterationId,
       html: params.html,
       note: params.note,

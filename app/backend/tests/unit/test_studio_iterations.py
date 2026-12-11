@@ -9,16 +9,16 @@ from sqlalchemy.pool import StaticPool
 
 from core.database import Base
 from models.studio_iterations import (
-    GENERATION_MODE_FEATURE,
-    GENERATION_MODE_INITIAL,
-    GENERATION_MODE_MANUAL_EDIT,
-    GENERATION_MODE_REVISION,
+    CHANGE_KIND_FEATURE,
+    CHANGE_KIND_INITIAL,
+    CHANGE_KIND_MANUAL_EDIT,
+    CHANGE_KIND_REVISION,
     StudioIteration,
 )
 from models.studio_versions import Studio_versions
 from services.studio_iterations import (
     StudioIterationsService,
-    classify_generation_mode,
+    classify_change_kind,
     version_fields,
 )
 
@@ -38,27 +38,27 @@ async def session():
     await engine.dispose()
 
 
-def test_classify_generation_mode_prefers_manual_edit():
+def test_classify_change_kind_prefers_manual_edit():
     assert (
-        classify_generation_mode(
+        classify_change_kind(
             base_version_id=3, revision_note="把标题改成红色", manual_edit=True
         )
-        == GENERATION_MODE_MANUAL_EDIT
+        == CHANGE_KIND_MANUAL_EDIT
     )
 
 
-def test_classify_generation_mode_uses_revision_note_before_parent_version():
+def test_classify_change_kind_uses_revision_note_before_parent_version():
     assert (
-        classify_generation_mode(base_version_id=3, revision_note="补充导出按钮")
-        == GENERATION_MODE_REVISION
+        classify_change_kind(base_version_id=3, revision_note="补充导出按钮")
+        == CHANGE_KIND_REVISION
     )
     # 空白修改意见不算 revision。
-    assert classify_generation_mode(base_version_id=3, revision_note="   ") == GENERATION_MODE_FEATURE
+    assert classify_change_kind(base_version_id=3, revision_note="   ") == CHANGE_KIND_FEATURE
 
 
-def test_classify_generation_mode_feature_and_initial():
-    assert classify_generation_mode(base_version_id=3) == GENERATION_MODE_FEATURE
-    assert classify_generation_mode() == GENERATION_MODE_INITIAL
+def test_classify_change_kind_feature_and_initial():
+    assert classify_change_kind(base_version_id=3) == CHANGE_KIND_FEATURE
+    assert classify_change_kind() == CHANGE_KIND_INITIAL
 
 
 def test_version_model_exposes_iteration_columns():
@@ -69,6 +69,7 @@ def test_version_model_exposes_iteration_columns():
         "outline_json",
         "revision_note",
         "feature_snapshot",
+        "change_kind",
         "generation_mode",
     } <= columns
 
@@ -79,7 +80,7 @@ async def test_create_iteration_persists_json_and_increments(session):
     first = await service.create_iteration(
         user_id="u1",
         project_id=1,
-        generation_mode=GENERATION_MODE_FEATURE,
+        change_kind=CHANGE_KIND_FEATURE,
         requirement="在现有页面上新增导出功能",
         plan={"summary": "计划", "steps": []},
         outline={"title": "页面", "features": ["导出"]},
@@ -91,7 +92,7 @@ async def test_create_iteration_persists_json_and_increments(session):
     second = await service.create_iteration(
         user_id="u1",
         project_id=1,
-        generation_mode=GENERATION_MODE_INITIAL,
+        change_kind=CHANGE_KIND_INITIAL,
         requirement="做一个记账本",
     )
 
@@ -113,19 +114,19 @@ async def test_queries_are_scoped_by_user_and_project(session):
     mine = await service.create_iteration(
         user_id="u1",
         project_id=1,
-        generation_mode=GENERATION_MODE_INITIAL,
+        change_kind=CHANGE_KIND_INITIAL,
         requirement="项目一",
     )
     other_user = await service.create_iteration(
         user_id="u2",
         project_id=1,
-        generation_mode=GENERATION_MODE_INITIAL,
+        change_kind=CHANGE_KIND_INITIAL,
         requirement="他人的项目一",
     )
     other_project = await service.create_iteration(
         user_id="u1",
         project_id=2,
-        generation_mode=GENERATION_MODE_INITIAL,
+        change_kind=CHANGE_KIND_INITIAL,
         requirement="项目二",
     )
     await session.commit()
@@ -145,13 +146,13 @@ async def test_set_result_version_only_updates_own_iteration(session):
     mine = await service.create_iteration(
         user_id="u1",
         project_id=1,
-        generation_mode=GENERATION_MODE_FEATURE,
+        change_kind=CHANGE_KIND_FEATURE,
         requirement="新增功能",
     )
     other = await service.create_iteration(
         user_id="u2",
         project_id=1,
-        generation_mode=GENERATION_MODE_FEATURE,
+        change_kind=CHANGE_KIND_FEATURE,
         requirement="他人新增功能",
     )
     await session.commit()
@@ -164,13 +165,24 @@ async def test_set_result_version_only_updates_own_iteration(session):
     assert denied is None
 
 
+async def test_create_rejects_unknown_change_kind(session):
+    with pytest.raises(ValueError):
+        await StudioIterationsService(session).create_iteration(
+            user_id="u1",
+            project_id=1,
+            change_kind="unknown",
+            requirement="非法模式",
+        )
+
+
 async def test_create_rejects_unknown_generation_mode(session):
     with pytest.raises(ValueError):
         await StudioIterationsService(session).create_iteration(
             user_id="u1",
             project_id=1,
+            change_kind=CHANGE_KIND_INITIAL,
             generation_mode="unknown",
-            requirement="非法模式",
+            requirement="非法生成方式",
         )
 
 
@@ -178,7 +190,8 @@ async def test_version_fields_maps_iteration_metadata(session):
     iteration = await StudioIterationsService(session).create_iteration(
         user_id="u1",
         project_id=1,
-        generation_mode=GENERATION_MODE_REVISION,
+        change_kind=CHANGE_KIND_REVISION,
+        generation_mode="section_patch",
         requirement="修改意见",
         revision_note="把标题改成红色",
         outline={"title": "页面"},
@@ -187,7 +200,8 @@ async def test_version_fields_maps_iteration_metadata(session):
 
     fields = version_fields(iteration)
     assert fields["iteration_id"] == iteration.id
-    assert fields["generation_mode"] == GENERATION_MODE_REVISION
+    assert fields["change_kind"] == CHANGE_KIND_REVISION
+    assert fields["generation_mode"] == "section_patch"
     assert fields["revision_note"] == "把标题改成红色"
     assert fields["parent_version_id"] is None
     assert fields["outline_json"] == iteration.outline_json

@@ -108,7 +108,7 @@ export interface ProjectDetail {
 
 export interface OutlinePayload {
   title: string;
-  sections: { name: string; blocks: string[] }[];
+  sections: { name: string; blocks: string[]; key?: string }[];
   interactions: string[];
   seed_data: string[];
 }
@@ -124,6 +124,8 @@ export interface OutlineResponse {
   outline: OutlinePayload;
   model: string;
   iteration_id?: number | null;
+  outline_mode?: 'full' | 'outline_patch' | 'fallback';
+  fallback_reason?: string | null;
 }
 
 export interface BuildResponse {
@@ -134,6 +136,9 @@ export interface BuildResponse {
   artifact_html: string;
   preview_url?: string | null;
   iteration_id?: number | null;
+  artifact_generation_mode?: 'full' | 'section_patch' | 'fallback' | null;
+  generation_mode?: 'full' | 'section_patch' | 'fallback' | null;
+  fallback_reason?: string | null;
 }
 
 export type GenerationMode = 'initial' | 'revision' | 'feature' | 'manual_edit';
@@ -150,7 +155,10 @@ export interface ChangePayload {
   /** 手动编辑时提交完整 HTML；非空即按 manual_edit 处理。 */
   html?: string;
   note?: string;
-  generation_mode?: GenerationMode;
+  change_kind?: GenerationMode;
+  generation_mode?: 'full' | 'section_patch' | 'fallback';
+  /** /outline 的生成路径；fallback 时产物阶段可决定是否整份回退。 */
+  outline_mode?: 'full' | 'outline_patch' | 'fallback';
 }
 
 export interface ApiErrorBody {
@@ -242,7 +250,7 @@ export const studioApi = {
     requirement: string,
     profile?: string,
     buildId?: string,
-    change?: { base_version_id?: number; generation_mode?: GenerationMode }
+    change?: { base_version_id?: number; change_kind?: GenerationMode }
   ): Promise<PlanResponse> {
     const res = await client.apiCall.invoke({
       url: `${withBuildId(`/api/v1/studio/projects/${projectId}/plan`, buildId)}${buildId ? '&final=true' : ''}`,
@@ -259,12 +267,21 @@ export const studioApi = {
     planSummary: string,
     profile?: string,
     buildId?: string,
-    iterationId?: number
+    iterationId?: number,
+    baseVersionId?: number,
+    generationMode?: GenerationMode
   ): Promise<OutlineResponse> {
     const res = await client.apiCall.invoke({
       url: withBuildId(`/api/v1/studio/projects/${projectId}/outline`, buildId),
       method: 'POST',
-      data: { requirement, plan_summary: planSummary, profile, iteration_id: iterationId },
+      data: {
+        requirement,
+        plan_summary: planSummary,
+        profile,
+        iteration_id: iterationId,
+        base_version_id: baseVersionId,
+        change_kind: generationMode,
+      },
       options: { timeout: 600_000 },
     });
     return res.data as OutlineResponse;
@@ -279,7 +296,9 @@ export const studioApi = {
       profile?: string;
       base_version_id?: number;
       revision_note?: string;
-      generation_mode?: GenerationMode;
+      change_kind?: GenerationMode;
+      generation_mode?: 'full' | 'section_patch' | 'fallback';
+      outline_mode?: 'full' | 'outline_patch' | 'fallback';
     },
     buildId?: string
   ): Promise<BuildResponse> {

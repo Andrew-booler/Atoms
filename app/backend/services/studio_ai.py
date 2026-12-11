@@ -84,6 +84,17 @@ ARTIFACT_SYSTEM = """你是资深前端工程师，负责把产品需求实现�
 6. 语义化标签 + 响应式（≤820px 收成单列）+ 可访问性（焦点可见、对比度足够）。
 7. 视觉克制：浅色底、充足留白、清晰的层级，主色只用于关键动作，不要霓虹渐变或发光卡片。
 8. 输出控制在 400 行以内，代码保持可读。
+9. 顶层区块必须使用稳定标记：`<!-- atoms:section id=稳定键 -->` 开始、`<!-- /atoms:section -->` 结束；同一 HTML 内 id 唯一，只使用字母、数字、下划线、短横线或中文。
+"""
+
+
+SECTION_PATCH_SYSTEM = """你是前端增量修改助手。只输出本次真正需要替换的区块，不要输出完整 HTML、解释或 Markdown 代码块。
+
+硬性规则：
+1. 每个区块必须用 `<!-- atoms:section id=稳定键 -->` 开始、`<!-- /atoms:section -->` 结束。
+2. 只输出受影响的 add/update 区块；remove 由确定性逻辑删除，不要输出删除块。
+3. 保留父产物已有视觉语言与设计令牌，不要引入外部资源。
+4. 区块内部必须是合法 HTML 片段，不要包含 <html>、<head> 或 <body>。
 """
 
 
@@ -319,7 +330,11 @@ def _normalize_outline(payload: Dict[str, Any]) -> Dict[str, Any]:
         if not name:
             continue
         blocks = [str(block).strip() for block in (item.get("blocks") or []) if str(block).strip()]
-        sections.append({"name": name, "blocks": blocks[:6]})
+        section = {"name": name, "blocks": blocks[:6]}
+        key = str(item.get("key") or "").strip()
+        if key:
+            section["key"] = key
+        sections.append(section)
 
     seed_data = [str(item).strip() for item in (payload.get("seed_data") or []) if str(item).strip()]
     interactions = [
@@ -410,6 +425,80 @@ async def generate_outline(
         max_completion_tokens=_stage_request_tokens("outline"), required=["title", "sections"],
     )
     return _normalize_outline(payload)
+
+
+async def generate_outline_patch(
+    requirement: str,
+    parent_outline: Dict[str, Any],
+    *,
+    revision_note: str = "",
+    profile: Optional[str] = None,
+    change_context: Optional[str] = None,
+) -> Dict[str, Any]:
+    """基于父 Outline 生成 add/update/remove 操作，而不是重写整份 Outline。"""
+    change_block = ""
+    if change_context:
+        change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    user = f"""根据本次修改意见，对父 Outline 输出最小增量操作。
+
+本次需求：{requirement}
+修改意见：{revision_note or requirement}
+父 Outline：{json.dumps(parent_outline, ensure_ascii=False)}
+{change_block}
+
+返回 JSON，字段：
+- operations: 数组，元素为 {{"op":"add|update|remove","key":"稳定键","section":{{"name":"区块名","blocks":[...]}},"reason":"原因"}}
+- update/add 的 section 必须完整；remove 不返回 section
+- key 必须来自父 Outline；add 使用新 key
+- 只有本次需求明确要求删除某个区块时，才允许 remove
+
+不要输出完整 Outline，只输出操作。"""
+    return await _gentxt_json(
+        PROMPT_SYSTEM,
+        user,
+        stage="outline",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("outline"),
+        required=["operations"],
+    )
+
+
+async def generate_section_patch(
+    requirement: str,
+    plan: Dict[str, Any],
+    outline: Dict[str, Any],
+    operations: List[Dict[str, Any]],
+    affected_html: str,
+    design_tokens: str,
+    *,
+    profile: Optional[str] = None,
+    change_context: Optional[str] = None,
+) -> str:
+    """只为受影响分节生成替换块，输出由确定性逻辑应用到父 HTML。"""
+    change_block = ""
+    if change_context:
+        change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    user = f"""只修改下面这些受影响的顶层区块，输出带 atoms:section 标记的替换块。
+
+需求：{requirement}
+计划摘要：{plan.get("summary", "")}
+当前 Outline：{json.dumps(outline, ensure_ascii=False)}
+受影响操作：{json.dumps(operations, ensure_ascii=False)}
+父产物中受影响区块：
+{affected_html}
+必要设计令牌：
+{design_tokens or "无，沿用父产物现有样式"}
+{change_block}
+
+只输出 add/update 区块，每个区块使用父 Outline 的 key 作为标记 id。"""
+    return await _gentxt(
+        SECTION_PATCH_SYSTEM,
+        user,
+        stage="artifact",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("artifact"),
+        temperature=0.3,
+    )
 
 
 async def generate_artifact(

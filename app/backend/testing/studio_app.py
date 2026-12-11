@@ -47,7 +47,7 @@ engine = create_async_engine(
     execution_options={"schema_translate_map": {None: SCHEMA}},
     poolclass=NullPool,
 )
-state = {"stage": "", "mode": "", "remaining": 0, "calls": []}
+state = {"stage": "", "mode": "", "remaining": 0, "calls": [], "patch_mode": ""}
 
 
 class TestSession(AsyncSession):
@@ -98,6 +98,22 @@ class ControlledProvider(studio_output.MockOutputProvider):
             return ""
         return await super().artifact(requirement, plan, outline, **kwargs)
 
+    async def outline_patch(self, requirement, parent_outline, **kwargs):
+        state["calls"].append({"stage": "outline_patch", "kwargs": dict(kwargs)})
+        if state.get("patch_mode") == "invalid_outline":
+            return {"operations": [{"op": "remove", "key": "missing"}]}
+        return await super().outline_patch(requirement, parent_outline, **kwargs)
+
+    async def section_patch(
+        self, requirement, plan, outline, operations, affected_html, design_tokens, **kwargs
+    ):
+        state["calls"].append({"stage": "section_patch", "kwargs": dict(kwargs)})
+        if state.get("patch_mode") == "invalid_section":
+            return "<div>没有稳定标记</div>"
+        return await super().section_patch(
+            requirement, plan, outline, operations, affected_html, design_tokens, **kwargs
+        )
+
 
 TABLES = [
     studio.Projects.__table__,
@@ -147,6 +163,7 @@ async def lifespan(app):
         await rebuild_schema(connection)
     studio_output._provider = ControlledProvider()
     state["calls"].clear()
+    state["patch_mode"] = ""
     yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()

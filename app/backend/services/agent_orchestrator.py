@@ -252,3 +252,44 @@ class AgentOrchestrator:
             query=requirement,
             change_inputs=change_inputs,
         )
+
+    async def outline_patch(
+        self,
+        requirement: str,
+        parent_outline: dict,
+        change_inputs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        return await self._run(
+            "outline",
+            lambda role: self.provider.outline_patch(requirement, parent_outline, **kwargs, **role),
+            query=requirement,
+            change_inputs=change_inputs,
+        )
+
+    async def section_patch(
+        self,
+        requirement: str,
+        plan: dict,
+        outline: dict,
+        operations: list,
+        affected_html: str,
+        design_tokens: str,
+        change_inputs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        return await self._run(
+            "artifact",
+            lambda role: self.provider.section_patch(
+                requirement,
+                plan,
+                outline,
+                operations,
+                affected_html,
+                design_tokens,
+                **kwargs,
+                **role,
+            ),
+            query=requirement,
+            change_inputs=change_inputs,
+        )

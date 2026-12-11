@@ -26,7 +26,7 @@ from core.exceptions import (
 from dependencies.auth import get_current_user, get_stream_user
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
-from models.studio_iterations import GENERATION_MODES
+from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, loads_json
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
 from schemas.auth import UserResponse
@@ -75,6 +75,7 @@ from services import (
     agent_orchestrator,
     ai_usage,
     ai_usage_store,
+    artifact_patching,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
     generation_tools,
     project_context,
@@ -88,7 +89,7 @@ from services.aihub import AllProvidersFailedError
 from services.execution import ExecutionService
 from services.studio_iterations import (
     StudioIterationsService,
-    classify_generation_mode,
+    classify_change_kind,
     version_fields,
 )
 from services.studio_validation import (
@@ -370,6 +371,110 @@ def _context_inputs(
     }
 
 
+def _mark_generation(
+    manifest: Optional[Dict[str, Any]], mode: str, reason: Optional[str]
+) -> Dict[str, Any]:
+    result = dict(manifest or {})
+    result["generation_mode"] = mode
+    result["fallback_reason"] = reason
+    return result
+
+
+def _resolve_change_kind(data: Any, **kwargs: Any) -> str:
+    """兼容旧 generation_mode 字段：只有值属于变更类型时才回退使用。"""
+    raw = getattr(data, "change_kind", None)
+    legacy = getattr(data, "generation_mode", None)
+    kind = raw or (legacy if legacy in CHANGE_KINDS else None)
+    if kind and kind not in CHANGE_KINDS:
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": f"不支持的变更类型: {kind}"},
+        )
+    return kind or classify_change_kind(**kwargs)
+
+
+async def _generate_artifact(
+    orchestrator: Any,
+    *,
+    project_name: str,
+    requirement: str,
+    plan_summary: str,
+    outline: Dict[str, Any],
+    profile: Optional[str],
+    base_version: Optional[Studio_versions],
+    change_kind: str,
+    requested_mode: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
+    """revision 时优先分节替换，失败回退整份生成；返回 HTML 与生成轨迹。"""
+    plan = {"summary": plan_summary, "steps": []}
+    context_inputs = _context_inputs(
+        project_name=project_name,
+        plan_summary=plan_summary,
+        outline=outline,
+        parent_html=base_version.artifact_html if base_version else None,
+    )
+
+    async def full(reason: Optional[str]) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
+        html = await orchestrator.artifact(
+            requirement, plan, outline,
+            profile=profile,
+            context=base_version.artifact_html if base_version else None,
+            base_version_id=base_version.id if base_version else None,
+            change_inputs=context_inputs,
+        )
+        return html, ("fallback" if reason else "full"), reason, orchestrator.last_context_manifest
+
+    if change_kind != "revision" or base_version is None or requested_mode == "full":
+        return await full(None)
+    if requested_mode == "fallback":
+        return await full("requested_fallback")
+    parent_outline = loads_json(base_version.outline_json)
+    if not isinstance(parent_outline, dict):
+        return await full("parent_outline_missing")
+    if not artifact_patching.has_valid_section_markers(base_version.artifact_html):
+        return await full("parent_missing_markers")
+
+    operations = artifact_patching.diff_outline(parent_outline, outline)
+    if not operations:
+        return await full("no_affected_sections")
+    replacements = [operation for operation in operations if operation["op"] in {"add", "update"}]
+    if not replacements:
+        return await full("no_replacement_sections")
+    if len(replacements) > artifact_patching.MAX_PATCH_SECTIONS:
+        return await full("too_many_affected_sections")
+
+    parent_sections = {
+        section.key: section
+        for section in artifact_patching.parse_marked_sections(base_version.artifact_html)
+    }
+    affected_html = "\n".join(
+        parent_sections[operation["key"]].block
+        for operation in replacements
+        if operation["key"] in parent_sections
+    )
+    try:
+        raw = await orchestrator.section_patch(
+            requirement,
+            plan,
+            outline,
+            operations,
+            affected_html,
+            artifact_patching.extract_design_tokens(base_version.artifact_html),
+            profile=profile,
+            change_inputs=context_inputs,
+        )
+        fragments = artifact_patching.parse_section_fragments(raw)
+        html = artifact_patching.apply_section_patch(
+            base_version.artifact_html, fragments, operations
+        )
+        return html, "section_patch", None, orchestrator.last_context_manifest
+    except artifact_patching.SectionPatchError as exc:
+        logger.warning("分节替换失败，回退整份生成：%s", exc)
+        return await full(f"section_patch_failed:{exc}")
+    except AppError:
+        raise
+
+
 async def _persist_usage(
     ctx: Optional[Dict[str, Any]], stage: str, entries: List[Dict[str, Any]]
 ) -> None:
@@ -627,6 +732,7 @@ def _plan_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "requirement": data.requirement,
         "profile": data.profile,
         "base_version_id": data.base_version_id,
+        "change_kind": data.change_kind,
         "generation_mode": data.generation_mode,
         "build_id": kwargs.get("build_id"),
         "final": bool(kwargs.get("final")),
@@ -644,6 +750,8 @@ def _outline_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "plan_summary": data.plan_summary,
         "profile": data.profile,
         "iteration_id": data.iteration_id,
+        "base_version_id": data.base_version_id,
+        "change_kind": data.change_kind,
         "build_id": kwargs.get("build_id"),
     }
 
@@ -662,7 +770,9 @@ def _artifact_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "base_version_id": data.base_version_id,
         "revision_note": data.revision_note,
         "iteration_id": data.iteration_id,
+        "change_kind": data.change_kind,
         "generation_mode": data.generation_mode,
+        "outline_mode": data.outline_mode,
         "build_id": kwargs.get("build_id"),
     }
 
@@ -1318,20 +1428,15 @@ async def plan(
                 iteration_id=_parse_meta(existing.meta).get("iteration_id"),
             )
         else:
-            generation_mode = data.generation_mode or classify_generation_mode(
-                base_version_id=data.base_version_id
+            change_kind = _resolve_change_kind(
+                data, base_version_id=data.base_version_id
             )
-            if generation_mode not in GENERATION_MODES:
-                raise ValidationError(
-                    error_codes.INTERNAL_VALIDATION_FAILED,
-                    details={"reason": f"不支持的生成模式: {generation_mode}"},
-                )
             iteration = await StudioIterationsService(db).create_iteration(
                 user_id=current_user.id,
                 project_id=project_id,
-                generation_mode=generation_mode,
+                change_kind=change_kind,
                 requirement=data.requirement,
-                revision_note=data.requirement if generation_mode == "revision" else None,
+                revision_note=data.requirement if change_kind == "revision" else None,
                 plan=payload.model_dump(),
                 parent_version_id=base_version.id if base_version else None,
                 summary=text,
@@ -1351,7 +1456,7 @@ async def plan(
                     "approved": False,
                     "requirement_message_id": latest_user.id if latest_user else None,
                     "iteration_id": iteration.id,
-                    "generation_mode": generation_mode,
+                    "change_kind": change_kind,
                 },
             )
             if not (project.description or "").strip():
@@ -1386,6 +1491,19 @@ async def outline(
 ) -> OutlineResponse:
     """阶段二：确认计划后，先产出界面结构与示例数据。"""
     project = await _load_project(db, project_id, current_user.id)
+    base_version = None
+    if data.base_version_id is not None:
+        base_version = (
+            await db.execute(
+                select(Studio_versions).where(
+                    Studio_versions.id == data.base_version_id,
+                    Studio_versions.project_id == project_id,
+                    Studio_versions.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if base_version is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     if data.iteration_id is not None:
         iteration = await StudioIterationsService(db).get_iteration(
             data.iteration_id, user_id=current_user.id, project_id=project_id
@@ -1415,16 +1533,73 @@ async def outline(
             # 用户已确认计划并进入下一阶段：结算等待审批的记录（超时仅审计，不阻断）。
             if orchestrator.handoffs is not None:
                 await orchestrator.handoffs.approve_pending()
+            payload = None
+            change_kind = _resolve_change_kind(
+                data,
+                base_version_id=data.base_version_id,
+                revision_note=data.requirement,
+            )
+            outline_mode = "full"
+            fallback_reason: Optional[str] = None
+            parent_outline = loads_json(base_version.outline_json) if base_version else None
+            use_patch = (
+                change_kind == "revision"
+                and base_version is not None
+                and isinstance(parent_outline, dict)
+            )
+            if change_kind == "revision" and base_version is not None and not use_patch:
+                outline_mode = "fallback"
+                fallback_reason = "parent_outline_missing"
             try:
-                raw = await orchestrator.outline(
-                    data.requirement,
-                    {"summary": data.plan_summary, "steps": []},
-                    profile=data.profile,
-                    change_inputs=_context_inputs(
-                        project_name=project.name,
-                        plan_summary=data.plan_summary,
-                    ),
-                )
+                if use_patch:
+                    try:
+                        raw_patch = await orchestrator.outline_patch(
+                            data.requirement,
+                            parent_outline,
+                            revision_note=data.plan_summary,
+                            profile=data.profile,
+                            change_inputs=_context_inputs(
+                                project_name=project.name,
+                                plan_summary=data.plan_summary,
+                                outline=parent_outline,
+                                parent_html=base_version.artifact_html,
+                            ),
+                        )
+                        operations = artifact_patching.validate_outline_patch(
+                            parent_outline, raw_patch, data.requirement
+                        )
+                        payload = validate_outline_payload(
+                            artifact_patching.apply_outline_patch(parent_outline, operations)
+                        )
+                        outline_mode = "outline_patch"
+                        context_manifest = orchestrator.last_context_manifest
+                    except (artifact_patching.OutlinePatchError, ValueError) as exc:
+                        logger.warning("Outline 增量补丁失败，回退全量：%s", exc)
+                        outline_mode = "fallback"
+                        fallback_reason = f"outline_patch_failed:{exc}"
+                        raw = await orchestrator.outline(
+                            data.requirement,
+                            {"summary": data.plan_summary, "steps": []},
+                            profile=data.profile,
+                            change_inputs=_context_inputs(
+                                project_name=project.name,
+                                plan_summary=data.plan_summary,
+                                parent_html=base_version.artifact_html,
+                            ),
+                        )
+                        context_manifest = orchestrator.last_context_manifest
+                else:
+                    raw = await orchestrator.outline(
+                        data.requirement,
+                        {"summary": data.plan_summary, "steps": []},
+                        profile=data.profile,
+                        change_inputs=_context_inputs(
+                            project_name=project.name,
+                            plan_summary=data.plan_summary,
+                            parent_html=base_version.artifact_html if base_version else None,
+                        ),
+                    )
+                    context_manifest = orchestrator.last_context_manifest
             except AppError:
                 raise
             except AllProvidersFailedError as exc:
@@ -1435,14 +1610,20 @@ async def outline(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio outline failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
-            context_manifest = orchestrator.last_context_manifest
+            if payload is not None and context_manifest is not None:
+                context_manifest["outline_generation_mode"] = outline_mode
+                context_manifest["fallback_reason"] = fallback_reason
 
-        try:
-            payload = validate_outline_payload(raw)
-        except ValueError as exc:
-            raise ProviderError(
-                error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
-            ) from exc
+        if payload is None:
+            try:
+                payload = validate_outline_payload(raw)
+            except ValueError as exc:
+                raise ProviderError(
+                    error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
+                ) from exc
+            if context_manifest is not None:
+                context_manifest["outline_generation_mode"] = outline_mode
+                context_manifest["fallback_reason"] = fallback_reason
         if data.iteration_id is not None and context_manifest:
             await StudioIterationsService(db).update_iteration(
                 data.iteration_id,
@@ -1455,6 +1636,8 @@ async def outline(
             outline=payload,
             model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
             iteration_id=data.iteration_id,
+            outline_mode=outline_mode,
+            fallback_reason=fallback_reason,
         )
 
 
@@ -1505,6 +1688,17 @@ async def artifact(
         if base_version is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
 
+    change_kind = _resolve_change_kind(
+        data,
+        base_version_id=data.base_version_id,
+        revision_note=data.revision_note,
+    )
+    requested_mode = (
+        data.generation_mode if data.generation_mode in GENERATION_MODES else None
+    )
+    generation_mode = requested_mode or "full"
+    fallback_reason: Optional[str] = None
+
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
     version_no: Optional[int] = None
@@ -1529,19 +1723,16 @@ async def artifact(
             if orchestrator.handoffs is not None:
                 await orchestrator.handoffs.approve_pending()
             try:
-                artifact_html = await orchestrator.artifact(
-                    data.requirement,
-                    {"summary": data.plan_summary, "steps": []},
-                    data.outline.model_dump(),
+                artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                    orchestrator,
+                    project_name=project.name,
+                    requirement=data.requirement,
+                    plan_summary=data.plan_summary,
+                    outline=data.outline.model_dump(),
                     profile=data.profile,
-                    context=base_version.artifact_html if base_version else None,
-                    base_version_id=data.base_version_id,
-                    change_inputs=_context_inputs(
-                        project_name=project.name,
-                        plan_summary=data.plan_summary,
-                        outline=data.outline.model_dump(),
-                        parent_html=base_version.artifact_html if base_version else None,
-                    ),
+                    base_version=base_version,
+                    change_kind=change_kind,
+                    requested_mode=requested_mode,
                 )
             except AppError:
                 raise
@@ -1554,7 +1745,6 @@ async def artifact(
                 logger.error("Studio artifact failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
             model = provider.model if provider is not None else "mock-fixed-v1"
-            context_manifest = orchestrator.last_context_manifest
 
         try:
             artifact_html = validate_artifact_html(artifact_html)
@@ -1609,17 +1799,9 @@ async def artifact(
             if base_version:
                 label += f"（迭代自 v{base_version.version_no}）"
             plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
-            generation_mode = data.generation_mode or classify_generation_mode(
-                base_version_id=data.base_version_id,
-                revision_note=data.revision_note,
-            )
-            if generation_mode not in GENERATION_MODES:
-                raise ValidationError(
-                    error_codes.INTERNAL_VALIDATION_FAILED,
-                    details={"reason": f"不支持的生成模式: {generation_mode}"},
-                )
             iterations = StudioIterationsService(db)
             iteration_fields = {
+                "change_kind": change_kind,
                 "generation_mode": generation_mode,
                 "requirement": data.requirement,
                 "revision_note": data.revision_note,
@@ -1629,7 +1811,9 @@ async def artifact(
                 "summary": label,
             }
             if context_manifest:
-                iteration_fields["context_manifest"] = context_manifest
+                iteration_fields["context_manifest"] = _mark_generation(
+                    context_manifest, generation_mode, fallback_reason
+                )
             if data.iteration_id is not None:
                 iteration = await iterations.update_iteration(
                     data.iteration_id,
@@ -1677,7 +1861,9 @@ async def artifact(
                     "model": model,
                     "base_version_id": data.base_version_id,
                     "iteration_id": iteration.id,
+                    "change_kind": change_kind,
                     "generation_mode": generation_mode,
+                    "fallback_reason": fallback_reason,
                 },
             )
 
@@ -1706,8 +1892,9 @@ async def artifact(
                 artifact_html=artifact_html,
                 preview_url=preview_url,
                 iteration_id=iteration.id,
+                generation_mode=generation_mode,
+                fallback_reason=fallback_reason,
             )
-
     final = replay_response or response
     assert final is not None
     await _emit_delivery(
@@ -1778,12 +1965,13 @@ async def edit_artifact(
         if note:
             label += f" · {note}"
 
-        generation_mode = "manual_edit"
+        change_kind = "manual_edit"
         iterations = StudioIterationsService(db)
         iteration = await iterations.create_iteration(
             user_id=current_user.id,
             project_id=project_id,
-            generation_mode=generation_mode,
+            change_kind=change_kind,
+            generation_mode="full",
             requirement=note or "手动编辑源码",
             revision_note=note or None,
             plan={"summary": base_version.plan_summary if base_version else "", "steps": []},
@@ -1819,7 +2007,8 @@ async def edit_artifact(
                 "title": current_title,
                 "model": "manual-edit",
                 "iteration_id": iteration.id,
-                "generation_mode": generation_mode,
+                "change_kind": change_kind,
+                "generation_mode": "full",
                 "revision_note": note or None,
             },
         )
@@ -1904,39 +2093,45 @@ async def change(
         if base_version is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
 
+    generation_mode = "full"
+    requested_mode: Optional[str] = None
     if is_manual:
-        if data.generation_mode not in (None, "manual_edit"):
+        if data.change_kind not in (None, "manual_edit") or data.generation_mode not in (
+            None,
+            "manual_edit",
+        ):
             raise ValidationError(
                 error_codes.INTERNAL_VALIDATION_FAILED,
                 details={"reason": "手动编辑只能使用 manual_edit 模式"},
             )
-        generation_mode = "manual_edit"
+        change_kind = "manual_edit"
     else:
         if data.outline is None:
             raise ValidationError(
                 error_codes.INTERNAL_VALIDATION_FAILED,
                 details={"reason": "outline 不能为空"},
             )
-        if data.generation_mode == "manual_edit":
+        if data.change_kind == "manual_edit" or data.generation_mode == "manual_edit":
             raise ValidationError(
                 error_codes.INTERNAL_VALIDATION_FAILED,
                 details={"reason": "manual_edit 模式必须提交 html"},
             )
-        generation_mode = data.generation_mode or classify_generation_mode(
+        change_kind = _resolve_change_kind(
+            data,
             base_version_id=base_version_id,
             revision_note=data.revision_note,
         )
-        if generation_mode not in GENERATION_MODES:
-            raise ValidationError(
-                error_codes.INTERNAL_VALIDATION_FAILED,
-                details={"reason": f"不支持的生成模式: {generation_mode}"},
-            )
+        requested_mode = (
+            data.generation_mode if data.generation_mode in GENERATION_MODES else None
+        )
+        generation_mode = requested_mode or "full"
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
     version_no: Optional[int] = None
     response: Optional[BuildResponse] = None
     context_manifest: Optional[Dict[str, Any]] = None
+    fallback_reason: Optional[str] = None
 
     async with _BuildStage(
         ctx,
@@ -1968,19 +2163,16 @@ async def change(
                 if orchestrator.handoffs is not None:
                     await orchestrator.handoffs.approve_pending()
                 try:
-                    artifact_html = await orchestrator.artifact(
-                        data.requirement,
-                        {"summary": data.plan_summary, "steps": []},
-                        data.outline.model_dump(),
+                    artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                        orchestrator,
+                        project_name=project.name,
+                        requirement=data.requirement,
+                        plan_summary=data.plan_summary,
+                        outline=data.outline.model_dump(),
                         profile=data.profile,
-                        context=base_version.artifact_html if base_version else None,
-                        base_version_id=base_version_id,
-                        change_inputs=_context_inputs(
-                            project_name=project.name,
-                            plan_summary=data.plan_summary,
-                            outline=data.outline.model_dump(),
-                            parent_html=base_version.artifact_html if base_version else None,
-                        ),
+                        base_version=base_version,
+                        change_kind=change_kind,
+                        requested_mode=requested_mode,
                     )
                 except AppError:
                     raise
@@ -1993,7 +2185,6 @@ async def change(
                     logger.error("Studio change failed: %s", type(exc).__name__)
                     raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
                 model = provider.model if provider is not None else "mock-fixed-v1"
-            context_manifest = orchestrator.last_context_manifest
 
             try:
                 artifact_html = validate_artifact_html(artifact_html)
@@ -2038,6 +2229,7 @@ async def change(
 
         iterations = StudioIterationsService(db)
         iteration_fields: Dict[str, Any] = {
+            "change_kind": change_kind,
             "generation_mode": generation_mode,
             "requirement": requirement,
             "revision_note": revision_note,
@@ -2047,8 +2239,9 @@ async def change(
         }
         if outline_payload is not None:
             iteration_fields["outline"] = outline_payload
-        if context_manifest:
-            iteration_fields["context_manifest"] = context_manifest
+        iteration_fields["context_manifest"] = _mark_generation(
+            context_manifest, generation_mode, fallback_reason
+        )
         if data.iteration_id is not None:
             iteration = await iterations.update_iteration(
                 data.iteration_id,
@@ -2097,8 +2290,10 @@ async def change(
                 "model": model,
                 "base_version_id": base_version_id,
                 "iteration_id": iteration.id,
+                "change_kind": change_kind,
                 "generation_mode": generation_mode,
                 "revision_note": revision_note,
+                "fallback_reason": fallback_reason,
             },
         )
 
@@ -2150,6 +2345,8 @@ async def change(
             artifact_html=artifact_html,
             preview_url=preview_url,
             iteration_id=iteration.id,
+            generation_mode=generation_mode,
+            fallback_reason=fallback_reason,
         )
 
     assert response is not None

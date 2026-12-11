@@ -24,6 +24,8 @@ class Studio_versions(Base):
     outline_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     revision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     feature_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Phase 18：变更类型（initial/revision/feature/manual_edit）与生成方式（full/...）。
+    change_kind: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     generation_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     created_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now)
     updated_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now, onupdate=PyDateTime.now)

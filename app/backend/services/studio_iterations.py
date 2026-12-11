@@ -10,36 +10,31 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.studio_iterations import (
-    GENERATION_MODE_FEATURE,
-    GENERATION_MODE_INITIAL,
-    GENERATION_MODE_MANUAL_EDIT,
-    GENERATION_MODE_REVISION,
+    CHANGE_KIND_FEATURE,
+    CHANGE_KIND_INITIAL,
+    CHANGE_KIND_MANUAL_EDIT,
+    CHANGE_KIND_REVISION,
+    CHANGE_KINDS,
     GENERATION_MODES,
     StudioIteration,
     dumps_json,
 )
 
 
-def classify_generation_mode(
+def classify_change_kind(
     *,
     base_version_id: Optional[int] = None,
     revision_note: Optional[str] = None,
     manual_edit: bool = False,
 ) -> str:
-    """按固定优先级判定生成模式：manual_edit > revision > feature > initial。
-
-    - 手动编辑由调用方显式传入 ``manual_edit=True``；
-    - 有非空修改意见视为 ``revision``；
-    - 仅携带父版本的新需求视为 ``feature``；
-    - 既无父版本也无修改意见视为 ``initial``。
-    """
+    """按固定优先级判定变更类型：manual_edit > revision > feature > initial。"""
     if manual_edit:
-        return GENERATION_MODE_MANUAL_EDIT
+        return CHANGE_KIND_MANUAL_EDIT
     if revision_note and revision_note.strip():
-        return GENERATION_MODE_REVISION
+        return CHANGE_KIND_REVISION
     if base_version_id is not None:
-        return GENERATION_MODE_FEATURE
-    return GENERATION_MODE_INITIAL
+        return CHANGE_KIND_FEATURE
+    return CHANGE_KIND_INITIAL
 
 
 def version_fields(iteration: StudioIteration) -> Dict[str, Any]:
@@ -50,6 +45,7 @@ def version_fields(iteration: StudioIteration) -> Dict[str, Any]:
         "outline_json": iteration.outline_json,
         "revision_note": iteration.revision_note,
         "feature_snapshot": iteration.feature_snapshot,
+        "change_kind": iteration.change_kind,
         "generation_mode": iteration.generation_mode,
     }
 
@@ -74,8 +70,9 @@ class StudioIterationsService:
         *,
         user_id: str,
         project_id: int,
-        generation_mode: str,
+        change_kind: str,
         requirement: str,
+        generation_mode: str = "full",
         revision_note: Optional[str] = None,
         plan: Optional[Any] = None,
         outline: Optional[Any] = None,
@@ -85,13 +82,16 @@ class StudioIterationsService:
         feature_snapshot: Optional[Any] = None,
     ) -> StudioIteration:
         """创建一条 Iteration 并 flush；提交与回滚由调用方负责。"""
+        if change_kind not in CHANGE_KINDS:
+            raise ValueError(f"不支持的变更类型: {change_kind}")
         if generation_mode not in GENERATION_MODES:
-            raise ValueError(f"不支持的生成模式: {generation_mode}")
+            raise ValueError(f"不支持的生成方式: {generation_mode}")
 
         iteration = StudioIteration(
             user_id=user_id,
             project_id=project_id,
             iteration_no=await self._next_iteration_no(user_id=user_id, project_id=project_id),
+            change_kind=change_kind,
             generation_mode=generation_mode,
             requirement=requirement,
             revision_note=revision_note,

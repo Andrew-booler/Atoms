@@ -1,0 +1,176 @@
+"""Phase 18 范围 5：稳定标记、Outline 补丁与分节替换的纯单测。"""
+import pytest
+
+from services import artifact_patching as patching
+
+
+def _html(*sections: str) -> str:
+    body = "\n".join(
+        f"<!-- atoms:section id={key} -->\n<section>{inner}</section>\n<!-- /atoms:section -->"
+        for key, inner in (item.split("|", 1) for item in sections)
+    )
+    return f"<!DOCTYPE html><html><head></head><body><main>{body}</main></body></html>"
+
+
+def _outline(*sections: tuple[str, str]) -> dict:
+    return {
+        "title": "页面",
+        "sections": [{"key": key, "name": name, "blocks": []} for key, name in sections],
+    }
+
+
+def test_parse_marked_sections_accepts_valid_blocks():
+    sections = patching.parse_marked_sections(_html("hero|<h1>首页</h1>", "list|<ul></ul>"))
+    assert [section.key for section in sections] == ["hero", "list"]
+    assert "首页" in sections[0].block
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<html><body><main><section>无标记</section></main></body></html>",
+        "<!-- atoms:section id=hero --><section></section>",
+        "<!-- atoms:section id=hero --><section></section><!-- /atoms:section -->"
+        "<!-- atoms:section id=hero --><section></section><!-- /atoms:section -->",
+        "<!-- atoms:section id=outer --><!-- atoms:section id=inner -->"
+        "<section></section><!-- /atoms:section --><!-- /atoms:section -->",
+    ],
+)
+def test_parse_marked_sections_rejects_missing_or_broken_markers(html):
+    with pytest.raises(patching.SectionMarkerError):
+        patching.parse_marked_sections(html)
+
+
+def test_ensure_outline_keys_deduplicates_and_keeps_existing_keys():
+    outline = {
+        "sections": [
+            {"name": "Hero"},
+            {"name": "Hero"},
+            {"key": "custom", "name": "列表"},
+        ]
+    }
+    normalized = patching.ensure_outline_keys(outline)
+    assert [section["key"] for section in normalized["sections"]] == [
+        "Hero",
+        "Hero-2",
+        "custom",
+    ]
+
+
+def test_validate_outline_patch_accepts_add_update_remove():
+    parent = _outline(("hero", "首页"), ("list", "列表"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {
+            "operations": [
+                {"op": "update", "key": "hero", "section": {"name": "新首页"}},
+                {"op": "add", "key": "footer", "section": {"name": "页脚"}},
+                {"op": "remove", "key": "list", "reason": "删除列表"},
+            ]
+        },
+        "删除列表，并更新首页、增加页脚",
+    )
+    assert [item["op"] for item in operations] == ["update", "add", "remove"]
+
+
+@pytest.mark.parametrize(
+    "operations,requirement,reason",
+    [
+        ([{"op": "remove", "key": "list"}], "更新首页", "remove_not_explicit"),
+        ([{"op": "remove", "key": "missing"}], "删除 missing", "remove_key_missing"),
+        ([{"op": "add", "key": "hero", "section": {"name": "重复"}}], "", "add_key_exists"),
+        ([{"op": "update", "key": "missing", "section": {"name": "无"}}], "", "update_key_missing"),
+        (
+            [
+                {"op": "update", "key": "hero", "section": {"name": "一"}},
+                {"op": "update", "key": "hero", "section": {"name": "二"}},
+            ],
+            "",
+            "duplicate_operation_key",
+        ),
+    ],
+)
+def test_validate_outline_patch_rejects_invalid_operations(operations, requirement, reason):
+    with pytest.raises(patching.OutlinePatchError, match=reason):
+        patching.validate_outline_patch(
+            _outline(("hero", "首页"), ("list", "列表")),
+            {"operations": operations},
+            requirement,
+        )
+
+
+def test_apply_outline_patch_preserves_unaffected_sections():
+    parent = _outline(("hero", "首页"), ("list", "列表"), ("footer", "页脚"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {
+            "operations": [
+                {"op": "update", "key": "hero", "section": {"name": "新首页", "blocks": ["标题"]}},
+                {"op": "add", "key": "cta", "section": {"name": "行动"}},
+                {"op": "remove", "key": "list"},
+            ]
+        },
+        "删除列表并更新首页、增加行动区",
+    )
+    result = patching.apply_outline_patch(parent, operations)
+    assert [section["key"] for section in result["sections"]] == ["hero", "footer", "cta"]
+    assert result["sections"][0]["name"] == "新首页"
+    assert result["sections"][1] == parent["sections"][2]
+
+
+def test_diff_outline_reports_add_update_remove():
+    parent = _outline(("hero", "首页"), ("list", "列表"))
+    current = _outline(("hero", "新首页"), ("footer", "页脚"))
+    operations = patching.diff_outline(parent, current)
+    assert {(item["op"], item["key"]) for item in operations} == {
+        ("update", "hero"),
+        ("add", "footer"),
+        ("remove", "list"),
+    }
+
+
+def test_apply_section_patch_updates_adds_and_removes():
+    parent = _html("hero|<h1>旧</h1>", "list|<ul></ul>", "footer|<p>页脚</p>")
+    fragments = {
+        "hero": "<!-- atoms:section id=hero -->\n<section><h1>新</h1></section>\n<!-- /atoms:section -->",
+        "cta": "<!-- atoms:section id=cta -->\n<section><button>行动</button></section>\n<!-- /atoms:section -->",
+    }
+    operations = [
+        {"op": "update", "key": "hero"},
+        {"op": "add", "key": "cta"},
+        {"op": "remove", "key": "list"},
+    ]
+    result = patching.apply_section_patch(parent, fragments, operations)
+    assert "<h1>新</h1>" in result
+    assert "atoms:section id=cta" in result
+    assert "atoms:section id=list" not in result
+    # 未受影响区块逐字保留。
+    assert "<!-- atoms:section id=footer -->\n<section><p>页脚</p></section>\n<!-- /atoms:section -->" in result
+
+
+def test_apply_section_patch_rejects_parent_without_markers():
+    with pytest.raises(patching.SectionMarkerError):
+        patching.apply_section_patch(
+            "<html><body><main><section></section></main></body></html>",
+            {},
+            [],
+        )
+
+
+def test_apply_section_patch_rejects_fragment_outside_affected_keys():
+    parent = _html("hero|<h1>旧</h1>", "footer|<p>页脚</p>")
+    fragments = {
+        "hero": "<!-- atoms:section id=hero -->\n<section><h1>新</h1></section>\n<!-- /atoms:section -->",
+        "footer": "<!-- atoms:section id=footer -->\n<section><p>篡改</p></section>\n<!-- /atoms:section -->",
+    }
+    with pytest.raises(patching.SectionPatchError, match="unexpected_fragment"):
+        patching.apply_section_patch(parent, fragments, [{"op": "update", "key": "hero"}])
+
+
+def test_parse_section_fragments_rejects_extra_text():
+    raw = (
+        "说明文字\n<!-- atoms:section id=hero -->\n<section></section>\n"
+        "<!-- /atoms:section -->"
+    )
+    with pytest.raises(patching.SectionPatchError, match="fragment_contains_extra_text"):
+        patching.parse_section_fragments(raw)

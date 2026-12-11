@@ -78,6 +78,8 @@ class PlanRequest(BaseModel):
     profile: Optional[str] = None
     #: Phase 18：计划阶段预建 Iteration 时使用；有父版本即按 feature 归类。
     base_version_id: Optional[int] = None
+    #: 变更类型；旧客户端可能继续传 generation_mode，路由层做兼容。
+    change_kind: Optional[str] = None
     generation_mode: Optional[str] = None
 
 
@@ -101,6 +103,11 @@ class OutlineRequest(BaseModel):
     plan_summary: str = ""
     profile: Optional[str] = None
     iteration_id: Optional[int] = None
+    base_version_id: Optional[int] = None
+    #: 变更类型：revision 时尝试基于父 Outline 做增量补丁。
+    change_kind: Optional[str] = None
+    #: 旧字段兼容；值属于变更类型时按 change_kind 处理。
+    generation_mode: Optional[str] = None
 
 
 class OutlinePayload(BaseModel):
@@ -114,6 +121,9 @@ class OutlineResponse(BaseModel):
     outline: OutlinePayload
     model: str
     iteration_id: Optional[int] = None
+    #: full / outline_patch / fallback。
+    outline_mode: str = "full"
+    fallback_reason: Optional[str] = None
 
 
 class ArtifactRequest(BaseModel):
@@ -125,8 +135,12 @@ class ArtifactRequest(BaseModel):
     revision_note: Optional[str] = None
     #: Phase 18：复用计划阶段预建的 Iteration；为空时新建。
     iteration_id: Optional[int] = None
-    #: Phase 18：显式覆盖规则判定；为空时按 base_version_id / revision_note 自动判定。
+    #: 变更类型；为空时按 base_version_id / revision_note 自动判定。
+    change_kind: Optional[str] = None
+    #: 生成方式；为空时由服务端根据父版本与 Outline 自动选择。
     generation_mode: Optional[str] = None
+    #: /outline 返回的 full / outline_patch / fallback；决定 artifact 是否尝试分节替换。
+    outline_mode: Optional[str] = None
 
 
 class EditArtifactRequest(BaseModel):
@@ -148,8 +162,12 @@ class ChangeRequest(BaseModel):
     #: 手动编辑时直接提交完整 HTML；非空即视为 manual_edit。
     html: Optional[str] = None
     note: str = Field(default="", max_length=200)
-    #: initial / revision / feature / manual_edit；为空时按规则自动判定。
+    #: 变更类型：initial / revision / feature / manual_edit；为空时按规则自动判定。
+    change_kind: Optional[str] = None
+    #: 生成方式：full / section_patch / fallback；为空时自动选择。
     generation_mode: Optional[str] = None
+    #: /outline 返回的 full / outline_patch / fallback；决定 artifact 是否尝试分节替换。
+    outline_mode: Optional[str] = None
 
 
 class BuildResponse(BaseModel):
@@ -161,6 +179,9 @@ class BuildResponse(BaseModel):
     preview_url: Optional[str] = None
     #: Phase 18：本次变更对应的 Iteration id，旧版本或无变更单时为空。
     iteration_id: Optional[int] = None
+    #: full / section_patch / fallback。
+    generation_mode: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class ExecutionResponse(BaseModel):
