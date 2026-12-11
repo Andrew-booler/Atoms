@@ -28,7 +28,7 @@
 | 15 | 多语言 / 多文件项目（能力扩展） | 单文件 HTML → 多文件项目 + 构建流水线（React/Vue 等），含文件树、依赖安装、构建、产物托管闭环。 | 34 | 5 周+ | Phase 1 + Phase 14 | 方向已确认 |
 | 16 | 统一业务异常体系（横切加固） | 建立业务异常基类与分级、错误码-消息映射、全局异常处理器；对外统一返回 `ErrorResponse{code, message, details?}` 而非裸状态码；日志脱敏。牵动 API 错误响应契约与现有测试。 | 5 | 约 1 周 | 无（建议 P0 前置，可早于 Phase 5） | **已完成（2026-11-04）** |
 | 17 | 认证与多用户数据隔离（横切加固） | 登录与会话、数据按 `user_id` 归属、查询强制过滤、历史 `studio-shared` 数据迁移回填、越权访问测试、前后端联调。解决共享账号与数据串用风险。 | 13 | 2-3 周 | 无；建议紧接 Phase 16、早于 Phase 5 | 已完成（2026-11-04，仅本地验证） |
-| 18 | 多版本迭代稳定性（核心链路加固） | 引入 Iteration（变更单）语义层与 feature 契约，统一主输入框与预览区“修改意见”为 `/changes` 入口；通过上下文分层与预算、生成模式区分、功能覆盖检查，保证新需求迭代时旧功能不被静默丢弃、修改意见可追溯、旧版本可解释、token 增长受控。 | 13 | 2-3 周 | Phase 2/3/4（复用 Phase 11 的 BM25 检索） | 进行中（2026-12-11 起；批次 1–2 已完成） |
+| 18 | 多版本迭代稳定性（核心链路加固） | 引入 Iteration（变更单）语义层与 feature 契约，统一主输入框与预览区“修改意见”为 `/changes` 入口；通过上下文分层与预算、生成模式区分、功能覆盖检查，保证新需求迭代时旧功能不被静默丢弃、修改意见可追溯、旧版本可解释、token 增长受控。 | 13 | 2-3 周 | Phase 2/3/4（复用 Phase 11 的 BM25 检索） | 进行中（2026-12-11 起；批次 1–3 已完成） |
 
 **合计：约 222 points，约 38-52 周（单人）。** 其中主线 Phase 1-12 约 128 points、多版本迭代稳定性 Phase 18 约 13 points、能力扩展 Phase 13-15 约 63 points、横切加固 Phase 16 约 5 points、认证与多用户隔离 Phase 17 约 13 points。多人并行可压缩，核心链路（1→2→4→18→5→6）不可压缩；能力扩展（13→14→15）相对独立、可与主线并行推进；Phase 16/17/18 编号追加在末尾，**建议实施时点前置到 Phase 5 之前**，其中 Phase 18 为下一轮首位（见「实现顺序与实施时点」）。
 
@@ -727,7 +727,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 18：多版本迭代稳定性（核心链路加固，下一轮首位）
 
-> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–2 已完成，后续批次按范围 4–8 继续。**
+> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–3 已完成，后续批次按范围 5–8 继续。**
 
 **核心问题**：
 
@@ -766,13 +766,16 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 6. Outline 的 `features` 形成版本级 feature snapshot；确定性覆盖检查与 diff 先行，只有疑似移除且无法解释时才调用小模型确认并留痕。
 7. 新增测试覆盖上述路径；不依赖真实 AI 的确定性用例为主，真实模型冒烟不阻塞 CI。
 
-**实施进度（2026-12-11，批次 1–2）**：
+**实施进度（2026-12-11，批次 1–3）**：
 
 - **批次 1：数据模型 + 迁移 + 持久化基础**：新增 `studio_iterations`（变更单）模型，持久化需求原文、修改意见、计划/Outline JSON、父版本/结果版本、摘要、`context_manifest` 与 `feature_snapshot`；扩展 `studio_versions` 的 `iteration_id`、`parent_version_id`、`outline_json`、`revision_note`、`feature_snapshot`、`generation_mode`；新增 Alembic 迁移 `m3h4c5d6e7f8`，`alembic heads` 唯一；新增 `services/studio_iterations.py`，按 `user_id + project_id` 隔离查询，服务只 flush，不接管调用方事务。
 - **批次 2：统一 `/changes` 入口**：新增 `POST /projects/{project_id}/changes`，主输入框确认计划后、预览区“修改意见”与手动编辑源码均走该入口；规则判定 `initial` / `revision` / `feature` / `manual_edit`，支持请求显式覆盖；Iteration、Version 扩展字段、构建消息与 `result_version_id` 在同一事务内落库，`revision_note` 持久化。
 - **兼容与前端**：旧 `/plan`、`/outline`、`/artifact` 保留并用 `iteration_id` 字段扩展响应；旧 `/artifact/edit` 继续可用且同样写入 `manual_edit` Iteration。前端两个输入框共用 `executeChange` 提交逻辑；有版本时提供“自动判断 / 新增功能 / 修改当前成品”选择；手动编辑通过 `/changes` 提交并保留备注到 `revision_note`。
-- 本批**未**实现上下文分层与预算、增量补丁、功能覆盖检查、版本详情页与旧版本批量回填，这些按范围 4–8 在后续批次实施。
-- 下一批建议：范围 4「上下文分层与预算 + `context_manifest` 审计」。
+- **批次 3：上下文分层与 token 预算**：新增 `services/change_context.py`，把 requirement、plan、outline、父产物与项目上下文收敛为 L0–L3：L0 本次变更（需求、功能契约、规则、计划摘要、Outline 紧凑版）、L1 Phase 11 BM25 项目上下文、L2 父 HTML 相关分节、L3 工具上下文；按 plan/outline/artifact 分别设置阶段预算与层预算，超限固定按 L3 → L1 → L2 → L0 裁剪，L0 需求永不丢弃。每次阶段生成写入 `context_manifest`，包含层预算、估算 tokens、纳入/裁剪项、裁剪顺序与 `requirement_included`。
+- **链路接入**：`AgentOrchestrator` 统一收集项目上下文与工具上下文并构建 ChangeContext，`RealOutputProvider` 将分层块注入 plan/outline/artifact 提示词，并停止重复注入完整父 HTML；`/plan`、`/outline`、`/artifact` 与 `/changes` 均在对应 Iteration 上持久化阶段 manifest。`/changes` 与旧接口保持兼容。
+- **验证**：新增 5 个 ChangeContext 单测；`tests/integration/test_studio_changes.py` 增加 plan/outline/artifact 三阶段 manifest 断言。`pytest tests/unit` 343 passed，`test_studio_changes.py + test_studio_api.py` 20 passed，全部使用受控 provider，零真实 AI 调用。
+- 本批**未**实现增量补丁、功能覆盖检查、版本详情页与旧版本批量回填，这些按范围 5–8 在后续批次实施。
+- 下一批建议：范围 5「`revision` 基于父 Outline 的增量补丁与整份回退」。
 
 **依赖关系**：Phase 2（迭代链路与版本保存）、Phase 3（手动编辑入口）、Phase 4（真实模型按上下文改稿）；可复用 Phase 11 的 BM25 检索。不依赖 Phase 5/6/8/9，因此可前置于 Phase 5。
 

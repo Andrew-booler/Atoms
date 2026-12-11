@@ -354,6 +354,22 @@ def _agent_runner(
     )
 
 
+def _context_inputs(
+    *,
+    project_name: str = "",
+    plan_summary: str = "",
+    outline: Optional[Dict[str, Any]] = None,
+    parent_html: Optional[str] = None,
+) -> Dict[str, Any]:
+    """把阶段输入收敛成 ChangeContext 可消费的单一结构。"""
+    return {
+        "project_name": project_name,
+        "plan": {"summary": plan_summary, "steps": []} if plan_summary else None,
+        "outline": outline,
+        "parent_html": parent_html,
+    }
+
+
 async def _persist_usage(
     ctx: Optional[Dict[str, Any]], stage: str, entries: List[Dict[str, Any]]
 ) -> None:
@@ -1254,7 +1270,13 @@ async def plan(
             )
             try:
                 raw_plan = await orchestrator.plan(
-                    data.requirement, project_name=project_name, profile=data.profile
+                    data.requirement,
+                    project_name=project_name,
+                    profile=data.profile,
+                    change_inputs=_context_inputs(
+                        project_name=project_name,
+                        parent_html=base_version.artifact_html if base_version else None,
+                    ),
                 )
             except AppError:
                 raise
@@ -1266,6 +1288,7 @@ async def plan(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio plan failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
+            context_manifest = orchestrator.last_context_manifest
 
         try:
             payload = validate_plan_payload(raw_plan)
@@ -1312,6 +1335,7 @@ async def plan(
                 plan=payload.model_dump(),
                 parent_version_id=base_version.id if base_version else None,
                 summary=text,
+                context_manifest=context_manifest,
             )
             message = await _append_message(
                 db,
@@ -1361,7 +1385,7 @@ async def outline(
     db: AsyncSession = Depends(get_db),
 ) -> OutlineResponse:
     """阶段二：确认计划后，先产出界面结构与示例数据。"""
-    await _load_project(db, project_id, current_user.id)
+    project = await _load_project(db, project_id, current_user.id)
     if data.iteration_id is not None:
         iteration = await StudioIterationsService(db).get_iteration(
             data.iteration_id, user_id=current_user.id, project_id=project_id
@@ -1396,6 +1420,10 @@ async def outline(
                     data.requirement,
                     {"summary": data.plan_summary, "steps": []},
                     profile=data.profile,
+                    change_inputs=_context_inputs(
+                        project_name=project.name,
+                        plan_summary=data.plan_summary,
+                    ),
                 )
             except AppError:
                 raise
@@ -1407,6 +1435,7 @@ async def outline(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio outline failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
+            context_manifest = orchestrator.last_context_manifest
 
         try:
             payload = validate_outline_payload(raw)
@@ -1414,6 +1443,14 @@ async def outline(
             raise ProviderError(
                 error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
             ) from exc
+        if data.iteration_id is not None and context_manifest:
+            await StudioIterationsService(db).update_iteration(
+                data.iteration_id,
+                user_id=current_user.id,
+                project_id=project_id,
+                context_manifest=context_manifest,
+            )
+            await _commit(db)
         return OutlineResponse(
             outline=payload,
             model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
@@ -1450,7 +1487,7 @@ async def artifact(
     db: AsyncSession = Depends(get_db),
 ) -> BuildResponse:
     """阶段三：产出真正可运行的单文件应用，并保存为新版本。"""
-    await _load_project(db, project_id, current_user.id)
+    project = await _load_project(db, project_id, current_user.id)
     ctx = await _build_ctx(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
@@ -1499,6 +1536,12 @@ async def artifact(
                     profile=data.profile,
                     context=base_version.artifact_html if base_version else None,
                     base_version_id=data.base_version_id,
+                    change_inputs=_context_inputs(
+                        project_name=project.name,
+                        plan_summary=data.plan_summary,
+                        outline=data.outline.model_dump(),
+                        parent_html=base_version.artifact_html if base_version else None,
+                    ),
                 )
             except AppError:
                 raise
@@ -1511,6 +1554,7 @@ async def artifact(
                 logger.error("Studio artifact failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
             model = provider.model if provider is not None else "mock-fixed-v1"
+            context_manifest = orchestrator.last_context_manifest
 
         try:
             artifact_html = validate_artifact_html(artifact_html)
@@ -1584,6 +1628,8 @@ async def artifact(
                 "parent_version_id": base_version.id if base_version else None,
                 "summary": label,
             }
+            if context_manifest:
+                iteration_fields["context_manifest"] = context_manifest
             if data.iteration_id is not None:
                 iteration = await iterations.update_iteration(
                     data.iteration_id,
@@ -1890,6 +1936,7 @@ async def change(
     preview_details: Dict[str, Any] = {}
     version_no: Optional[int] = None
     response: Optional[BuildResponse] = None
+    context_manifest: Optional[Dict[str, Any]] = None
 
     async with _BuildStage(
         ctx,
@@ -1928,6 +1975,12 @@ async def change(
                         profile=data.profile,
                         context=base_version.artifact_html if base_version else None,
                         base_version_id=base_version_id,
+                        change_inputs=_context_inputs(
+                            project_name=project.name,
+                            plan_summary=data.plan_summary,
+                            outline=data.outline.model_dump(),
+                            parent_html=base_version.artifact_html if base_version else None,
+                        ),
                     )
                 except AppError:
                     raise
@@ -1940,6 +1993,7 @@ async def change(
                     logger.error("Studio change failed: %s", type(exc).__name__)
                     raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
                 model = provider.model if provider is not None else "mock-fixed-v1"
+            context_manifest = orchestrator.last_context_manifest
 
             try:
                 artifact_html = validate_artifact_html(artifact_html)
@@ -1993,6 +2047,8 @@ async def change(
         }
         if outline_payload is not None:
             iteration_fields["outline"] = outline_payload
+        if context_manifest:
+            iteration_fields["context_manifest"] = context_manifest
         if data.iteration_id is not None:
             iteration = await iterations.update_iteration(
                 data.iteration_id,

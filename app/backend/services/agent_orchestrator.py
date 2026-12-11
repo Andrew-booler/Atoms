@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core import error_codes
 from core.exceptions import AppError
-from services import agent_handoffs, agent_roles, generation_tools
+from services import agent_handoffs, agent_roles, change_context, generation_tools
 from services.agent_roles import AgentRole
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,8 @@ class AgentOrchestrator:
         self.tool_context = tool_context if self.enabled else None
         # Phase 11 上下文由路由在开关打开时才创建；None 表示零额外查询。
         self.project_context = project_context
+        # Phase 18：最近一次 ChangeContext manifest，供路由在同一事务内落库。
+        self.last_context_manifest: Optional[Dict[str, Any]] = None
 
     def role_for_stage(self, stage: str) -> Optional[AgentRole]:
         if not self.enabled:
@@ -113,7 +115,15 @@ class AgentOrchestrator:
             return None
         return agent_roles.role_for_stage(PIPELINE_STAGES[index - 1])
 
-    async def _run(self, stage: str, factory: Callable[[dict], Any], *, query: str = "") -> Any:
+    async def _run(
+        self,
+        stage: str,
+        factory: Callable[[dict], Any],
+        *,
+        query: str = "",
+        change_inputs: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        self.last_context_manifest = None
         extra: Dict[str, Any] = {}
         if self.project_context is not None:
             try:
@@ -122,6 +132,17 @@ class AgentOrchestrator:
                     extra["project_context"] = context_result.text
             except Exception:  # noqa: BLE001 - 上下文失败不得阻断生成
                 logger.warning("构建项目上下文失败，已降级继续生成：stage=%s", stage, exc_info=True)
+
+        if change_inputs is not None:
+            built = change_context.build_change_context(
+                stage=stage,
+                requirement=query,
+                project_context_text=extra.get("project_context", ""),
+                tools_context_text="",
+                **change_inputs,
+            )
+            extra["change_context"] = built.text
+            self.last_context_manifest = built.manifest
 
         if not self.enabled:
             # 开关关闭时 extra 恒为空，参数与既有单 Agent 路径逐字一致。
@@ -152,6 +173,16 @@ class AgentOrchestrator:
         params: Dict[str, Any] = {"agent_role": role.key, **extra}
         if tools_context:
             params["tools_context"] = tools_context
+        if change_inputs is not None:
+            built = change_context.build_change_context(
+                stage=stage,
+                requirement=query,
+                project_context_text=extra.get("project_context", ""),
+                tools_context_text=tools_context or "",
+                **change_inputs,
+            )
+            params["change_context"] = built.text
+            self.last_context_manifest = built.manifest
         try:
             result = await factory(params)
         except Exception as exc:
@@ -183,21 +214,41 @@ class AgentOrchestrator:
         except Exception:  # noqa: BLE001 - 记录失败不影响业务结果
             logger.warning("写入多 Agent 交接记录失败：%s", fields.get("stage"), exc_info=True)
 
-    async def plan(self, requirement: str, **kwargs: Any) -> Any:
+    async def plan(
+        self, requirement: str, change_inputs: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> Any:
         return await self._run(
-            "plan", lambda role: self.provider.plan(requirement, **kwargs, **role), query=requirement
+            "plan",
+            lambda role: self.provider.plan(requirement, **kwargs, **role),
+            query=requirement,
+            change_inputs=change_inputs,
         )
 
-    async def outline(self, requirement: str, plan: dict, **kwargs: Any) -> Any:
+    async def outline(
+        self,
+        requirement: str,
+        plan: dict,
+        change_inputs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
         return await self._run(
             "outline",
             lambda role: self.provider.outline(requirement, plan, **kwargs, **role),
             query=requirement,
+            change_inputs=change_inputs,
         )
 
-    async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs: Any) -> Any:
+    async def artifact(
+        self,
+        requirement: str,
+        plan: dict,
+        outline: dict,
+        change_inputs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
         return await self._run(
             "artifact",
             lambda role: self.provider.artifact(requirement, plan, outline, **kwargs, **role),
             query=requirement,
+            change_inputs=change_inputs,
         )

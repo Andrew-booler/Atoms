@@ -53,37 +53,46 @@ class RealOutputProvider:
     """真实模型输出：始终委托 studio_ai 生成，不再短路示例模板。"""
 
     async def plan(self, requirement: str, **kwargs) -> dict:
+        change_context = kwargs.get("change_context")
         plan_kwargs = {
             "project_name": kwargs.get("project_name", ""),
-            "context": kwargs.get("tools_context") or kwargs.get("context", ""),
+            "context": "" if change_context else (kwargs.get("tools_context") or kwargs.get("context", "")),
             "profile": kwargs.get("profile"),
         }
-        if kwargs.get("project_context"):
+        if kwargs.get("project_context") and not change_context:
             plan_kwargs["project_context"] = kwargs["project_context"]
+        if change_context:
+            plan_kwargs["change_context"] = change_context
         return await studio_ai.generate_plan(requirement, **plan_kwargs)
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
+        change_context = kwargs.get("change_context")
         extra = {}
-        if kwargs.get("tools_context"):
+        if kwargs.get("tools_context") and not change_context:
             extra["tools_context"] = kwargs["tools_context"]
-        if kwargs.get("project_context"):
+        if kwargs.get("project_context") and not change_context:
             extra["project_context"] = kwargs["project_context"]
+        if change_context:
+            extra["change_context"] = change_context
         return await studio_ai.generate_outline(
             requirement, plan, profile=kwargs.get("profile"), **extra
         )
 
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str:
+        change_context = kwargs.get("change_context")
         extra = {}
-        if kwargs.get("tools_context"):
+        if kwargs.get("tools_context") and not change_context:
             extra["tools_context"] = kwargs["tools_context"]
-        if kwargs.get("project_context"):
+        if kwargs.get("project_context") and not change_context:
             extra["project_context"] = kwargs["project_context"]
+        if change_context:
+            extra["change_context"] = change_context
         return await studio_ai.generate_artifact(
             requirement,
             plan,
             outline,
             profile=kwargs.get("profile"),
-            context=kwargs.get("context"),
+            context=None if change_context else kwargs.get("context"),
             **extra,
         )
 

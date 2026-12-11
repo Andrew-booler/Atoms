@@ -64,6 +64,14 @@ async def test_changes_initial_creates_iteration_and_version_link(client):
     assert version.iteration_id == iteration.id
     assert version.generation_mode == "initial"
     assert version.outline_json
+    manifest = iteration.context_manifest_dict()
+    assert manifest is not None
+    assert manifest["requirement_included"] is True
+    layers = {layer["layer"]: layer for layer in manifest["layers"]}
+    assert set(layers) == {"L0", "L1", "L2", "L3"}
+    assert layers["L0"]["included"] is True
+    assert layers["L0"]["estimated_tokens"] > 0
+    assert manifest["total_estimated_tokens"] <= manifest["stage_budget"]
     assert body["message"]["meta"]["iteration_id"] == iteration.id
     assert await _count_iterations(project_id) == 1
 
@@ -162,6 +170,9 @@ async def test_plan_precreates_iteration_and_changes_reuses_it(client):
     plan_body = planned.json()
     iteration_id = plan_body["iteration_id"]
     assert isinstance(iteration_id, int)
+    async with host.sessions() as session:
+        plan_iteration = await session.get(StudioIteration, iteration_id)
+    assert plan_iteration.context_manifest_dict()["stage"] == "plan"
 
     outlined = await client.post(
         f"{API}/projects/{project_id}/outline",
@@ -173,6 +184,9 @@ async def test_plan_precreates_iteration_and_changes_reuses_it(client):
     )
     assert outlined.status_code == 200
     assert outlined.json()["iteration_id"] == iteration_id
+    async with host.sessions() as session:
+        outline_iteration = await session.get(StudioIteration, iteration_id)
+    assert outline_iteration.context_manifest_dict()["stage"] == "outline"
 
     changed = await client.post(
         f"{API}/projects/{project_id}/changes",
@@ -191,6 +205,7 @@ async def test_plan_precreates_iteration_and_changes_reuses_it(client):
         iteration = await session.get(StudioIteration, iteration_id)
     assert iteration is not None
     assert iteration.result_version_id == changed.json()["version"]["id"]
+    assert iteration.context_manifest_dict()["stage"] == "artifact"
 
 
 async def test_legacy_artifact_returns_iteration_id(client):

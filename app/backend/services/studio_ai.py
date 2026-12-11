@@ -341,15 +341,20 @@ async def generate_plan(
     context: str = "",
     profile: Optional[str] = None,
     project_context: Optional[str] = None,
+    change_context: Optional[str] = None,
 ) -> Dict[str, Any]:
     project_block = ""
-    if project_context:
+    if project_context and not change_context:
         project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
+    change_block = ""
+    if change_context:
+        change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
     user = f"""把下面这条需求拆解成可执行的单文件原型开发计划。
 
 项目名：{project_name}
 需求：{requirement}
 已有上下文：{context or "无，这是第一个版本"}
+{change_block}
 {project_block}
 
 返回 JSON，字段：
@@ -373,18 +378,23 @@ async def generate_outline(
     profile: Optional[str] = None,
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
+    change_context: Optional[str] = None,
 ) -> Dict[str, Any]:
     tools_block = ""
-    if tools_context:
+    if tools_context and not change_context:
         tools_block = f"\n可用项目上下文（只读工具提供）：{tools_context}\n"
     project_block = ""
-    if project_context:
+    if project_context and not change_context:
         project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
+    change_block = ""
+    if change_context:
+        change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
     user = f"""根据需求和计划，设计这个原型的界面结构与示例数据。
 
 需求：{requirement}
 计划摘要：{plan.get("summary", "")}
 计划步骤：{json.dumps(plan.get("steps", []), ensure_ascii=False)}
+{change_block}
 {tools_block}
 {project_block}
 
@@ -411,19 +421,23 @@ async def generate_artifact(
     context: Optional[str] = None,
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
+    change_context: Optional[str] = None,
 ) -> str:
     context_block = ""
-    if context:
+    if context and not change_context:
         context_block = (
             "\n需要在其基础上修改的现有 HTML（保持单文件、无外部依赖）：\n"
             f"{context}\n"
         )
     tools_block = ""
-    if tools_context:
+    if tools_context and not change_context:
         tools_block = f"\n可用项目上下文（只读工具提供）：{tools_context}\n"
     project_block = ""
-    if project_context:
+    if project_context and not change_context:
         project_block = f"\n项目长期上下文（工作区说明与知识，只读参考）：\n{project_context}\n"
+    change_block = ""
+    if change_context:
+        change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
     user = f"""实现下面这个原型，输出完整的单文件 HTML 应用。
 
 需求：{requirement}
@@ -432,6 +446,7 @@ async def generate_artifact(
 界面结构：{json.dumps(outline.get("sections", []), ensure_ascii=False)}
 必须可用的交互：{json.dumps(outline.get("interactions", []), ensure_ascii=False)}
 示例数据：{json.dumps(outline.get("seed_data", []), ensure_ascii=False)}
+{change_block}
 {tools_block}
 {project_block}
 {context_block}
