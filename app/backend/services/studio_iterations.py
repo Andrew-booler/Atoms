@@ -185,3 +185,31 @@ class StudioIterationsService:
         iteration.result_version_id = version_id
         await self.db.flush()
         return iteration
+
+    async def update_iteration(
+        self,
+        iteration_id: int,
+        *,
+        user_id: str,
+        project_id: int,
+        **fields: Any,
+    ) -> Optional[StudioIteration]:
+        """更新已存在的变更单；用于计划阶段预建、产物阶段回填同一 Iteration。"""
+        iteration = await self.get_iteration(
+            iteration_id, user_id=user_id, project_id=project_id
+        )
+        if iteration is None:
+            return None
+        json_fields = {
+            "plan": "plan_json",
+            "outline": "outline_json",
+            "context_manifest": "context_manifest",
+            "feature_snapshot": "feature_snapshot",
+        }
+        for key, value in fields.items():
+            if key in json_fields:
+                setattr(iteration, json_fields[key], dumps_json(value))
+            elif hasattr(iteration, key):
+                setattr(iteration, key, value)
+        await self.db.flush()
+        return iteration

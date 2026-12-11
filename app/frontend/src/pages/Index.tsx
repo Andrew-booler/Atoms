@@ -9,7 +9,7 @@ import { ProjectRail } from '@/components/studio/ProjectRail';
 import { RequirementComposer } from '@/components/studio/RequirementComposer';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, studioApi, type BuildResponse, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeError, studioApi, type BuildResponse, type GenerationMode, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type StudioMessage, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
@@ -26,6 +26,7 @@ export default function StudioPage() {
   const [activeVersion, setActiveVersion] = useState<number | null>(null);
   const [requirement, setRequirement] = useState('');
   const [revision, setRevision] = useState('');
+  const [changeIntent, setChangeIntent] = useState<'auto' | 'feature' | 'revision'>('auto');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [profile, setProfile] = useState('');
   const [busy, setBusy] = useState(false);
@@ -51,6 +52,7 @@ export default function StudioPage() {
     setPreviewUrl(null);
     setActiveVersion(detail.project.current_version ?? null);
     setEditing(false);
+    setChangeIntent('auto');
   };
 
   useEffect(() => {
@@ -68,7 +70,7 @@ export default function StudioPage() {
   const startNewProject = () => {
     if (operation.busy) return;
     setActiveProject(null); setMessages([]); setVersions([]); setArtifactHtml(null); setPreviewUrl(null);
-    setActiveVersion(null); setError(null); setMobileTab('chat'); setDrawer(false);
+    setActiveVersion(null); setError(null); setMobileTab('chat'); setDrawer(false); setChangeIntent('auto');
     terminal.reset();
   };
   const openProject = (project: ProjectSummary) => operation.run(async () => {
@@ -132,10 +134,56 @@ export default function StudioPage() {
         }
         const buildId = await terminal.begin(project.id);
         terminal.watch(project.id, buildId);
-        await studioApi.plan(project.id, text, selectedProfile, buildId);
+        const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+        await studioApi.plan(project.id, text, selectedProfile, buildId, {
+          base_version_id: baseVersion?.id,
+          generation_mode: changeIntent === 'auto' ? undefined : changeIntent,
+        });
         applyDetail(await studioApi.getProject(project.id));
       } finally { setStageLabel(''); }
     });
+  };
+
+  const executeChange = async (params: {
+    projectId: number;
+    requirement: string;
+    planSummary: string;
+    profileKey: string;
+    baseVersionId?: number;
+    revisionNote?: string;
+    generationMode?: GenerationMode;
+    iterationId?: number;
+    outline?: OutlinePayload;
+    html?: string;
+    note?: string;
+  }) => {
+    const buildId = await terminal.begin(params.projectId);
+    terminal.watch(params.projectId, buildId);
+    let outline = params.outline;
+    if (!params.html && !outline) {
+      setStageLabel('正在取得模拟页面结构…');
+      outline = (await studioApi.outline(
+        params.projectId,
+        params.requirement,
+        params.planSummary,
+        params.profileKey,
+        buildId,
+        params.iterationId
+      )).outline;
+    }
+    setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存新版本并重跑预览…');
+    return studioApi.change(params.projectId, {
+      requirement: params.requirement,
+      plan_summary: params.planSummary,
+      outline,
+      profile: params.profileKey,
+      base_version_id: params.baseVersionId,
+      revision_note: params.revisionNote,
+      generation_mode: params.generationMode,
+      iteration_id: params.iterationId,
+      html: params.html,
+      note: params.note,
+    }, buildId);
   };
 
   const approvePlan = (message: StudioMessage) => {
@@ -144,18 +192,24 @@ export default function StudioPage() {
     if (operation.busy || !plan || !req || !activeProject || message.meta.approved) return;
     const projectId = activeProject.id;
     const selectedProfile = profile;
-    let outline: OutlinePayload | null = null;
+    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    const generationMode: GenerationMode | undefined = changeIntent === 'auto' ? undefined : changeIntent;
+    const revisionNote = changeIntent === 'revision' ? req : undefined;
     let built: BuildResponse | null = null;
     void operation.run(async () => {
       setBuilding(true); setRunningPlan(message.id);
       try {
         if (!built) {
-          const buildId = await terminal.begin(projectId);
-          terminal.watch(projectId, buildId);
-          setStageLabel('正在取得模拟页面结构…');
-          if (!outline) outline = (await studioApi.outline(projectId, req, planToText(plan), selectedProfile, buildId)).outline;
-          setStageLabel('正在保存模拟HTML与版本…');
-          built = await studioApi.artifact(projectId, { requirement: req, plan_summary: planToText(plan), outline, profile: selectedProfile }, buildId);
+          built = await executeChange({
+            projectId,
+            requirement: req,
+            planSummary: planToText(plan),
+            profileKey: selectedProfile,
+            baseVersionId: baseVersion?.id,
+            revisionNote,
+            generationMode,
+            iterationId: message.meta.iteration_id,
+          });
         }
         updateSummary(built.project);
         setArtifactHtml(built.artifact_html); setActiveVersion(built.version.version_no);
@@ -203,23 +257,19 @@ export default function StudioPage() {
     const baseVersion = versions.find(item => item.version_no === activeVersion);
     if (!baseVersion) return;
     let built: BuildResponse | null = null;
-    let outline: OutlinePayload | null = null;
     void operation.run(async () => {
       setBuilding(true);
       try {
         if (!built) {
-          const buildId = await terminal.begin(projectId);
-          terminal.watch(projectId, buildId);
-          setStageLabel('正在根据修改意见生成新版本…');
-          if (!outline) outline = (await studioApi.outline(projectId, note, '', selectedProfile, buildId)).outline;
-          built = await studioApi.artifact(projectId, {
+          built = await executeChange({
+            projectId,
             requirement: note,
-            plan_summary: '',
-            outline,
-            profile: selectedProfile,
-            base_version_id: baseVersion.id,
-            revision_note: note,
-          }, buildId);
+            planSummary: '',
+            profileKey: selectedProfile,
+            baseVersionId: baseVersion.id,
+            revisionNote: note,
+            generationMode: 'revision',
+          });
         }
         updateSummary(built.project);
         setArtifactHtml(built.artifact_html); setActiveVersion(built.version.version_no);
@@ -235,13 +285,23 @@ export default function StudioPage() {
   const submitEdit = (html: string, note: string) => {
     if (operation.busy || !activeProject) return;
     const projectId = activeProject.id;
+    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    let built: BuildResponse | null = null;
     void operation.run(async () => {
       setBuilding(true);
       try {
-        const buildId = await terminal.begin(projectId);
-        terminal.watch(projectId, buildId);
-        setStageLabel('正在保存编辑并重跑预览…');
-        const built = await studioApi.editArtifact(projectId, { html, note }, buildId);
+        if (!built) {
+          built = await executeChange({
+            projectId,
+            requirement: note.trim() || '手动编辑源码',
+            planSummary: baseVersion?.label ?? '',
+            profileKey: profile,
+            baseVersionId: baseVersion?.id,
+            generationMode: 'manual_edit',
+            html,
+            note,
+          });
+        }
         updateSummary(built.project);
         setArtifactHtml(built.artifact_html);
         setActiveVersion(built.version.version_no);
@@ -325,7 +385,10 @@ export default function StudioPage() {
             profile={profile}
             onProfileChange={value => { if (!operation.busy) setProfile(value); }}
             suggestions={!messages.length && models.length > 0 ? SUGGESTIONS : []}
-            hint={models.length === 0 ? '添加 API Key 后才能输入并生成。' : '先取得计划，确认后保存 HTML 与版本。'}
+            hint={models.length === 0 ? '添加 API Key 后才能输入并生成。' : activeProject && activeVersion != null ? '自动判断会保留当前成品；也可显式选择新增功能或修改当前成品。' : '先取得计划，确认后保存 HTML 与版本。'}
+            changeIntent={changeIntent}
+            onChangeIntent={value => { if (!operation.busy) setChangeIntent(value); }}
+            showChangeIntent={Boolean(activeProject && activeVersion != null)}
           />
         </section>
         <div className={cn('min-h-0 flex-1 lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>

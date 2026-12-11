@@ -71,6 +71,10 @@ export interface MessageMeta {
   title?: string;
   sections?: string[];
   interactions?: string[];
+  base_version_id?: number | null;
+  iteration_id?: number;
+  generation_mode?: string;
+  revision_note?: string | null;
 }
 
 export interface StudioMessage {
@@ -113,11 +117,13 @@ export interface PlanResponse {
   plan: PlanPayload;
   message: StudioMessage;
   model: string;
+  iteration_id?: number | null;
 }
 
 export interface OutlineResponse {
   outline: OutlinePayload;
   model: string;
+  iteration_id?: number | null;
 }
 
 export interface BuildResponse {
@@ -127,6 +133,24 @@ export interface BuildResponse {
   outline_title: string;
   artifact_html: string;
   preview_url?: string | null;
+  iteration_id?: number | null;
+}
+
+export type GenerationMode = 'initial' | 'revision' | 'feature' | 'manual_edit';
+
+export interface ChangePayload {
+  requirement: string;
+  plan_summary?: string;
+  outline?: OutlinePayload;
+  profile?: string;
+  base_version_id?: number;
+  revision_note?: string;
+  /** 计划阶段预建的变更单，产物阶段复用以保证一次提交只有一条 Iteration。 */
+  iteration_id?: number;
+  /** 手动编辑时提交完整 HTML；非空即按 manual_edit 处理。 */
+  html?: string;
+  note?: string;
+  generation_mode?: GenerationMode;
 }
 
 export interface ApiErrorBody {
@@ -217,12 +241,13 @@ export const studioApi = {
     projectId: number,
     requirement: string,
     profile?: string,
-    buildId?: string
+    buildId?: string,
+    change?: { base_version_id?: number; generation_mode?: GenerationMode }
   ): Promise<PlanResponse> {
     const res = await client.apiCall.invoke({
       url: `${withBuildId(`/api/v1/studio/projects/${projectId}/plan`, buildId)}${buildId ? '&final=true' : ''}`,
       method: 'POST',
-      data: { requirement, profile },
+      data: { requirement, profile, ...change },
       options: { timeout: 600_000 },
     });
     return res.data as PlanResponse;
@@ -233,12 +258,13 @@ export const studioApi = {
     requirement: string,
     planSummary: string,
     profile?: string,
-    buildId?: string
+    buildId?: string,
+    iterationId?: number
   ): Promise<OutlineResponse> {
     const res = await client.apiCall.invoke({
       url: withBuildId(`/api/v1/studio/projects/${projectId}/outline`, buildId),
       method: 'POST',
-      data: { requirement, plan_summary: planSummary, profile },
+      data: { requirement, plan_summary: planSummary, profile, iteration_id: iterationId },
       options: { timeout: 600_000 },
     });
     return res.data as OutlineResponse;
@@ -253,11 +279,27 @@ export const studioApi = {
       profile?: string;
       base_version_id?: number;
       revision_note?: string;
+      generation_mode?: GenerationMode;
     },
     buildId?: string
   ): Promise<BuildResponse> {
     const res = await client.apiCall.invoke({
       url: withBuildId(`/api/v1/studio/projects/${projectId}/artifact`, buildId),
+      method: 'POST',
+      data: payload,
+      options: { timeout: 600_000 },
+    });
+    return res.data as BuildResponse;
+  },
+
+  /** Phase 18：主输入框、修改意见与手动编辑共用的统一变更入口。 */
+  async change(
+    projectId: number,
+    payload: ChangePayload,
+    buildId?: string
+  ): Promise<BuildResponse> {
+    const res = await client.apiCall.invoke({
+      url: withBuildId(`/api/v1/studio/projects/${projectId}/changes`, buildId),
       method: 'POST',
       data: payload,
       options: { timeout: 600_000 },

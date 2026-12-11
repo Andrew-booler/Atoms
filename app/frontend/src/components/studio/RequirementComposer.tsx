@@ -15,6 +15,9 @@ interface RequirementComposerProps {
   onProfileChange: (profile: string) => void;
   suggestions?: string[];
   hint?: string;
+  changeIntent?: 'auto' | 'feature' | 'revision';
+  onChangeIntent?: (intent: 'auto' | 'feature' | 'revision') => void;
+  showChangeIntent?: boolean;
 }
 
 export function RequirementComposer({
@@ -29,6 +32,9 @@ export function RequirementComposer({
   onProfileChange,
   suggestions = [],
   hint,
+  changeIntent = 'auto',
+  onChangeIntent,
+  showChangeIntent = false,
 }: RequirementComposerProps) {
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -105,6 +111,28 @@ export function RequirementComposer({
                 </option>
               ))}
             </select>
+
+            {showChangeIntent && (
+              <>
+                <label className="sr-only" htmlFor="change-intent">
+                  变更类型
+                </label>
+                <select
+                  id="change-intent"
+                  aria-label="变更类型"
+                  value={changeIntent}
+                  onChange={(event) =>
+                    onChangeIntent?.(event.target.value as 'auto' | 'feature' | 'revision')
+                  }
+                  disabled={busy || models.length === 0}
+                  className="h-7 rounded-md border border-line bg-canvas px-1.5 text-[10.5px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
+                >
+                  <option value="auto">自动判断</option>
+                  <option value="feature">新增功能</option>
+                  <option value="revision">修改当前成品</option>
+                </select>
+              </>
+            )}
 
             <span className="mono hidden items-center gap-1 text-[10.5px] text-ink-faint sm:flex">
               <CornerDownLeft className="h-3 w-3" strokeWidth={2} />

@@ -26,6 +26,7 @@ from core.exceptions import (
 from dependencies.auth import get_current_user, get_stream_user
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
+from models.studio_iterations import GENERATION_MODES
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
 from schemas.auth import UserResponse
@@ -37,6 +38,7 @@ from schemas.studio import (
     BuildEventsResponse,
     BuildResponse,
     BuildStartResponse,
+    ChangeRequest,
     EditArtifactRequest,
     ExecutionResponse,
     KnowledgeEntryCreate,
@@ -84,6 +86,11 @@ from services import build_events as build_log
 from services import studio_output as studio_ai
 from services.aihub import AllProvidersFailedError
 from services.execution import ExecutionService
+from services.studio_iterations import (
+    StudioIterationsService,
+    classify_generation_mode,
+    version_fields,
+)
 from services.studio_validation import (
     validate_artifact_html,
     validate_outline_payload,
@@ -603,6 +610,8 @@ def _plan_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "requirement": data.requirement,
         "profile": data.profile,
+        "base_version_id": data.base_version_id,
+        "generation_mode": data.generation_mode,
         "build_id": kwargs.get("build_id"),
         "final": bool(kwargs.get("final")),
     }
@@ -618,6 +627,7 @@ def _outline_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "requirement": data.requirement,
         "plan_summary": data.plan_summary,
         "profile": data.profile,
+        "iteration_id": data.iteration_id,
         "build_id": kwargs.get("build_id"),
     }
 
@@ -635,6 +645,8 @@ def _artifact_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "profile": data.profile,
         "base_version_id": data.base_version_id,
         "revision_note": data.revision_note,
+        "iteration_id": data.iteration_id,
+        "generation_mode": data.generation_mode,
         "build_id": kwargs.get("build_id"),
     }
 
@@ -1207,6 +1219,19 @@ async def plan(
     """
     project = await _load_project(db, project_id, current_user.id)
     project_name = project.name
+    base_version = None
+    if data.base_version_id is not None:
+        base_version = (
+            await db.execute(
+                select(Studio_versions).where(
+                    Studio_versions.id == data.base_version_id,
+                    Studio_versions.project_id == project_id,
+                    Studio_versions.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if base_version is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     ctx = await _build_ctx(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
@@ -1263,8 +1288,31 @@ async def plan(
             Studio_messages.role == "user",
         ).order_by(Studio_messages.id.desc()))).scalars().first()
         if existing and _parse_meta(existing.meta).get("requirement_message_id") == (latest_user.id if latest_user else None) and _parse_meta(existing.meta).get("requirement") == data.requirement:
-            response = PlanResponse(plan=PlanPayload(**_parse_meta(existing.meta)["plan"]), message=_message_out(existing), model=model)
+            response = PlanResponse(
+                plan=PlanPayload(**_parse_meta(existing.meta)["plan"]),
+                message=_message_out(existing),
+                model=model,
+                iteration_id=_parse_meta(existing.meta).get("iteration_id"),
+            )
         else:
+            generation_mode = data.generation_mode or classify_generation_mode(
+                base_version_id=data.base_version_id
+            )
+            if generation_mode not in GENERATION_MODES:
+                raise ValidationError(
+                    error_codes.INTERNAL_VALIDATION_FAILED,
+                    details={"reason": f"不支持的生成模式: {generation_mode}"},
+                )
+            iteration = await StudioIterationsService(db).create_iteration(
+                user_id=current_user.id,
+                project_id=project_id,
+                generation_mode=generation_mode,
+                requirement=data.requirement,
+                revision_note=data.requirement if generation_mode == "revision" else None,
+                plan=payload.model_dump(),
+                parent_version_id=base_version.id if base_version else None,
+                summary=text,
+            )
             message = await _append_message(
                 db,
                 project_id=project_id,
@@ -1278,13 +1326,20 @@ async def plan(
                     "requirement": data.requirement,
                     "approved": False,
                     "requirement_message_id": latest_user.id if latest_user else None,
+                    "iteration_id": iteration.id,
+                    "generation_mode": generation_mode,
                 },
             )
             if not (project.description or "").strip():
                 project.description = data.requirement
             await _commit(db)
 
-            response = PlanResponse(plan=payload, message=_message_out(message), model=model)
+            response = PlanResponse(
+                plan=payload,
+                message=_message_out(message),
+                model=model,
+                iteration_id=iteration.id,
+            )
 
         # 计划已落库，交接记录进入“等待审批”；用户确认后由 outline/artifact 置为已通过。
         if orchestrator.handoffs is not None:
@@ -1307,6 +1362,12 @@ async def outline(
 ) -> OutlineResponse:
     """阶段二：确认计划后，先产出界面结构与示例数据。"""
     await _load_project(db, project_id, current_user.id)
+    if data.iteration_id is not None:
+        iteration = await StudioIterationsService(db).get_iteration(
+            data.iteration_id, user_id=current_user.id, project_id=project_id
+        )
+        if iteration is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     ctx = await _build_ctx(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
@@ -1356,6 +1417,7 @@ async def outline(
         return OutlineResponse(
             outline=payload,
             model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
+            iteration_id=data.iteration_id,
         )
 
 
@@ -1488,6 +1550,7 @@ async def artifact(
                 outline_title=data.outline.title,
                 artifact_html=saved.artifact_html,
                 preview_url=preview_url,
+                iteration_id=saved.iteration_id,
             )
         else:
             latest = await db.scalar(
@@ -1502,6 +1565,40 @@ async def artifact(
             if base_version:
                 label += f"（迭代自 v{base_version.version_no}）"
             plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
+            generation_mode = data.generation_mode or classify_generation_mode(
+                base_version_id=data.base_version_id,
+                revision_note=data.revision_note,
+            )
+            if generation_mode not in GENERATION_MODES:
+                raise ValidationError(
+                    error_codes.INTERNAL_VALIDATION_FAILED,
+                    details={"reason": f"不支持的生成模式: {generation_mode}"},
+                )
+            iterations = StudioIterationsService(db)
+            iteration_fields = {
+                "generation_mode": generation_mode,
+                "requirement": data.requirement,
+                "revision_note": data.revision_note,
+                "plan": {"summary": plan_summary, "steps": []},
+                "outline": data.outline.model_dump(),
+                "parent_version_id": base_version.id if base_version else None,
+                "summary": label,
+            }
+            if data.iteration_id is not None:
+                iteration = await iterations.update_iteration(
+                    data.iteration_id,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    **iteration_fields,
+                )
+                if iteration is None:
+                    raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+            else:
+                iteration = await iterations.create_iteration(
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    **iteration_fields,
+                )
 
             version = Studio_versions(
                 user_id=current_user.id,
@@ -1510,9 +1607,13 @@ async def artifact(
                 label=label,
                 plan_summary=plan_summary,
                 artifact_html=artifact_html,
+                **version_fields(iteration),
             )
             db.add(version)
             await db.flush()
+            await iterations.set_result_version(
+                iteration.id, version.id, user_id=current_user.id, project_id=project_id
+            )
 
             message = await _append_message(
                 db,
@@ -1529,6 +1630,8 @@ async def artifact(
                     "interactions": data.outline.interactions,
                     "model": model,
                     "base_version_id": data.base_version_id,
+                    "iteration_id": iteration.id,
+                    "generation_mode": generation_mode,
                 },
             )
 
@@ -1556,6 +1659,7 @@ async def artifact(
                 outline_title=title,
                 artifact_html=artifact_html,
                 preview_url=preview_url,
+                iteration_id=iteration.id,
             )
 
     final = replay_response or response
@@ -1628,6 +1732,19 @@ async def edit_artifact(
         if note:
             label += f" · {note}"
 
+        generation_mode = "manual_edit"
+        iterations = StudioIterationsService(db)
+        iteration = await iterations.create_iteration(
+            user_id=current_user.id,
+            project_id=project_id,
+            generation_mode=generation_mode,
+            requirement=note or "手动编辑源码",
+            revision_note=note or None,
+            plan={"summary": base_version.plan_summary if base_version else "", "steps": []},
+            parent_version_id=base_version.id if base_version else None,
+            summary=label,
+        )
+
         version = Studio_versions(
             user_id=current_user.id,
             project_id=project_id,
@@ -1635,9 +1752,13 @@ async def edit_artifact(
             label=label,
             plan_summary=base_version.plan_summary if base_version else "",
             artifact_html=html,
+            **version_fields(iteration),
         )
         db.add(version)
         await db.flush()
+        await iterations.set_result_version(
+            iteration.id, version.id, user_id=current_user.id, project_id=project_id
+        )
 
         message = await _append_message(
             db,
@@ -1651,6 +1772,9 @@ async def edit_artifact(
                 "version_no": next_no,
                 "title": current_title,
                 "model": "manual-edit",
+                "iteration_id": iteration.id,
+                "generation_mode": generation_mode,
+                "revision_note": note or None,
             },
         )
 
@@ -1674,6 +1798,302 @@ async def edit_artifact(
             outline_title=current_title,
             artifact_html=html,
             preview_url=preview_url,
+            iteration_id=iteration.id,
+        )
+
+    assert response is not None
+    await _emit_delivery(
+        ctx,
+        html=response.artifact_html,
+        preview_url=preview_url,
+        preview_details=preview_details,
+        version_no=version_no,
+    )
+    return response
+
+
+@router.post("/projects/{project_id}/changes", response_model=BuildResponse)
+async def change(
+    project_id: int,
+    data: ChangeRequest,
+    build_id: Optional[str] = Query(default=None, max_length=64),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BuildResponse:
+    """Phase 18：统一变更入口（主输入框 / 修改意见 / 手动编辑）。
+
+    本批只统一入口与 Iteration 落库，不引入上下文分层、增量补丁与功能覆盖检查。
+    """
+    project = await _load_project(db, project_id, current_user.id)
+    ctx = await _build_ctx(
+        db, project_id=project_id, user_id=current_user.id, build_id=build_id
+    )
+    await _commit(db)
+    run_id = _run_id(build_id)
+
+    is_manual = data.html is not None
+    base_version = None
+    base_version_id = data.base_version_id
+    if is_manual and base_version_id is None:
+        if project.current_version:
+            base_version = (
+                await db.execute(
+                    select(Studio_versions).where(
+                        Studio_versions.project_id == project_id,
+                        Studio_versions.user_id == current_user.id,
+                        Studio_versions.version_no == project.current_version,
+                    )
+                )
+            ).scalar_one_or_none()
+    elif base_version_id is not None:
+        base_version = (
+            await db.execute(
+                select(Studio_versions).where(
+                    Studio_versions.id == base_version_id,
+                    Studio_versions.project_id == project_id,
+                    Studio_versions.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if base_version is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+
+    if is_manual:
+        if data.generation_mode not in (None, "manual_edit"):
+            raise ValidationError(
+                error_codes.INTERNAL_VALIDATION_FAILED,
+                details={"reason": "手动编辑只能使用 manual_edit 模式"},
+            )
+        generation_mode = "manual_edit"
+    else:
+        if data.outline is None:
+            raise ValidationError(
+                error_codes.INTERNAL_VALIDATION_FAILED,
+                details={"reason": "outline 不能为空"},
+            )
+        if data.generation_mode == "manual_edit":
+            raise ValidationError(
+                error_codes.INTERNAL_VALIDATION_FAILED,
+                details={"reason": "manual_edit 模式必须提交 html"},
+            )
+        generation_mode = data.generation_mode or classify_generation_mode(
+            base_version_id=base_version_id,
+            revision_note=data.revision_note,
+        )
+        if generation_mode not in GENERATION_MODES:
+            raise ValidationError(
+                error_codes.INTERNAL_VALIDATION_FAILED,
+                details={"reason": f"不支持的生成模式: {generation_mode}"},
+            )
+
+    preview_url: Optional[str] = None
+    preview_details: Dict[str, Any] = {}
+    version_no: Optional[int] = None
+    response: Optional[BuildResponse] = None
+
+    async with _BuildStage(
+        ctx,
+        "artifact",
+        "开始处理变更",
+        "变更已保存",
+        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+    ):
+        model = "manual-edit"
+        if is_manual:
+            try:
+                artifact_html = validate_artifact_html(data.html or "")
+            except ValueError as exc:
+                raise ValidationError(
+                    error_codes.ARTIFACT_INVALID, details={"reason": str(exc)}
+                ) from exc
+        else:
+            assert data.outline is not None
+            async with user_ai_config.activate_user_provider(
+                db, current_user.id, _config_id(data.profile)
+            ) as provider:
+                orchestrator = _agent_runner(
+                    db,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    run_id=run_id,
+                    provider=studio_ai.get_provider(),
+                )
+                if orchestrator.handoffs is not None:
+                    await orchestrator.handoffs.approve_pending()
+                try:
+                    artifact_html = await orchestrator.artifact(
+                        data.requirement,
+                        {"summary": data.plan_summary, "steps": []},
+                        data.outline.model_dump(),
+                        profile=data.profile,
+                        context=base_version.artifact_html if base_version else None,
+                        base_version_id=base_version_id,
+                    )
+                except AppError:
+                    raise
+                except AllProvidersFailedError as exc:
+                    logger.error("Studio change failed: 全部供应商失败")
+                    raise ProviderError(
+                        error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Studio change failed: %s", type(exc).__name__)
+                    raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+                model = provider.model if provider is not None else "mock-fixed-v1"
+
+            try:
+                artifact_html = validate_artifact_html(artifact_html)
+            except ValueError as exc:
+                raise ProviderError(
+                    error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
+                ) from exc
+
+        project = await _load_project(db, project_id, current_user.id)
+        latest_no = await db.scalar(
+            select(func.max(Studio_versions.version_no)).where(
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+            )
+        )
+        next_no = int(latest_no or 0) + 1
+
+        if is_manual:
+            current_title = "手动编辑"
+            if base_version and base_version.label:
+                tail = base_version.label.split("·", 1)[-1].strip() if "·" in base_version.label else base_version.label
+                tail = tail.split("（")[0].strip()
+                current_title = tail or current_title
+            note = data.note.strip()
+            label = f"v{next_no} · {current_title}"
+            if note:
+                label += f" · {note}"
+            requirement = note or "手动编辑源码"
+            revision_note = note or None
+            plan_summary = base_version.plan_summary if base_version else ""
+            outline_payload = None
+        else:
+            assert data.outline is not None
+            current_title = data.outline.title or "原型"
+            label = f"v{next_no} · {current_title}"
+            if base_version:
+                label += f"（迭代自 v{base_version.version_no}）"
+            requirement = data.requirement
+            revision_note = data.revision_note
+            plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
+            outline_payload = data.outline.model_dump()
+
+        iterations = StudioIterationsService(db)
+        iteration_fields: Dict[str, Any] = {
+            "generation_mode": generation_mode,
+            "requirement": requirement,
+            "revision_note": revision_note,
+            "plan": {"summary": plan_summary, "steps": []},
+            "parent_version_id": base_version.id if base_version else None,
+            "summary": label,
+        }
+        if outline_payload is not None:
+            iteration_fields["outline"] = outline_payload
+        if data.iteration_id is not None:
+            iteration = await iterations.update_iteration(
+                data.iteration_id,
+                user_id=current_user.id,
+                project_id=project_id,
+                **iteration_fields,
+            )
+            if iteration is None:
+                raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+        else:
+            iteration = await iterations.create_iteration(
+                user_id=current_user.id,
+                project_id=project_id,
+                **iteration_fields,
+            )
+        version = Studio_versions(
+            user_id=current_user.id,
+            project_id=project_id,
+            version_no=next_no,
+            label=label,
+            plan_summary=plan_summary,
+            artifact_html=artifact_html,
+            **version_fields(iteration),
+        )
+        db.add(version)
+        await db.flush()
+        await iterations.set_result_version(
+            iteration.id, version.id, user_id=current_user.id, project_id=project_id
+        )
+
+        message = await _append_message(
+            db,
+            project_id=project_id,
+            user_id=current_user.id,
+            role="assistant",
+            kind="build",
+            content=(
+                f"已手动编辑产物并保存为 {label}。"
+                if is_manual
+                else f"已生成「{current_title}」的可运行版本 v{next_no}。"
+            ),
+            meta={
+                "version_id": version.id,
+                "version_no": next_no,
+                "title": current_title,
+                "model": model,
+                "base_version_id": base_version_id,
+                "iteration_id": iteration.id,
+                "generation_mode": generation_mode,
+                "revision_note": revision_note,
+            },
+        )
+
+        project.current_version = next_no
+        project.preview_ready = True
+
+        if not is_manual:
+            plans = (
+                await db.execute(
+                    select(Studio_messages)
+                    .where(
+                        Studio_messages.project_id == project_id,
+                        Studio_messages.user_id == current_user.id,
+                        Studio_messages.kind == "plan",
+                    )
+                    .order_by(Studio_messages.id.desc())
+                )
+            ).scalars().all()
+            plan_message = next(
+                (
+                    row
+                    for row in plans
+                    if _parse_meta(row.meta).get("requirement") == data.requirement
+                    and _plan_request_text(_parse_meta(row.meta).get("plan", {})) == data.plan_summary
+                ),
+                None,
+            )
+            if plan_message:
+                meta = _parse_meta(plan_message.meta)
+                meta.update(approved=True, version_id=version.id)
+                plan_message.meta = json.dumps(meta, ensure_ascii=False)
+
+        await _commit(db)
+
+        preview_url, preview_details = await _try_run_preview(
+            db, artifact_html, version.id, current_user.id
+        )
+        version_no = version.version_no
+        response = BuildResponse(
+            project=await _summary(db, project),
+            version=VersionSummary(
+                id=version.id,
+                version_no=version.version_no,
+                label=version.label,
+                created_at=version.created_at,
+            ),
+            message=_message_out(message),
+            outline_title=current_title,
+            artifact_html=artifact_html,
+            preview_url=preview_url,
+            iteration_id=iteration.id,
         )
 
     assert response is not None

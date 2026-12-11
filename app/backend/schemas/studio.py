@@ -76,6 +76,9 @@ class ProjectDetail(BaseModel):
 class PlanRequest(BaseModel):
     requirement: str = Field(min_length=1)
     profile: Optional[str] = None
+    #: Phase 18：计划阶段预建 Iteration 时使用；有父版本即按 feature 归类。
+    base_version_id: Optional[int] = None
+    generation_mode: Optional[str] = None
 
 
 class PlanPayload(BaseModel):
@@ -89,12 +92,15 @@ class PlanResponse(BaseModel):
     plan: PlanPayload
     message: MessageOut
     model: str
+    #: Phase 18：关联的变更单；旧接口未创建时为 None。
+    iteration_id: Optional[int] = None
 
 
 class OutlineRequest(BaseModel):
     requirement: str = Field(min_length=1)
     plan_summary: str = ""
     profile: Optional[str] = None
+    iteration_id: Optional[int] = None
 
 
 class OutlinePayload(BaseModel):
@@ -107,6 +113,7 @@ class OutlinePayload(BaseModel):
 class OutlineResponse(BaseModel):
     outline: OutlinePayload
     model: str
+    iteration_id: Optional[int] = None
 
 
 class ArtifactRequest(BaseModel):
@@ -116,11 +123,33 @@ class ArtifactRequest(BaseModel):
     profile: Optional[str] = None
     base_version_id: Optional[int] = None
     revision_note: Optional[str] = None
+    #: Phase 18：复用计划阶段预建的 Iteration；为空时新建。
+    iteration_id: Optional[int] = None
+    #: Phase 18：显式覆盖规则判定；为空时按 base_version_id / revision_note 自动判定。
+    generation_mode: Optional[str] = None
 
 
 class EditArtifactRequest(BaseModel):
     html: str = Field(min_length=1)
     note: str = Field(default="", max_length=200)
+
+
+class ChangeRequest(BaseModel):
+    """Phase 18 统一变更入口：生成新版本或手动保存编辑结果。"""
+
+    requirement: str = Field(min_length=1)
+    plan_summary: str = ""
+    outline: Optional[OutlinePayload] = None
+    profile: Optional[str] = None
+    base_version_id: Optional[int] = None
+    revision_note: Optional[str] = None
+    #: 计划阶段已预建的变更单；为空时新建。
+    iteration_id: Optional[int] = None
+    #: 手动编辑时直接提交完整 HTML；非空即视为 manual_edit。
+    html: Optional[str] = None
+    note: str = Field(default="", max_length=200)
+    #: initial / revision / feature / manual_edit；为空时按规则自动判定。
+    generation_mode: Optional[str] = None
 
 
 class BuildResponse(BaseModel):
@@ -130,6 +159,8 @@ class BuildResponse(BaseModel):
     outline_title: str
     artifact_html: str
     preview_url: Optional[str] = None
+    #: Phase 18：本次变更对应的 Iteration id，旧版本或无变更单时为空。
+    iteration_id: Optional[int] = None
 
 
 class ExecutionResponse(BaseModel):

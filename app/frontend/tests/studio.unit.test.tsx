@@ -79,6 +79,9 @@ function ComposerHarness({
   suggestions = [],
   models: modelList = models,
   initialValue = '',
+  changeIntent = 'auto',
+  onChangeIntent,
+  showChangeIntent = false,
 }: {
   onSubmit: () => void;
   onProfileChange?: (profile: string) => void;
@@ -87,6 +90,9 @@ function ComposerHarness({
   suggestions?: string[];
   models?: ModelOption[];
   initialValue?: string;
+  changeIntent?: 'auto' | 'feature' | 'revision';
+  onChangeIntent?: (intent: 'auto' | 'feature' | 'revision') => void;
+  showChangeIntent?: boolean;
 }) {
   const [value, setValue] = useState(initialValue);
   const [profile, setProfile] = useState(modelList[0]?.key ?? '');
@@ -106,6 +112,9 @@ function ComposerHarness({
         onProfileChange?.(next);
       }}
       suggestions={suggestions}
+      changeIntent={changeIntent}
+      onChangeIntent={onChangeIntent}
+      showChangeIntent={showChangeIntent}
     />
   );
 }
@@ -309,6 +318,27 @@ describe('输入', () => {
     expect(screen.getByLabelText('描述你想要的应用')).toHaveValue('中文\n😀');
     await user.selectOptions(screen.getByLabelText('输出配置'), 'quality');
     expect(onProfileChange).toHaveBeenCalledWith('quality');
+  });
+
+  it('输入-单元-04：有版本时提供变更类型选择', async () => {
+    const user = userEvent.setup();
+    const onChangeIntent = vi.fn();
+    render(
+      <ComposerHarness
+        onSubmit={vi.fn()}
+        showChangeIntent
+        onChangeIntent={onChangeIntent}
+      />
+    );
+
+    const select = screen.getByLabelText('变更类型');
+    expect(select).toHaveValue('auto');
+    expect(screen.getByRole('option', { name: '自动判断' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '新增功能' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '修改当前成品' })).toBeInTheDocument();
+
+    await user.selectOptions(select, 'revision');
+    expect(onChangeIntent).toHaveBeenCalledWith('revision');
   });
 });
 
