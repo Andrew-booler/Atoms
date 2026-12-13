@@ -1,6 +1,6 @@
  # Atoms Studio 后续路线图
 
-> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、Phase 10、Phase 16、Phase 17 已完成（Phase 10/16/17 均为 2026-11-04，见「实现顺序与实施时点」）。Phase 10 是窗口内的临时提前项：按原顺序本应先做 Phase 5，但其体量远大于当前交付窗口，故先完整交付只依赖 Phase 1 的构建终端。2026-12-08 追加 Phase 18（多版本迭代稳定性）并前置为下一轮首位，Phase 5 顺延为其次；Phase 18 自 2026-12-11 起实施，批次 1–6 已完成（范围 1–6，见「阶段总览」与 Phase 18 章节），剩余范围 7–8。Phase 17 仅完成本地验证与迁移，未部署生产。
+> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5/8/9/14/15 未实施或暂缓，Phase 18 进行中（批次 1–6 已完成，范围 7–8 待做）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [实施记录](实施记录/2026-W50.md)。
 >
 > 参考来源：Atoms 官网 atomsai.com 与帮助中心 help.atoms.dev 的 Agent 协作、集成、代码编辑、发布等文档。
 
@@ -16,43 +16,43 @@
 | 3 | 代码编辑器 | 前端嵌入 Monaco/CodeMirror，允许直接编辑 artifact 源码，保存后重跑预览。支持文件树、编辑会话、Diff 对比。 | 8 | 1-2 周 | Phase 1 | ✅ 已完成 |
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
 | 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 方向已确认 |
-| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（第一、二块已完成，2026-11-04） |
-| 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期（2026-11-04，扫描纯函数 + 内置工具 + 测试/CI 门禁；发布 UI 待 Phase 9） |
-| 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过，2026-11-04 决策：缺域名/DNS/反代外部资源） |
+| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期已完成） |
+| 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期 |
+| 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过） |
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
-| 10 | 构建终端与实时反馈 | 预览区旁实时展示构建 stdout/stderr、文件创建、错误日志，让用户看到 Agent 实际在做什么。 | 5 | 约 1 周 | Phase 1 | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 5） |
-| 11 | 知识库与工作区上下文 | 工作区级持久 system prompt + 知识库（RAG）+ 文件引用，所有对话继承上下文，提升生成质量与一致性。 | 13 | 2-3 周 | Phase 4 | 已完成首期（2026-11-04：持久说明 + BM25 知识检索 + 产物摘要；无向量库，仅后端接口） |
-| 12 | 消息队列与任务编排 | Agent 工作中用户可排队后续指令，支持重排、编辑、暂停/恢复，不打断当前任务。 | 5 | 约 1 周 | Phase 5（或 Phase 4） | 已完成首期（2026-11-05：进程内队列 + PostgreSQL 持久化、排队/重排/暂停恢复/取消；无 Redis/Celery；重启 running→failed） |
-| 13 | 用户自选 AI API（能力扩展） | 用户/工作区级配置自己的 base_url + key + model，预设主流 OpenAI 兼容厂商；密钥加密存储、不落日志。 | 8 | 1-2 周 | Phase 4 | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 11） |
+| 10 | 构建终端与实时反馈 | 预览区旁实时展示构建 stdout/stderr、文件创建、错误日志，让用户看到 Agent 实际在做什么。 | 5 | 约 1 周 | Phase 1 | 已完成 |
+| 11 | 知识库与工作区上下文 | 工作区级持久 system prompt + 知识库（RAG）+ 文件引用，所有对话继承上下文，提升生成质量与一致性。 | 13 | 2-3 周 | Phase 4 | 已完成首期 |
+| 12 | 消息队列与任务编排 | Agent 工作中用户可排队后续指令，支持重排、编辑、暂停/恢复，不打断当前任务。 | 5 | 约 1 周 | Phase 5（或 Phase 4） | 已完成首期 |
+| 13 | 用户自选 AI API（能力扩展） | 用户/工作区级配置自己的 base_url + key + model，预设主流 OpenAI 兼容厂商；密钥加密存储、不落日志。 | 8 | 1-2 周 | Phase 4 | 已完成 |
 | 14 | 动态后端 / 前后端分离（能力扩展） | 支持生成带后端逻辑的应用（Node/FastAPI），产物有 API + 状态；沙箱扩展为可运行进程 + 出站隔离。 | 21 | 3-5 周 | Phase 1（沙箱扩展） | 方向已确认 |
 | 15 | 多语言 / 多文件项目（能力扩展） | 单文件 HTML → 多文件项目 + 构建流水线（React/Vue 等），含文件树、依赖安装、构建、产物托管闭环。 | 34 | 5 周+ | Phase 1 + Phase 14 | 方向已确认 |
-| 16 | 统一业务异常体系（横切加固） | 建立业务异常基类与分级、错误码-消息映射、全局异常处理器；对外统一返回 `ErrorResponse{code, message, details?}` 而非裸状态码；日志脱敏。牵动 API 错误响应契约与现有测试。 | 5 | 约 1 周 | 无（建议 P0 前置，可早于 Phase 5） | **已完成（2026-11-04）** |
-| 17 | 认证与多用户数据隔离（横切加固） | 登录与会话、数据按 `user_id` 归属、查询强制过滤、历史 `studio-shared` 数据迁移回填、越权访问测试、前后端联调。解决共享账号与数据串用风险。 | 13 | 2-3 周 | 无；建议紧接 Phase 16、早于 Phase 5 | 已完成（2026-11-04，仅本地验证） |
-| 18 | 多版本迭代稳定性（核心链路加固） | 引入 Iteration（变更单）语义层与 feature 契约，统一主输入框与预览区“修改意见”为 `/changes` 入口；通过上下文分层与预算、生成模式区分、功能覆盖检查，保证新需求迭代时旧功能不被静默丢弃、修改意见可追溯、旧版本可解释、token 增长受控。 | 13 | 2-3 周 | Phase 2/3/4（复用 Phase 11 的 BM25 检索） | 进行中（2026-12-11 起；批次 1–6 已完成，范围 1–6 已落地；范围 7 版本详情/回退、范围 8 历史回填待做） |
+| 16 | 统一业务异常体系（横切加固） | 建立业务异常基类与分级、错误码-消息映射、全局异常处理器；对外统一返回 `ErrorResponse{code, message, details?}` 而非裸状态码；日志脱敏。牵动 API 错误响应契约与现有测试。 | 5 | 约 1 周 | 无（建议 P0 前置，可早于 Phase 5） | 已完成 |
+| 17 | 认证与多用户数据隔离（横切加固） | 登录与会话、数据按 `user_id` 归属、查询强制过滤、历史 `studio-shared` 数据迁移回填、越权访问测试、前后端联调。解决共享账号与数据串用风险。 | 13 | 2-3 周 | 无；建议紧接 Phase 16、早于 Phase 5 | 已完成（仅本地验证） |
+| 18 | 多版本迭代稳定性（核心链路加固） | 引入 Iteration（变更单）语义层与 feature 契约，统一主输入框与预览区“修改意见”为 `/changes` 入口；通过上下文分层与预算、生成模式区分、功能覆盖检查，保证新需求迭代时旧功能不被静默丢弃、修改意见可追溯、旧版本可解释、token 增长受控。 | 13 | 2-3 周 | Phase 2/3/4（复用 Phase 11 的 BM25 检索） | 进行中（批次 1–6 已完成，范围 7–8 待做） |
 
-**合计：约 222 points，约 38-52 周（单人）。** 其中主线 Phase 1-12 约 128 points、多版本迭代稳定性 Phase 18 约 13 points、能力扩展 Phase 13-15 约 63 points、横切加固 Phase 16 约 5 points、认证与多用户隔离 Phase 17 约 13 points。多人并行可压缩，核心链路（1→2→4→18→5→6）不可压缩；能力扩展（13→14→15）相对独立、可与主线并行推进；Phase 16/17/18 编号追加在末尾，**建议实施时点前置到 Phase 5 之前**，其中 Phase 18 已进入实施（批次 1–6 完成，见「实现顺序与实施时点」）。
+**合计：约 222 points，约 38-52 周（单人）。** 其中主线 Phase 1-12 约 128 points、多版本迭代稳定性 Phase 18 约 13 points、能力扩展 Phase 13-15 约 63 points、横切加固 Phase 16 约 5 points、认证与多用户隔离 Phase 17 约 13 points。多人并行可压缩，核心链路（1→2→4→18→5→6）不可压缩；能力扩展（13→14→15）相对独立、可与主线并行推进；Phase 16/17/18 编号追加在末尾，**建议实施时点前置到 Phase 5 之前**，其中 Phase 18 已进入实施。
 
-## 项目痛点归并与落位（2026-11-03 并入）
+## 项目痛点归并与落位
 
-> 来源：逐条提取 [项目说明](项目说明.md) §二「未完成 / 关键横切缺口」与 §三「后续扩展与优先级判断」，并对照 [需求说明](需求说明.md) §1/§2/§5/§6。归并去重后得 15 条待排期/待办项，另列 6 条已覆盖项。
+> 来源：逐条提取 [项目说明](项目说明.md) §二「未完成 / 关键横切缺口」与 §三「后续扩展与优先级判断」，并对照 [需求说明](需求说明.md) §1/§2/§5/§6。归并去重后得 15 条待排期/待办项，另列 6 条已覆盖项。实施与验证过程见 [实施记录](实施记录/2026-W45.md)。
 
 | # | 痛点（归并去重） | 出处（文件·章节） | 现状判定 | 落位（Phase / 横切） |
 |---|---|---|---|---|
-| P1 | 多用户数据隔离缺失：studio 路由共享 `studio-shared` 数据，未按 `user_id` 过滤 | 项目说明 §二「关键横切缺口」；需求说明 §1 | **已解决**（2026-11-04） | Phase 17（与登录/会话合并实施） |
-| P2 | 服务端速率限制缺失（auth 防暴力破解、artifact/build 防 DoS） | 项目说明 §二；本文件 NFR P0 | **已解决**（2026-11-04，生成类接口令牌桶） | 横切 P0，已实施 |
-| P3 | 请求体大小限制缺失（`artifact_html` 无上限） | 项目说明 §二；本文件 NFR P0 | **已解决**（2026-11-04，413 `PAYLOAD_TOO_LARGE`） | 横切 P0，已实施 |
-| P4 | CORS 未收紧（`allow_origin_regex=".*"` + 凭据） | 项目说明 §二；本文件 NFR P0 | **已解决**（2026-11-04，环境变量白名单） | 横切 P0，已实施 |
+| P1 | 多用户数据隔离缺失：studio 路由共享 `studio-shared` 数据，未按 `user_id` 过滤 | 项目说明 §二「关键横切缺口」；需求说明 §1 | **已解决** | Phase 17（与登录/会话合并实施） |
+| P2 | 服务端速率限制缺失（auth 防暴力破解、artifact/build 防 DoS） | 项目说明 §二；本文件 NFR P0 | **已解决**（生成类接口令牌桶） | 横切 P0，已实施 |
+| P3 | 请求体大小限制缺失（`artifact_html` 无上限） | 项目说明 §二；本文件 NFR P0 | **已解决**（413 `PAYLOAD_TOO_LARGE`） | 横切 P0，已实施 |
+| P4 | CORS 未收紧（`allow_origin_regex=".*"` + 凭据） | 项目说明 §二；本文件 NFR P0 | **已解决**（环境变量白名单） | 横切 P0，已实施 |
 | P5 | AI 密钥轮换缺失 | 项目说明 §二；本文件 NFR P1「密钥管理」 | 待解决 | 横切 P1，Phase 16 或 Phase 5 前 |
-| P6 | AI token 用量与成本追踪缺失 | 项目说明 §二 | **部分解决**（2026-11-04，应用内用量落库+聚合+设置页展示；配额/计费未做） | Phase 9a「成本追踪」 |
+| P6 | AI token 用量与成本追踪缺失 | 项目说明 §二 | **部分解决**（应用内用量落库 + 聚合 + 设置页展示；配额/计费未做） | Phase 9a「成本追踪」 |
 | P7 | CI 流水线缺失（无 `.github/workflows`） | 项目说明 §二；本文件「代码质量门禁」P1 | 待解决 | 横切 P0/P1，先建骨架 |
-| P8 | 后端 lint/format 缺失（无 ruff/black 配置） | 项目说明 §二；门禁 P0 | **已解决**（2026-11-04，`pyproject.toml` ruff 配置） | 横切 P0，已实施 |
+| P8 | 后端 lint/format 缺失（无 ruff/black 配置） | 项目说明 §二；门禁 P0 | **已解决**（ruff 已配置） | 横切 P0，已实施 |
 | P9 | 后端类型检查缺失（无 mypy 配置） | 项目说明 §二；门禁 P1 | 待解决 | 横切 P1，Phase 5 前 |
-| P10 | 覆盖率阈值门禁缺失（`.coveragerc` 无 `fail_under`） | 项目说明 §二；门禁 P0 | **已解决**（2026-11-04，`fail_under = 75`） | 横切 P0，已实施 |
+| P10 | 覆盖率阈值门禁缺失（`.coveragerc` 无 `fail_under`） | 项目说明 §二；门禁 P0 | **已解决**（阈值 75%） | 横切 P0，已实施 |
 | P11 | Phase 5–12 未实施（多 Agent/工具框架/安全扫描/生产预览/发布/终端/知识库/队列） | 项目说明 §二「未完成」 | 待排期（方向已确认） | 既有 Phase 5–12 |
-| P12 | 无登录/认证/租户体系（共享账号、无登录入口） | 需求说明 §1「产品目标和边界」、阅读背景 | **已解决**（2026-11-04） | Phase 17（与 P1 多用户隔离合并实施；不含角色/租户后台） |
-| P13 | 错误协议只回 HTTP 状态码 + 固定文案（422/404/502/500），用户看不懂 | 需求说明 §5「当前规则与限制·错误协议」 | 待解决（2026-11-03 新需求） | **Phase 16** 统一业务异常体系 |
-| P14 | 后端无自动化测试入口（文档记 18 条设计用例未建立） | 需求说明 §6「验证与追溯」；后端测试计划 §5-P3 | **已解决**：`app/backend/tests/` 已建立，2026-11-04 Phase 17 后收集 172 条（单元 113、接口集成 59），本轮全绿 | 已覆盖；相关文档已于 2026-11-04 同步 |
-| P15 | 多版本迭代不稳定：主输入框的新需求不带旧产物 HTML、旧需求与旧计划；预览区“修改意见”只带旧产物 HTML，`revision_note` 不落库，且无新旧功能对比 | 本轮需求梳理 | **部分解决**（Phase 18 批次 1–6 已落地 Iteration、统一入口、上下文分层、增量补丁与功能契约覆盖检查；范围 7–8 待做） | **Phase 18**（实施中） |
+| P12 | 无登录/认证/租户体系（共享账号、无登录入口） | 需求说明 §1「产品目标和边界」、阅读背景 | **已解决** | Phase 17（与 P1 多用户隔离合并实施；不含角色/租户后台） |
+| P13 | 错误协议只回 HTTP 状态码 + 固定文案（422/404/502/500），用户看不懂 | 需求说明 §5「当前规则与限制·错误协议」 | 待解决 | **Phase 16** 统一业务异常体系 |
+| P14 | 后端无自动化测试入口（文档记 18 条设计用例未建立） | 需求说明 §6「验证与追溯」；后端测试计划 §5-P3 | **已解决**（后端测试体系已建立） | 已覆盖 |
+| P15 | 多版本迭代不稳定：主输入框的新需求不带旧产物 HTML、旧需求与旧计划；预览区“修改意见”只带旧产物 HTML，`revision_note` 不落库，且无新旧功能对比 | 本轮需求梳理 | **部分解决**（Phase 18 范围 1–6 已落地；范围 7–8 待做） | **Phase 18**（实施中） |
 
 ### 已覆盖 / 已完成的痛点（不重复排期）
 
@@ -65,50 +65,34 @@
 | 真实 AI 接入 + 限流指数退避 | 项目说明 §一、§二 | ✅ 已完成（Phase 4） |
 | 单镜像部署（Fly.io + Docker DinD） | 项目说明 §二/§三；需求说明 §2「部署仍为占位」 | ✅ 已落地：`Dockerfile` + `fly.toml`（app `atoms-services`、区域 `sin`）+ `.github/workflows/fly-deploy.yml`；产品内 `/deploy` 页面仍是占位（发布能力未实现） |
 
-## Phase 顺序评估与调整说明（2026-11-04 更新，2026-12-08 追加 Phase 18）
+## Phase 顺序评估与调整说明
 
 **结论**：
 1. **现有 Phase 1–17 一律不重排（有意保持不动）**。多篇文档按数字引用 Phase（项目说明「Phase 1–4 / Phase 5–12」、[执行与隔离层设计](执行与隔离层设计.md) Phase 1、后端测试计划等），重排会造成大量悬空引用与文档漂移。
 2. **新增 Phase 17（认证与多用户数据隔离）**，编号追加在末尾；按 2026-11-04 决策，登录/认证与多用户数据隔离合并为同一件事，不再作为两个独立事项。
 3. **Phase 16、Phase 17 与 Phase 18 均建议实施时点前置到 Phase 5 之前**——编号顺序与实施时点解耦，从根本上规避重编号冲突。具体落地顺序见「实现顺序与实施时点」。
 4. 除 Phase 18 外，其余痛点全部落入既有 Phase 或横切 NFR 表，不新增其它 Phase 编号。
-5. **新增 Phase 18（多版本迭代稳定性）**，编号追加在末尾；按 2026-12-08 决策，实施时点前置到 Phase 5 之前，作为下一轮首位（2026-12-11 起实施，进度见「阶段总览」）。
+5. **新增 Phase 18（多版本迭代稳定性）**，编号追加在末尾；按 2026-12-08 决策，实施时点前置到 Phase 5 之前，作为下一轮首位。
 
 **紧迫度与用户体验影响评估**：
 
 | 候选项 | 紧迫度 | 用户体验影响 | 结论 |
 |---|---|---|---|
 | 统一业务异常体系（Phase 16） | 高（对外前必须，错误不可读直接损可用性） | 高（用户只看到裸错误码） | 前置，P0，最先做 |
-| 认证与多用户数据隔离（Phase 17） | 高（对外/多用户前必须，数据串用属事故级风险） | 高（实施前无登录入口，任何人可见全部数据） | 已完成（2026-11-04），仅本地验证 |
+| 认证与多用户数据隔离（Phase 17） | 高（对外/多用户前必须，数据串用属事故级风险） | 高（实施前无登录入口，任何人可见全部数据） | 已完成，仅本地验证 |
 | P0 横切（限流/请求体/CORS/lint/覆盖率门禁） | 高（原定 Phase 1 同期，已逾期） | 中（安全与稳定性，非直接可见） | 与 Phase 16 同期补 |
 | Phase 5 多 Agent、Phase 6 工具框架 | 中（依赖已满足） | 高（产品差异化） | Phase 5 排在 Phase 18 之后，Phase 6 顺延 |
 | Phase 13–15 能力扩展 | 中低（相对独立） | 高（长期价值） | 保持原序，可并行 |
-| 多版本迭代稳定性（Phase 18） | 高（主路径高频缺陷，旧功能静默丢失直接损可用性） | 高（每次提出新需求都可能丢旧功能） | 新增 Phase 18 并前置实施；批次 1–6 已完成（2026-12-13），剩余范围 7–8 |
+| 多版本迭代稳定性（Phase 18） | 高（主路径高频缺陷，旧功能静默丢失直接损可用性） | 高（每次提出新需求都可能丢旧功能） | 新增 Phase 18 并前置实施；当前进行中 |
 
 **有意保持不动的顺序**：Phase 2 优先于 Phase 3（既有理由不变）；Phase 10 可纳入 Phase 1 一并做的提示不变；Phase 6 可从 Phase 5 提前到 Phase 4 的弹性不变。
 
-### Phase 18 追加与排期（2026-12-08）
+### Phase 18 追加与排期
 
 - **定位**：多版本迭代稳定性是现有主路径（主输入框 + 预览区“修改意见”）的质量缺陷，不修则用户每次提出新需求都可能静默丢失旧功能；按 2026-12-08 决策新增 Phase 18，编号追加在末尾以保持既有引用稳定。
 - **为何不并入现有阶段**：Phase 2 已完成，只覆盖“带旧产物 HTML 再生成”的基础闭环；Phase 5 是 21 points 的多 Agent 大工程，体量与目标都不同。Phase 18 涉及版本表、生成链路、上下文组装与前端版本详情，独立成阶段便于明确验收、控制范围与回滚。
-- **排期**：下一轮首位，前置于 Phase 5；Phase 5 顺延为其次。**2026-12-11 起已按此排期实施，批次 1–6 完成，剩余范围 7–8。** 理由与验收见 Phase 18「排期与理由」。
+- **排期**：下一轮首位，前置于 Phase 5；Phase 5 顺延为其次。理由与验收见 Phase 18「排期与理由」。
 - **不重排**：Phase 1–17 的编号与依赖不变；Phase 18 只新增版本与上下文语义，不推翻 Phase 2/3/4 的链路。
-
-### 文档同步结果（2026-11-04 已完成）
-
-上一版本本节登记为「待跟进」，2026-11-04 已按下表完成同步（只改 docs 下 Markdown，未动代码、未提交 git）：
-
-| 文件 | 位置 | 已更新内容 |
-|---|---|---|
-| docs/项目说明.md | §二「当前完成程度」、§三「建议优先级」 | 「Phase 5–12」扩为「Phase 5–12、16、17」；补 Phase 16/17 建议 P0 前置；把已完成的 Fly.io 部署与后端测试移出「未完成」 |
-| docs/需求说明.md | §1、§2、§5、§6、§7 | 认证边界更新为 Phase 17 已实施的公开/受保护路由与 404 越权语义；部署占位区分为「产品页面占位 / 平台自身已部署」；错误协议登记 Phase 16 契约；后端测试计数按实际更新为 113 + 59 |
-| docs/测试用例与覆盖矩阵.md | §2.3、§2.4、§4、§6 | 后端测试计数按实际更新；新增「错误契约」用例类别与计数（规划中，未建立） |
-| docs/执行与隔离层设计.md | §3、§8、§10 | 沙箱错误改为统一 code（`SANDBOX_DOCKER_UNAVAILABLE`、`SANDBOX_IMAGE_PULL_FAILED`），并标注 Phase 16 实施前仍为现状行为；测试计数按实际更新 |
-| docs/后端测试覆盖与大厂规范落地计划.md | 文首、§1、§5-P3 | 增加 2026-11-04 现状更新；P3 已落地；异常体系测试纳入后端测试落地清单 |
-| docs/开发规范.md | §3、§4、§5 | 命名规则改为摘要 + 指向《命名规范》；错误契约与错误码规范更新；后端测试现状更新 |
-| docs/命名规范.md | 新建 | 迁入散落在开发规范/总架构中的命名规则，新增 `DOMAIN_REASON` 错误码规范 |
-| docs/总架构设计.md | §4、目录树、§12 | 命名章节改为摘要 + 链接；后端测试目录与接口集成状态改为实际 |
-| docs/README.md | 查阅建议、模块索引、交付边界 | 登记《命名规范》；更新计数与状态 |
 
 ## 实现顺序与实施时点
 
@@ -119,47 +103,44 @@
 | 1 | 执行与隔离层（Docker 沙箱 + `preview_url`） | Phase 1 | 已完成 | 无 | 所有预览、构建终端与动态后端能力的底座，已落地 |
 | 2 | 多轮迭代回路（按修改意见生成新版本） | Phase 2 | 已完成 | Phase 1 | 已落地；真实模式下的上下文改稿在 Phase 4 后生效 |
 | 3 | 代码编辑器（CodeMirror，源码编辑保存为新版本） | Phase 3 | 已完成 | Phase 1 | 已落地；文件树/Diff/编辑会话留待后续扩展 |
-| 4 | 真实 AI Provider（多供应商主备 + 示例短路） | Phase 4 | 已完成（2026-11-04 实测可用） | Phase 2 或 Phase 3 | 已落地；百炼与方舟均已实测返回非空正文 |
-| 5 | 统一业务异常体系（`ErrorResponse{code,message,details?}`） | Phase 16 | 立即（P0） | 无 | 已完成（2026-11-04）；错误可读性直接决定可用性 |
-| 6 | 认证与多用户数据隔离（登录/会话 + `user_id` 过滤） | Phase 17 | 紧接 Phase 16，Phase 5 之前 | 无（依赖 Phase 16 的错误契约） | 已完成（2026-11-04，仅本地验证）；共享账号与数据串用属事故级风险 |
-| 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（2026-11-04，仅本地验证；临时提前于 Phase 5/11） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；已完成 429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁 |
-| 8 | 多版本迭代稳定性（Iteration 语义层 + `/changes` 统一入口 + 上下文分层 + 功能契约） | Phase 18 | **实施中（2026-12-11 起，批次 1–6 已完成）** | Phase 2/3/4；可复用 Phase 11 的 BM25 检索 | 已落地 Iteration 与版本扩展、`/changes` 统一入口、L0–L3 上下文预算、Outline 增量补丁/分节替换、功能契约快照与覆盖检查；剩余范围 7 版本详情/回退、范围 8 历史回填，完成后进入 Phase 5 |
+| 4 | 真实 AI Provider（多供应商主备 + 示例短路） | Phase 4 | 已完成 | Phase 2 或 Phase 3 | 已落地；供应商主备、降级与示例短路已实现 |
+| 5 | 统一业务异常体系（`ErrorResponse{code,message,details?}`） | Phase 16 | 已完成 | 无 | 错误可读性直接决定可用性 |
+| 6 | 认证与多用户数据隔离（登录/会话 + `user_id` 过滤） | Phase 17 | 已完成（仅本地验证） | 无（依赖 Phase 16 的错误契约） | 共享账号与数据串用属事故级风险 |
+| 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（仅本地验证） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁已落地 |
+| 8 | 多版本迭代稳定性（Iteration 语义层 + `/changes` 统一入口 + 上下文分层 + 功能契约） | Phase 18 | 进行中（批次 1–6 已完成） | Phase 2/3/4；可复用 Phase 11 的 BM25 检索 | 已落地范围 1–6；剩余范围 7 版本详情/回退、范围 8 历史回填，完成后进入 Phase 5 |
 | 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批） | Phase 5 | Phase 18 之后 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
 | 10 | 工具与集成框架（内置工具、MCP、外部连接器） | Phase 6 | Phase 5 之后（可提前做内置工具） | Phase 4（或 Phase 5） | 多 Agent 需要工具才能落地；先内置后扩展 |
-| 11 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期（2026-11-04） | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
-| 12 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | **跳过 / 暂缓** | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
-| 13 | 发布与部署（公开 URL、自定义域名、回滚、自托管导出） | Phase 9 | **暂缓（连带于 Phase 8）** | Phase 8、Phase 7 | 依赖生产预览通道；Phase 8 暂缓则本项无法独立开工 |
-| 14 | 构建终端与实时反馈（stdout/stderr、文件创建、错误日志） | Phase 10 | 已完成（2026-11-04，临时提前） | Phase 1 | 只依赖沙箱与任务执行；已完成 SSE 事件流、构建终端面板与刷新回看；当时下一轮首位为 Phase 5（2026-12-08 起改为 Phase 18，见排期调整） |
-| 15 | 知识库与工作区上下文（持久 prompt + RAG + 文件引用） | Phase 11 | Phase 4 之后，可与 Phase 5/6 并行 | Phase 4 | 已完成首期（2026-11-04）：工作区说明、知识条目 CRUD、确定性 BM25 Top-5 注入、产物摘要引用；向量库与文件解析未做 |
-| 16 | 消息队列与任务编排（排队、重排、暂停/恢复） | Phase 12 | Phase 5 稳定后 | Phase 5（或 Phase 4） | 已完成首期（2026-11-05）：单实例进程内队列 + DB 持久化；重排/暂停恢复/取消、重启恢复语义与开关等价性已测试。优先级抢占、跨实例共享、前端拖拽 UI 未做 |
-| 17 | 用户自选 AI API（工作区级 base_url + key + model） | Phase 13 | 已完成（2026-11-04，临时提前） | Phase 4 | 与供应商层相邻、体量可控；已完成加密存储、掩码、连接测试、优先级与回退、设置页区块 |
-| 18 | 动态后端 / 前后端分离（Node/FastAPI 产物 + 出站隔离） | Phase 14 | Phase 7 之后或与能力扩展并行 | Phase 1（沙箱扩展） | 高风险高成本，需先有安全扫描与沙箱扩展基础 |
-| 19 | 多语言 / 多文件项目（多文件 + 构建流水线） | Phase 15 | Phase 14 之后 | Phase 1 + Phase 14 | 依赖动态后端与多文件沙箱，属长期能力 |
+| 11 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期 | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
+| 12 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | 暂缓 | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
+| 13 | 发布与部署（公开 URL、自定义域名、回滚、自托管导出） | Phase 9 | 暂缓（连带于 Phase 8） | Phase 8、Phase 7 | 依赖生产预览通道；Phase 8 暂缓则本项无法独立开工 |
+| 14 | 构建终端与实时反馈（stdout/stderr、文件创建、错误日志） | Phase 10 | 已完成 | Phase 1 | 只依赖沙箱与任务执行；SSE 事件流、构建终端面板与刷新回看已落地 |
+| 15 | 知识库与工作区上下文（持久 prompt + RAG + 文件引用） | Phase 11 | 已完成首期 | Phase 4 | 工作区说明、知识条目 CRUD、确定性 BM25 Top-5 注入、产物摘要引用已落地；向量库与文件解析未做 |
+| 16 | 消息队列与任务编排（排队、重排、暂停/恢复） | Phase 12 | 已完成首期 | Phase 5（或 Phase 4） | 单实例进程内队列 + DB 持久化已落地；优先级抢占、跨实例共享、前端拖拽 UI 未做 |
+| 17 | 用户自选 AI API（工作区级 base_url + key + model） | Phase 13 | 已完成 | Phase 4 | 与供应商层相邻、体量可控；加密存储、掩码、连接测试、优先级与回退、设置页区块已落地 |
+| 18 | 动态后端 / 前后端分离（Node/FastAPI 产物 + 出站隔离） | Phase 14 | 待做 | Phase 1（沙箱扩展） | 高风险高成本，需先有安全扫描与沙箱扩展基础 |
+| 19 | 多语言 / 多文件项目（多文件 + 构建流水线） | Phase 15 | 待做 | Phase 1 + Phase 14 | 依赖动态后端与多文件沙箱，属长期能力 |
 
-**该表覆盖 Phase 1–18 全部，无遗漏项**（Phase 8、9 以「跳过/暂缓」保留在表中，不从表中消失）。
+**该表覆盖 Phase 1–18 全部，无遗漏项**（Phase 8、9 以「暂缓」保留在表中，不从表中消失）。
 
-**临时顺序调整（2026-11-04，仅影响实施时点）**：本轮跳过 Phase 5、先完整交付 Phase 10。理由：Phase 5（多 Agent 协作，21 points）体量远大于当前交付窗口，半途停下会再次留下半成品；Phase 10 只依赖 Phase 1 的沙箱能力，可在窗口内完整实现、测试与验证。该调整不改变 Phase 编号、依赖关系与文档引用，**当时 Phase 5 仍是下一轮首位**（2026-12-08 起改为 Phase 18 → Phase 5）。
+**历史排期决策（结论保留，过程见 [实施记录](实施记录/2026-W45.md)）**：
 
-**临时顺序调整（2026-11-04，Phase 13 提前）**：本轮在 Phase 10 之后先做 Phase 13（用户自选 AI API），Phase 11（知识库 + RAG）顺延。理由：Phase 11 体量与 Phase 5 同级，当前交付窗口无法完整完成；Phase 13 与刚完成的供应商层直接相邻、体量可控，可完整交付测试与前端。该调整不改变编号与依赖，**当时下一轮首位仍是 Phase 5，其次 Phase 11**（2026-12-08 起改为 Phase 18 → Phase 5 → Phase 11）。
+- Phase 10 提前于 Phase 5：Phase 5 体量大，窗口内先完整交付只依赖 Phase 1 的构建终端。
+- Phase 13 提前于 Phase 11：Phase 13 与供应商层相邻、体量可控；Phase 11 顺延。
+- P0 横切补强提前：安全底线、体量可控，先于 Phase 5/11 完成。
+- Phase 11 首期：不引入向量库/embedding，改用确定性 BM25；向量检索、文件解析与分块、前端知识库 UI 待后续。
+- Phase 12 首期：不引入 Redis/Celery/RQ/RabbitMQ，采用进程内调度 + PostgreSQL 持久化；分布式调度、跨实例共享、优先级抢占、前端拖拽 UI 待后续。
+- 2026-12-08：Phase 18 前置，Phase 5 顺延；最终顺序 Phase 18 → Phase 5 → Phase 6（或 Phase 11 扩展）。
 
-**临时顺序调整（2026-11-04，P0 横切补强提前）**：本轮在 Phase 13 之后先完成 P0 横切补强（实现顺序表第 7 项，原定与 Phase 16/17 同期、已逾期），Phase 5（多 Agent）与 Phase 11（知识库 + RAG）继续顺延。理由：Phase 5/11 均为大工程，当前交付窗口无法完整完成；横切补强是安全底线、体量可控，可完整实现、测试与文档收口。该调整不改变 Phase 编号与依赖，**当时下一轮首位仍是 Phase 5，其次 Phase 11**（2026-12-08 起改为 Phase 18 → Phase 5）。
-
-**临时顺序调整（2026-11-04，Phase 11 首期完成）**：Phase 13 之后的窗口先交付 Phase 11 的最小闭环（工作区说明 + 知识条目 + 产物摘要注入）。**决策：不引入向量库/embedding**，改用确定性 BM25 式纯函数，理由见 Phase 11「实施结果」；向量检索、文件解析与分块、前端知识库 UI 仍待后续。该调整不改变编号与依赖，**当时下一轮首位仍是 Phase 5，其次 Phase 11 扩展**（2026-12-08 起改为 Phase 18 → Phase 5 → Phase 11 扩展）。
-
-**临时顺序调整（2026-11-05，Phase 12 首期提前）**：Phase 11 之后继续交付 Phase 12 的最小闭环（单实例进程内队列 + DB 持久化 + 排队/重排/暂停恢复/取消 + 重启语义）。**决策：不引入 Redis/Celery/RQ/RabbitMQ**，理由见 Phase 12「实施结果」；分布式调度、跨实例共享、优先级抢占、前端拖拽 UI 留待后续。该调整不改变编号与依赖，**当时 Phase 5 仍是路线图下一轮首位**（2026-12-08 起改为 Phase 18 → Phase 5）。
-
-**排期调整（2026-12-08，Phase 18 前置）**：将新增的 Phase 18（多版本迭代稳定性）置于下一轮首位，Phase 5（多 Agent 协作）顺延为其次，Phase 11 扩展、Phase 6 后续增量继续后置。理由见 Phase 18「排期与理由」；该调整不改变 Phase 编号与依赖，只调整实施时点。**最终下一轮顺序：Phase 18（实施中，批次 1–6 已完成）→ Phase 5 → Phase 6（或 Phase 11 扩展）。**
-
-**P0 跨切面约定（2026-11-04）**：
+**P0 跨切面约定**：
 - 限流：仅覆盖生成类接口（plan/outline/artifact、artifact/edit、builds、versions/{id}/run、user/ai-config/test），已登录按 `user_id`、未登录按 IP 使用令牌桶；默认登录 10 次/分钟、未登录 20 次/分钟/IP，超限 429 `RATE_LIMITED` + `Retry-After`。健康检查、SSE 已建立连接不计入。
 - 请求体上限：默认 4 MiB，`Content-Length` 预检 + 流式累计双重防护，超限 413 `PAYLOAD_TOO_LARGE`。
 - CORS：环境变量来源白名单，默认只允许本地开发前端；禁止 `*` 与凭据同时启用；预检与错误响应共用同一套 CORS 中间件。
 - 安全响应头：`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`X-Frame-Options: DENY`、`Permissions-Policy`。已确认预览页面由沙箱在独立端口提供（不同源、非本应用响应），因此 `DENY` 不会拦截 iframe 预览，也不额外下发 `frame-ancestors`。
 - 质量门禁：`ruff check .` 必须通过；全量 `pytest tests` 由 `.coveragerc` 的 `fail_under = 75` 强制执行覆盖率阈值，排除名单保持不变。
 
-**Phase 10 SSE 约定（2026-11-04）**：事件类型固定为 `stage_started` / `stage_finished` / `file_created` / `log` / `error` / `done`；一次构建以 `(user_id, project_id, build_id)` 定位，`seq` 在构建内递增；`done` 与 `error` 为终止事件，服务端发送后主动关闭连接；鉴权沿用 Phase 17 的 JWT，SSE 端点优先读 `Authorization: Bearer`，浏览器原生 `EventSource` 可用 `?access_token=` 兜底。事件只含文件名与字节数，不落页面正文。
+**Phase 10 SSE 约定**：事件类型固定为 `stage_started` / `stage_finished` / `file_created` / `log` / `error` / `done`；一次构建以 `(user_id, project_id, build_id)` 定位，`seq` 在构建内递增；`done` 与 `error` 为终止事件，服务端发送后主动关闭连接；鉴权沿用 Phase 17 的 JWT，SSE 端点优先读 `Authorization: Bearer`，浏览器原生 `EventSource` 可用 `?access_token=` 兜底。事件只含文件名与字节数，不落页面正文。
 
-**Phase 13 密钥约定（2026-11-04）**：`user_ai_configs.user_id` 唯一；`api_key_encrypted` 由 `APP_AUTH_SECRET` 经 SHA-256 派生 Fernet key 加密，明文不落库、不写日志；接口只返回 `sk-****abcd` 掩码。生成请求内把用户 provider 置于 `aihub` 链首位，失败后按系统默认链降级，并在 `stage_finished.data.fallbacks` 与错误 `details.fallback_message` 标注「已回退系统默认」。
+**Phase 13 密钥约定**：`user_ai_configs.user_id` 唯一；`api_key_encrypted` 由 `APP_AUTH_SECRET` 经 SHA-256 派生 Fernet key 加密，明文不落库、不写日志；接口只返回 `sk-****abcd` 掩码。生成请求内把用户 provider 置于 `aihub` 链首位，失败后按系统默认链降级，并在 `stage_finished.data.fallbacks` 与错误 `details.fallback_message` 标注「已回退系统默认」。
 
 **Phase 8 跳过 / 暂缓说明（用户决策）**：
 
@@ -173,12 +154,12 @@
 **这样排的理由（按紧迫度与用户影响）**：
 
 1. **错误可读性直接决定产品可用性**：用户看到 422/502 裸状态码无法自助处理，客服与重试成本高，且属于对外第一印象问题，故最先做。
-2. **认证与数据隔离是事故级风险**：Phase 17 实施前所有使用者共享 `studio-shared` 数据，任何人可读写他人项目；一旦对外，数据串用不可接受，故紧随其后。2026-11-04 已实施。
+2. **认证与数据隔离是事故级风险**：Phase 17 实施前所有使用者共享 `studio-shared` 数据，任何人可读写他人项目；一旦对外，数据串用不可接受，故紧随其后；已实施。
 3. **先错误体系、后认证**：401/403/429 等分支需要统一错误契约承载；顺序颠倒会导致认证接口先写一套 `detail`、再返工。
 4. **横切 P0 可并行**：限流、请求体上限、CORS、lint/覆盖率门禁与 Phase 16/17 改动面重叠（同批路由与异常处理），同批做最省成本。
 5. **主路径质量优先于能力扩张**：Phase 18 修复现有“提新需求可能丢旧功能”的迭代主路径，属高频可用性缺陷，故排在 Phase 5 之前；Phase 5 多 Agent 价值高但不解决该问题，顺延为其次；Phase 13–15 可与主线并行，不阻塞。
 
-## 模型档位映射（2026-11-04 定案）
+## 模型档位映射
 
 三档与供应商强绑定（一档一家），模型名只发给该家；均为已实测可用的免费模型，不引入付费档。
 
@@ -194,15 +175,15 @@
 
 ## 非功能性需求（横切关注点）
 
-以下 NFR 不单独成 Phase，而是嵌入到对应 Phase 中实施。按优先级排列，**P0 必须在对外使用前落地**；其中多项原定 Phase 1 前/同期，已逾期，2026-11-04 调整为与 Phase 16 同期补。
+以下 NFR 不单独成 Phase，而是嵌入到对应 Phase 中实施。按优先级排列，**P0 必须在对外使用前落地**；其中多项原定 Phase 1 前/同期，已调整为与 Phase 16 同期补齐。
 
 ### P0 — 基础安全与隔离（原定 Phase 1 前/同期，已逾期）
 
 | 项 | 当前状态 | 目标 | 落地 Phase |
 |---|---|---|---|
-| CORS 收紧 | `allow_origin_regex=".*"` + 凭据 | 生产环境限制为前端域名，dev 放开 | 与 Phase 16 同期（已逾期） |
-| 请求体大小限制 | artifact_html 无上限 | 限制 artifact 最大体积（如 5MB），超限 413 `ARTIFACT_TOO_LARGE` | 与 Phase 16 同期（已逾期） |
-| 速率限制 | 无 | auth 接口防暴力破解；artifact/build 接口防 DoS；按 IP + 用户限流 | 与 Phase 16 同期（已逾期） |
+| CORS 收紧 | 已实施（环境变量白名单） | 生产环境限制为前端域名，dev 放开 | 横切 P0 |
+| 请求体大小限制 | 已实施（默认 4 MiB） | 限制 artifact 最大体积，超限 413 `PAYLOAD_TOO_LARGE` | 横切 P0 |
+| 速率限制 | 已实施（生成类接口令牌桶） | auth 接口防暴力破解；artifact/build 接口防 DoS；按 IP + 用户限流 | 横切 P0 |
 | 沙箱资源隔离 | ✅ 已实施 | Docker `--read-only`、`--cap-drop=ALL`、CPU/内存/PID 限制、只读挂载 | Phase 1（已完成） |
 | artifact HTML 安全 | 沙箱内渲染已实施；发布前扫描已实施首期（纯函数 + 内置工具 + 测试/CI 门禁） | 沙箱内渲染（脱离主站同源）+ 发布前安全扫描 | Phase 1 + Phase 7 首期（均已完成） |
 
@@ -210,7 +191,7 @@
 
 | 项 | 当前状态 | 目标 | 落地 Phase |
 |---|---|---|---|
-| 多用户数据隔离 | **已完成**：按登录用户 `user_id` 隔离项目/消息/版本/执行记录，越权返回 404 | 保持查询强制过滤，新增接口不得绕过 | Phase 17（2026-11-04 完成） |
+| 多用户数据隔离 | **已完成**：按登录用户 `user_id` 隔离项目/消息/版本/执行记录，越权返回 404 | 保持查询强制过滤，新增接口不得绕过 | Phase 17（已完成） |
 | 服务端并发控制 | 仅前端 busy 状态 | 同项目构建加服务端锁（DB 行锁或 Redis），防止并发写冲突 | Phase 2 已过（未实施），待排期，建议 Phase 5 前 |
 | 安全响应头 | 主应用缺失 | 加 CSP、HSTS、X-Content-Type-Options、Referrer-Policy | Phase 8（生产预览通道上线前） |
 | 审计日志 | 仅有应用日志 | 记录关键操作（登录、构建、发布、配置变更）的 actor + 时间 + 对象 | Phase 5（多 Agent 引入更多操作时） |
@@ -247,22 +228,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 命名规范、代码分层、测试分层已写入 [命名规范](命名规范.md)、[开发规范](开发规范.md) 与 [测试策略与规范](测试策略与规范.md)。以下是**可执行的质量门禁**，当前大部分缺失，需在 Phase 16 同期建立，贯穿后续所有 Phase。
 
-### 当前状态
-
-| 项 | 状态 |
-|---|---|
-| 命名规范 | ✅ 已独立维护于 [命名规范](命名规范.md) |
-| 代码分层与依赖方向 | ✅ 已写入开发规范 |
-| 前端 ESLint | ✅ 已有 `eslint.config.js` |
-| 后端 lint/format | ❌ 无 ruff/flake8/black 配置 |
-| 后端类型检查 | ❌ 无 mypy 配置 |
-| 测试覆盖率阈值 | ❌ `.coveragerc` 无 `fail_under`，无最低覆盖率要求 |
-| CI 流水线 | ⚠️ 仅有 `.github/workflows/fly-deploy.yml`（push 即部署，无 lint/test/coverage/build 阶段） |
-| pre-commit hooks | ❌ 无配置 |
-| 依赖审计 | ❌ 无 pip-audit / npm audit |
-| SAST | ❌ 无 Semgrep / Bandit |
-
-> 2026-11-04 核实：`app/backend/tests/`、`pytest.ini`、`.coveragerc` 已存在；`pytest.ini` 默认带 `--cov` 但无阈值；CI 只有一个 Fly.io 部署工作流。
+> 门禁要求见下方 P0/P1/P2；各门禁的建立时间、验证命令与当时缺口见 [实施记录](实施记录/2026-W45.md)。
 
 ### P0 — 与 Phase 16 同期必须建立（原定 Phase 1 同期，已逾期）
 
@@ -307,7 +273,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 排序后的实施顺序：Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 18 → Phase 5 → Phase 6 → Phase 7 / Phase 8 → Phase 9 → Phase 10 / Phase 11 / Phase 12。
 
-> Phase 16（统一业务异常体系）与 Phase 17（认证与多用户数据隔离）为横切加固，均已于 2026-11-04 完成；Phase 18（多版本迭代稳定性）为 2026-12-08 追加，编号追加在末尾仅为稳定引用，实施时点前置于 Phase 5（见「实现顺序与实施时点」），当前批次 1–6 已完成。
+> Phase 16（统一业务异常体系）与 Phase 17（认证与多用户数据隔离）为横切加固，均已完成；Phase 18（多版本迭代稳定性）为 2026-12-08 追加，编号追加在末尾仅为稳定引用，实施时点前置于 Phase 5（见「实现顺序与实施时点」）。
 
 ## 依赖关系验证
 
@@ -440,18 +406,13 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **当前 mock 已增强为示例驱动：** `services/studio_examples.py` 提供 4 个完整可交互示范网页（饮水追踪器 / 任务看板 / 记账本 / 读书笔记库）与一个通用演示页；`MockOutputProvider` 按需求命中示例返回对应三件套（plan / outline / html），未命中返回通用页。接真实 Provider 后，若用户输入与示例文本相同，应**短路返回对应示范网页**，不调用真实模型，保证首体验稳定。
 - **状态：已完成。** `services/studio_output.py` 中 `RealOutputProvider` 实现为真实调用 `services/studio_ai.py` 的编排层（`generate_plan` / `generate_outline` / `generate_artifact`），并保留示例短路：任一方法先 `match_example(requirement)`，命中即返回对应示范网页（`deepcopy` 隔离 plan/outline，html 原样返回），不调用真实模型。启用方式为「任一 AI 供应商（aliyun / ark / zhipu）配置完整即启用」（见 `services/aihub._build_providers`），`get_provider()` 据此惰性返回 `RealOutputProvider` 或回退 `MockOutputProvider`；`resolve_model()` / `available_models()` 按同样开关分派到 `studio_ai` 或返回 mock 模型（`mock-fixed-v1`）。真实档位由 `studio_ai.MODEL_PROFILES` 维护（balanced / fast / quality 三档，主选模型 `qwen3.8-flash`），密钥只经环境变量注入、各家独立，不写死在代码里。`generate_artifact` 支持 `context`（基线 HTML）参数，使 Phase 2 的"按上下文智能修改"在真实模式下生效。
 - `services/studio_ai.py` 通过 `AIHubService` 完成三次模型调用，并对产物做 `sanitize_html()` 清洗（带一次失败重试）。**调用层已升级为多供应商主备降级**：`aliyun`（阿里百炼 Qwen3.8-Flash，主选）→ `ark`（火山方舟 doubao，备选）→ `zhipu`（智谱 GLM-4.7-Flash，兜底），任一家缺失 `base_url`/`api_key`/`model` 自动跳过。触发降级的条件：429、5xx、超时、连接错误、空响应；**401/403 认证类错误立即降级、不重试**；逐级落到下一家，全部失败抛 `AllProvidersFailedError`（携带逐家供应商与失败原因，不含密钥）。每家独立 `base_url`/`api_key`/`model`/`max_tokens`/并发上限/超时、独立重试计数与独立并发信号量。环境变量见 `app/.env.example`：
-  - 阿里百炼：`APP_AI_ALIYUN_BASE_URL` 使用**工作区专属 MaaS 域名** `https://ws-8mf1tjg3auks3710.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（不是公共 `dashscope.aliyuncs.com`；`app/.env.example` 里的公共域名只是示例默认值，实际以 `app/.env` 配置为准）、`APP_AI_ALIYUN_API_KEY`、`APP_AI_ALIYUN_MODEL`（`qwen3.8-flash`）。**已验证（2026-11-04 实测）**：该域名 + 模型返回正文非空，耗时 7.63s。注意两种域名权限不通用：同一模型在公共域名 `dashscope.aliyuncs.com` 返回 403 `AccessDenied.Unpurchased`（账号未在公共域名开通），不能把公共域名当作可用的等价配置。
-  - 火山方舟：`APP_AI_ARK_BASE_URL`（默认 `https://ark.cn-beijing.volces.com/api/v3`）、`APP_AI_ARK_API_KEY`、`APP_AI_ARK_MODEL`（填推理接入点 ID `ep-xxx` 或模型 ID，无默认值，必须显式配置）。**已验证（2026-11-04 实测）**：`deepseek-v4-1-flash-economy-261017` 返回 200、耗时 2.08s、正文非空、`finish_reason=stop`。该模型默认开启 thinking，**`max_tokens` 过小（如 32）会被 reasoning 全部吃光，导致 `content` 为空**；配置 `max_tokens` 时必须为推理留出余量，或在需要正文时避免过小上限。
+  - 阿里百炼：`APP_AI_ALIYUN_BASE_URL` 使用**工作区专属 MaaS 域名** `https://ws-8mf1tjg3auks3710.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（不是公共 `dashscope.aliyuncs.com`；`app/.env.example` 里的公共域名只是示例默认值，实际以 `app/.env` 配置为准）、`APP_AI_ALIYUN_API_KEY`、`APP_AI_ALIYUN_MODEL`（`qwen3.8-flash`）。**已验证**：该域名 + 模型返回正文非空。注意两种域名权限不通用：同一模型在公共域名 `dashscope.aliyuncs.com` 返回 403 `AccessDenied.Unpurchased`（账号未在公共域名开通），不能把公共域名当作可用的等价配置。
+  - 火山方舟：`APP_AI_ARK_BASE_URL`（默认 `https://ark.cn-beijing.volces.com/api/v3`）、`APP_AI_ARK_API_KEY`、`APP_AI_ARK_MODEL`（填推理接入点 ID `ep-xxx` 或模型 ID，无默认值，必须显式配置）。**已验证**：`deepseek-v4-1-flash-economy-261017` 返回 200、正文非空、`finish_reason=stop`。该模型默认开启 thinking，**`max_tokens` 过小（如 32）会被 reasoning 全部吃光，导致 `content` 为空**；配置 `max_tokens` 时必须为推理留出余量，或在需要正文时避免过小上限。
   - 智谱兜底：`APP_AI_ZHIPU_*`；未配置时回退读取历史 `APP_AI_BASE_URL` / `APP_AI_KEY`。
   - 全局：`APP_AI_PROVIDER_ORDER`（默认 `aliyun,ark,zhipu`）、`APP_AI_MAX_RETRIES`、`APP_AI_RETRY_BASE`、`APP_AI_RETRY_MAX`、`APP_AI_MAX_CONCURRENCY`。
   - 安全：密钥仅经环境变量注入，日志只记录供应商名、模型与错误类型，不打印密钥。
-- **实测记录（2026-11-04，已验证）**：
-  1. 阿里百炼：工作区 MaaS 域名 + `qwen3.8-flash` → 可用，正文非空，耗时 7.63s。
-  2. 公共域名 `dashscope.aliyuncs.com` + 同一模型 → 403 `AccessDenied.Unpurchased`（账号未在公共域名开通）；**两种域名权限不通用**，配置必须用工作区 MaaS 域名。
-  3. 火山方舟：`deepseek-v4-1-flash-economy-261017` → 200、2.08s、正文非空、`finish_reason=stop`；该模型默认开启 thinking，`max_tokens` 过小（如 32）会被 reasoning 全部占用，导致 `content` 为空。
-  4. 降级语义：401/403 立即降级且不重试；全部供应商失败时抛 `AllProvidersFailedError`。
-- **thinking 与预算（2026-11-04 更新，按官方文档核实）**：调用层新增 `APP_AI_ENABLE_THINKING`（默认 `false`）。**关闭时**百炼传 `extra_body={"enable_thinking": false}`、方舟传 `extra_body={"reasoning_effort": "none"}`（不再传 `thinking.type`），其它供应商不传；**开启时**百炼传 `enable_thinking=true` + `thinking_budget`（默认 2048，可用 `APP_STUDIO_THINKING_BUDGET` 覆盖）、方舟传 `reasoning_effort=high`。请求体统一改用 `max_completion_tokens`（百炼/方舟语义均为“思考+回答”总量），移除 `max_tokens`；百炼不再同传 `max_tokens`/`reasoning_effort`，方舟不再同传 `max_tokens`/`thinking`，避免互斥 400。Studio 三阶段可见正文预算仍由 `APP_STUDIO_PLAN_MAX_TOKENS`（1600）、`APP_STUDIO_OUTLINE_MAX_TOKENS`（2200）、`APP_STUDIO_ARTIFACT_MAX_TOKENS`（6144）控制，请求总量自动换算：开启思考 = 正文 + thinking_budget + 1024；关闭思考 = 正文 + 1024（artifact 默认分别为 9216 / 7168）。`app/.env.example` 已同步说明。
-- **调用韧性、超时与日志约定（2026-11-04 修复，长期有效）**：
+- **thinking 与预算**：调用层新增 `APP_AI_ENABLE_THINKING`（默认 `false`）。**关闭时**百炼传 `extra_body={"enable_thinking": false}`、方舟传 `extra_body={"reasoning_effort": "none"}`（不再传 `thinking.type`），其它供应商不传；**开启时**百炼传 `enable_thinking=true` + `thinking_budget`（默认 2048，可用 `APP_STUDIO_THINKING_BUDGET` 覆盖）、方舟传 `reasoning_effort=high`。请求体统一改用 `max_completion_tokens`（百炼/方舟语义均为“思考+回答”总量），移除 `max_tokens`；百炼不再同传 `max_tokens`/`reasoning_effort`，方舟不再同传 `max_tokens`/`thinking`，避免互斥 400。Studio 三阶段可见正文预算仍由 `APP_STUDIO_PLAN_MAX_TOKENS`（1600）、`APP_STUDIO_OUTLINE_MAX_TOKENS`（2200）、`APP_STUDIO_ARTIFACT_MAX_TOKENS`（6144）控制，请求总量自动换算：开启思考 = 正文 + thinking_budget + 1024；关闭思考 = 正文 + 1024（artifact 默认分别为 9216 / 7168）。`app/.env.example` 已同步说明。
+- **调用韧性、超时与日志约定（长期有效）**：
   1. **429 不重试、直接降级**：`AsyncOpenAI(max_retries=0)` 关闭 SDK 内层重试；应用层 `_retryable_exceptions()` 只保留 5xx/超时/连接错误（默认 `APP_AI_MAX_RETRIES=1`）。限流时不再退避空转，数秒内切下一家（历史约 96s → 数秒）。
   2. **超时按阶段可配**：`APP_AI_STAGE_<STAGE>_TIMEOUT`（plan/outline/artifact），artifact 默认 **120s**（上游实测 46–80s），plan/outline 维持 60s；供应商级 `APP_AI_<PROVIDER>_TIMEOUT` 仍作为客户端默认值（默认 120s）。仅放宽必需的 artifact，并关闭 SDK 内层重试，避免长连接长期占满并发槽位。
   3. **生产日志级别**：非 debug 全局 INFO；`httpx`/`httpcore`/`openai`/`openai._base_client` 固定 WARNING；`uvicorn.access` 保留 INFO；本地 `DEBUG=true` 仍为 DEBUG。
@@ -477,7 +438,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **决策点（Phase 5 启动时定）**：
   - 编排框架：LangGraph / AutoGen / 自研轻量编排器（需评估对 human-in-the-loop 和 checkpoint 的支持）。
   - 首批角色集合：建议先实现 Team Leader + Engineer 两个角色跑通交接，再逐步扩展 PM / Architect。
-- **当前实现进度（2026-11-04，Phase 5 增量）**：
+- **实现结果**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
   - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
   - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
   - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
@@ -510,20 +471,20 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - MCP 客户端库选型（Python 生态的 MCP SDK）。
   - 外部连接器的 OAuth 授权流程与 token 存储方案。
   - 工具权限分级：只读工具自动放行；写操作工具需用户确认卡。
-- **当前实现进度（2026-11-04，Phase 6 第一块）**：
+- **实现结果（第一块）**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
   - 已完成工具注册表 `services/tool_registry.py`：`ToolSpec`（名称、描述、来源、权限、是否项目级、Pydantic 输入模型、handler、超时），来源枚举 `builtin/mcp/connector`，注册时校验名称唯一、handler 为 async、来源合法。
   - 已完成执行框架 `services/tool_executor.py`：`APP_TOOL_FRAMEWORK_ENABLED` 默认关闭；关闭时 `GET /tools` 返回空列表、执行统一 404 `TOOL_NOT_FOUND`。权限按 `project:read`/`artifact:read` 判定，项目级工具缺 `project_id` 直接拒绝；输入用 Pydantic `extra="forbid"` 校验；`asyncio.wait_for` 超时映射 504 `TOOL_TIMEOUT`；业务异常透传，其余异常统一 `TOOL_EXECUTION_FAILED` 并记录日志。
   - 已完成最小可用内置工具集 `services/builtin_tools.py`：`project_overview`、`version_history`（`limit` 1–20）、`artifact_digest`（仅返回字节数、sha256 前 16 位、是否含 doctype、标题计数，不返回 HTML）；全部只读、按 `Project.id + user_id` 做多租户过滤。
   - 已完成只读/执行路由：`GET /api/v1/studio/tools` 与 `POST /api/v1/studio/projects/{project_id}/tools/{tool_name}/run`；错误码新增 `TOOL_NOT_FOUND`/`TOOL_PERMISSION_DENIED`/`TOOL_INPUT_INVALID`/`TOOL_EXECUTION_FAILED`/`TOOL_TIMEOUT`。
-  - 测试：后端单元新增 11 条、接口集成新增 5 条，已全部通过；本轮为零真实 AI 调用。
-- **当前实现进度（2026-11-04，Phase 6 第二块）**：
+  - 测试：单元与接口集成均通过，零真实 AI 调用；详见 [实施记录](实施记录/2026-W45.md)。
+- **实现结果（第二块）**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
   - 交接 `seq` 竞态改为数据库兜底：`INSERT ... ON CONFLICT DO NOTHING RETURNING id`，冲突后重取 `max+1` 重试，依赖既有唯一约束 `uq_agent_handoffs_run_seq`，不再依赖调用方串行；新增强制同 max 的并发集成测试。
   - 工具启停：`APP_TOOL_DISABLED_TOOLS`（逗号分隔）选择环境变量而非配置表（免迁移、部署级回退）；禁用工具不出现在列表，执行返回 `TOOL_DISABLED`(404)。
   - 读/写分类：`ToolSpec.operation` 为 `read|write`；写类工具必须显式 `confirm=true`，生成链路（`for_generation=True`）一律拒绝，返回 `TOOL_CONFIRMATION_REQUIRED`(409)，复用既有确认语义而非新增 UI 范式。
   - 生成链路接入：多 Agent 与工具开关同时打开时，plan/outline/artifact 各自调用只读 `project_overview` 并把摘要放入 provider 的 `tools_context`；开关关闭时零工具调用、参数与旧版一致；工具失败自动降级为无工具上下文，不阻断生成，并在多 Agent 下写一条 `failed` 交接记录。
   - 并发与超时：`APP_TOOL_MAX_CONCURRENCY` 默认 2，信号量等待计入工具超时预算，排队过久同样返回 `TOOL_TIMEOUT`(504)，避免与 AI 并发槽位叠加。
   - MCP / 连接器：仅做注册与列出预留；列表返回 `available=false`，执行返回 `TOOL_SOURCE_UNAVAILABLE`(503)，不实现真实外部调用。
-  - 测试：工具框架单元新增 5 条、工具接口与生成链路集成新增 6 条、交接并发 2 条；全部零真实 AI 调用。
+  - 测试：工具框架、接口与生成链路、交接并发均通过，零真实 AI 调用；详见 [实施记录](实施记录/2026-W45.md)。
   - 后续增量：MCP 客户端与连接器适配器、前端工具选择器与写工具确认卡、Agent function-calling、按租户的工具级开关。
 
 ### Phase 7：安全扫描与质量门禁
@@ -537,7 +498,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 扫描规则集与覆盖范围（密钥正则、CSP、XSS、外链白名单等）。
   - 严重等级阈值与发布门禁策略（哪些级别阻断、哪些允许带风险发布）。
   - 首期可简化为不依赖 Phase 6、直接在 artifact 路由后调用扫描函数。
-- **首期实施结果（2026-11-04）**：
+- **首期实现结果**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
   - 决策落地：`high`/`critical` 阻断，`medium`/`low` 只提示；产物扫描不依赖网络与外部服务，纯函数放在 `services/security_scan.py`。
   - HTML 判定：外链资源、外部 `<script src>`、`javascript:`/危险 `data:` 协议、`on*` 内联事件、内联脚本、`eval`/`new Function`/`document.write`、iframe/object/embed、外部表单 action、`base`、meta refresh、外部样式 `@import`/`url()`、`target=_blank` 缺 `noopener`、缺失 CSP 与 `unsafe-inline`/`unsafe-eval`/`script-src *`。
   - 密钥扫描：私钥、AWS/GitHub/Slack/Google/模型供应商 key、硬编码凭据赋值、带密码连接串、Bearer token；证据掩码，不回显完整值。
@@ -571,7 +532,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 版本回滚与数据迁移策略（数据库是否同步回滚）。
   - **是否需要现在决定：不需要。** 托管方案强依赖部署环境、预算和运维能力，Phase 1-7 不涉及。到 Phase 9 启动时再评估。
 
-**Phase 9a：成本追踪（2026-11-04 已实施）**
+**Phase 9a：成本追踪**
 
 - 每次 AI 调用按 `user_id` / `build_id` / `stage` / `provider` / `prompt_tokens` / `completion_tokens` / `reasoning_tokens` 落库（`ai_usage_records`，迁移 `f6a7b8c9d0e1`）；模拟输出记 NULL，不伪造数字。
 - `GET /api/v1/user/ai-usage` 返回今日 / 近 7 天 / 累计用量、provider 分布与最近一次构建用量；要求登录且按 `user_id` 隔离。
@@ -585,7 +546,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - 支持刷新、清屏、复制。
 - 依赖：Phase 1（沙箱执行层，终端展示沙箱内的 stdout/stderr）。
 
-**收尾补强（2026-11-04）**：plan-only 构建通过 `final=true` 在计划阶段结束后追加 `done` 并关闭流；`build_events` 增加按项目保留最近 N 次构建的清理规则（`APP_BUILD_EVENT_KEEP_BUILDS`，默认 20）；Playwright 35 条界面集成用例加入统一鉴权前置并适配当前 mock 产物文案。
+**收尾补强**：plan-only 构建通过 `final=true` 在计划阶段结束后追加 `done` 并关闭流；`build_events` 增加按项目保留最近 N 次构建的清理规则（`APP_BUILD_EVENT_KEEP_BUILDS`，默认 20）；Playwright 界面集成加入统一鉴权前置并适配当前 mock 产物文案。验证摘要见 [实施记录](实施记录/2026-W45.md)。
 
 ### Phase 11：知识库与工作区上下文
 参考 AtomsAI 的 Workspace 概念：
@@ -598,7 +559,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 向量数据库：pgvector（复用现有 PostgreSQL）/ Chroma / Qdrant。
   - 文件解析与分块策略（PDF/DOCX/代码的 chunk 大小与重叠）。
 
-**实施结果（首期，2026-11-04）**：
+**首期实现结果**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
 
 - **决策：不引入向量库/embedding（首期）**。当前仓库无向量依赖，引入 pgvector/Chroma 需要新依赖、迁移与模型服务；而首期知识条目是用户手写的短文本，规模小、查询即用户需求原文，确定性 BM25 足够可用且完全可测。待知识条目规模或来源（PDF/DOCX）真正扩展时再评估向量方案，届时需先说明依赖与成本。
 - 数据：新增 `project_contexts`（每项目一条长期说明，`user_id + project_id` 唯一）与 `project_knowledge`（文本条目），迁移 `j0e1f2a3b4c5`。
@@ -615,7 +576,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - 队列支持：重排、编辑、删除、暂停处理、恢复处理、立即发送。
 - 依赖：Phase 5（多 Agent 协作，队列主要在多任务场景有价值）。
 
-**实施结果（首期，2026-11-05）**：
+**首期实现结果**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
 
 - **决策：不引入 Redis / Celery / RQ / RabbitMQ**。本机内存紧张（WSL 上限 6GB、15 小时内两次蓝屏），加中间件只会放大不稳定；队列改为**进程内调度 + PostgreSQL 持久化**，明确只支持单实例。进程内调度锁保证「检查并发 → 占用执行槽/入队」的判定串行。
 - 数据：新增 `task_queue_items`（`user_id + project_id` 隔离、`kind/status/paused/position/payload/result/error_reason`、`enqueued_at/started_at/finished_at`），迁移 `k1f2a3b4c5d6`。
@@ -629,7 +590,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 16：统一业务异常体系（横切加固，建议 P0 前置）
 
-> 新增于 2026-11-03；**已完成于 2026-11-04**。编号追加在末尾以避免改动现有 Phase 1–15 的大量引用；实际建议实施时点早于 Phase 5（多用户 / 对外），见「实现顺序与实施时点」。
+> 新增于 Phase 16 之后；**已完成**。编号追加在末尾以避免改动现有 Phase 1–15 的大量引用；实际建议实施时点早于 Phase 5（多用户 / 对外），见「实现顺序与实施时点」。
 
 **此前现状（本阶段已解决）**：报错只返回 HTTP 状态码 + 固定 detail 文案（需求说明 §5：字段无效 422、不存在 404、阶段/结构无效 502、DB 提交失败 500），前端只能展示裸错误，用户看不懂。
 
@@ -646,13 +607,13 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 | 16-5 | 日志与敏感信息脱敏 | 日志只记 `code` / 端点 / 摘要；不打印 `DATABASE_URL`、AI key、Authorization、artifact 全文；`details` 过滤 password / token / api_key | `app/backend/core/log_redaction.py`、异常处理器 |
 | 16-6 | 测试覆盖 | 单元：异常基类 / 映射 / 处理器；集成：各状态码分支返回 `{code,message}`；前端：错误展示改为 `message` 优先 | `app/backend/tests/unit/test_exceptions.py`、`tests/integration/test_error_contract.py`、前端错误解析工具 |
 
-**实施结果（2026-11-04）**：
+**实现结果**（验证摘要见 [实施记录](实施记录/2026-W45.md)）：
 
 - 新增 `core/error_codes.py`（31 个 DOMAIN_REASON 码 + 中文 message 唯一来源）、`core/exceptions.py`（分级与 details 脱敏）、`core/exception_handlers.py`（统一注册）、`core/log_redaction.py`、`schemas/errors.py`。
 - `main.py` 与接口测试宿主统一调用 `register_exception_handlers`，避免线上与测试契约漂移。
 - studio / studio_ai / execution / auth / 依赖注入的错误分支迁移为 `AppError`；`AllProvidersFailedError` 保留逐家 provider/model/reason（脱敏）。
 - 前端 `studio.ts` / `auth.ts` / `settings.ts` 改为 `message` 优先，并提供 `describeErrorCode`。
-- 单测 112 条通过；新增错误契约集成用例 4 条通过；接口集成共 54 条，其余因本机 PostgreSQL/Docker 不可用未完整执行（见测试执行记录）。
+- 单测、错误契约集成、前端 `tsc` 均通过；接口集成因本机 PostgreSQL/Docker 不可用未完整执行。详见 [实施记录](实施记录/2026-W45.md)。
 
 **影响面（已完成同步）**：
 
@@ -661,7 +622,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **前端**：`StudioOperation` 的错误捕获与展示、表单与预览的错误提示改为读取 `message`。
 - **文档**：需求说明 §5 错误协议、测试矩阵、开发规范、命名规范已同步。
 
-**决策已收敛（2026-11-04 用户拍板）**：
+**决策已收敛（用户拍板）**：
 
 | 决策点 | 结论 |
 |---|---|
@@ -670,7 +631,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 | 错误码命名规范 | **`DOMAIN_REASON`**（如 `STUDIO_BUILD_FAILED`），详见[命名规范](命名规范.md) §6 |
 | 是否引入 `request_id` | **已决策暂缓**（见下方暂缓条目） |
 
-**已决策暂缓：`request_id`（2026-11-04）**
+**已决策暂缓：`request_id`**
 
 - 决策：本轮**不引入** `request_id`，响应结构固定为 `ErrorResponse{code, message, details?}`。
 - 暂缓理由：引入 `request_id` 需要新增一层中间件贯穿请求生命周期、注入日志上下文并同步改造日志格式与测试断言；当前优先级是「让错误先可读」，少这一层中间件可以更快落地，也避免错误契约一次改动面过大。
@@ -678,11 +639,11 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 **建议时点**：P0 前置，早于 Phase 5（多用户 / 对外），且早于 Phase 17（认证与多用户隔离）。越晚改，错误契约被越多代码与测试依赖，回归成本越高。
 
-### Phase 17：认证与多用户数据隔离（已完成，2026-11-04）
+### Phase 17：认证与多用户数据隔离（已完成）
 
-> 新增于 2026-11-04。按用户决策，登录/认证与多用户数据隔离**合并为同一件事实施**，不再作为两个独立事项；编号追加在末尾，建议实施时点紧随 Phase 16、早于 Phase 5（见「实现顺序与实施时点」）。
+> 按用户决策，登录/认证与多用户数据隔离**合并为同一件事实施**，不再作为两个独立事项；编号追加在末尾，建议实施时点紧随 Phase 16、早于 Phase 5（见「实现顺序与实施时点」）。
 
-**状态**：已实施并完成本地验证。后端迁移 `c2d3e4f5a6b7`（接在 `b7c8d9e0f1a2` 之后，`alembic heads` 唯一）；后端单元 113 条、接口集成 59 条全绿；前端 21 条单元测试通过，`tsc --noEmit` 通过。**仅本地验证，未部署生产**。
+**状态**：已实施并完成本地验证；仅本地验证，未部署生产。验证摘要与遗留项见 [实施记录](实施记录/2026-W45.md)。
 
 **现状（实施前）**：产品不提供登录入口；Studio 业务路由统一使用 `SHARED_CONTEXT = "studio-shared"` 读写 `projects` / `studio_messages` / `studio_versions`，不按 `user_id` 过滤。模板侧的认证路由与 `AuthContext` 仍存在，但不构成产品登录入口，Studio 数据也不归属任何真实用户。
 
@@ -705,7 +666,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 | 17-3 | 查询强制过滤 | 所有 Studio 读写查询按当前 `user_id` 过滤；跨用户访问统一 404 `RESOURCE_NOT_FOUND`；客户端请求体无法覆盖 `user_id` | `routers/studio.py` |
 | 17-4 | 历史数据迁移与回填 | Alembic `c2d3e4f5a6b7`：users 增加 `password_hash` / `is_legacy` 与邮箱唯一索引；executions 增加非空 `user_id`；存量共享数据回填到幂等 `legacy` 用户；迁移可重复执行，附回滚说明 | `app/backend/alembic/versions/c2d3e4f5a6b7_add_multiuser_auth.py` |
 | 17-5 | 越权访问测试 | 集成测试：A 用户不能读/写/删/恢复 B 用户的项目与版本、不能停止 B 的执行；未登录 401；伪造 `user_id` 无效；列表只返回本人项目 | `app/backend/tests/integration/test_studio_authz.py` |
-| 17-6 | 前后端联调 | 登录页（注册/登录切换）、令牌写入 `localStorage.token`、401 统一跳转 `/login`；错误按中文 message 展示。界面集成链路用例本轮未补，见遗留风险 | `app/frontend/src/pages/LoginPage.tsx`、`lib/api.ts` |
+| 17-6 | 前后端联调 | 登录页（注册/登录切换）、令牌写入 `localStorage.token`、401 统一跳转 `/login`；错误按中文 message 展示。界面集成链路尚未补登录前置，见遗留风险 | `app/frontend/src/pages/LoginPage.tsx`、`lib/api.ts` |
 
 **影响面（排期必须评估）**：
 
@@ -727,7 +688,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 18：多版本迭代稳定性（核心链路加固，实施中）
 
-> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–6 已完成并通过真实 PostgreSQL 验证，范围 7–8 待后续。**
+> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中；批次 1–6 已完成，范围 7–8 待后续。**
 
 **核心问题**：
 
@@ -766,7 +727,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 6. Outline 的 `features` 形成版本级 feature snapshot；确定性覆盖检查与 diff 先行，只有疑似移除且无法解释时才调用小模型确认并留痕。
 7. 新增测试覆盖上述路径；不依赖真实 AI 的确定性用例为主，真实模型冒烟不阻塞 CI。
 
-**批次进度（截至 2026-12-13）**：
+**批次进度**：
 
 | 批次 | 对应范围 | 状态 | 关键交付 |
 |---|---|---|---|
@@ -785,7 +746,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 **排期与理由**：
 
 - **估算 13 points / 2-3 周**。改动集中在版本与生成链路、上下文组装和测试，不需要外部基础设施。
-- **已排为下一轮首位并进入实施**。理由：① 这是当前已上线主路径的高频缺陷，用户每次提出新需求都可能丢失旧功能；② 越晚修，Phase 5/6 引入多 Agent 与工具后，版本来源与上下文更复杂，回归成本更高；③ 体量可控且依赖已满足，可完整交付；④ Phase 5 是 21 points 的大工程，继续顺延不会产生新的半成品。**2026-12-11 起按批次交付，截至 2026-12-13 批次 1–6（范围 1–6）已完成；剩余范围 7–8 完成后进入 Phase 5。**
+- **已排为下一轮首位并进入实施**。理由：① 这是当前已上线主路径的高频缺陷，用户每次提出新需求都可能丢失旧功能；② 越晚修，Phase 5/6 引入多 Agent 与工具后，版本来源与上下文更复杂，回归成本更高；③ 体量可控且依赖已满足，可完整交付；④ Phase 5 是 21 points 的大工程，继续顺延不会产生新的半成品。实施进度见 [实施记录](实施记录/2026-W50.md)。
 - **与 Phase 5 的关系**：Phase 18 先统一 Iteration / Version 语义，Phase 5 的版本卡、交接记录与审批可复用；Phase 5 仍依赖 Phase 4，不因本次排期改变依赖。
 
 ## Atoms 已实现但我们尚未规划的产品点（备忘）
