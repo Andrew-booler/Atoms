@@ -121,8 +121,10 @@ class OutlineResponse(BaseModel):
     outline: OutlinePayload
     model: str
     iteration_id: Optional[int] = None
-    #: full / outline_patch / fallback。
-    outline_mode: str = "full"
+    #: 生成方式：full / outline_patch / fallback。
+    generation_mode: str = "full"
+    #: 兼容旧字段；新客户端读取 generation_mode。
+    outline_mode: Optional[str] = None
     fallback_reason: Optional[str] = None
 
 

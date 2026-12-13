@@ -527,12 +527,21 @@ async def generate_artifact(
     change_block = ""
     if change_context:
         change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    section_keys = [
+        {
+            "key": str(section.get("key") or section.get("name") or f"section-{index}"),
+            "name": str(section.get("name") or ""),
+        }
+        for index, section in enumerate(outline.get("sections") or [], start=1)
+        if isinstance(section, dict)
+    ]
     user = f"""实现下面这个原型，输出完整的单文件 HTML 应用。
 
 需求：{requirement}
 计划摘要：{plan.get("summary", "")}
 应用名：{outline.get("title", "Prototype")}
 界面结构：{json.dumps(outline.get("sections", []), ensure_ascii=False)}
+区块标记 key（标记 id 必须逐字使用这些 key）：{json.dumps(section_keys, ensure_ascii=False)}
 必须可用的交互：{json.dumps(outline.get("interactions", []), ensure_ascii=False)}
 示例数据：{json.dumps(outline.get("seed_data", []), ensure_ascii=False)}
 {change_block}

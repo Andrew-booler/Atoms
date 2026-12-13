@@ -174,7 +174,7 @@ export default function StudioPage() {
         params.generationMode
       );
       outline = outlineResult.outline;
-      outlineMode = outlineResult.outline_mode;
+      outlineMode = outlineResult.generation_mode ?? outlineResult.outline_mode;
     }
     setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存新版本并重跑预览…');
     return studioApi.change(params.projectId, {

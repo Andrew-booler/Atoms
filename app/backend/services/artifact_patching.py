@@ -96,6 +96,98 @@ def has_valid_section_markers(html: str) -> bool:
     return True
 
 
+_ID_ATTR_RE = re.compile(r"""\bid\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_SECTION_TAG_RE = re.compile(r"<(/?)(section)\b[^>]*>", re.IGNORECASE)
+_HEADING_RE = re.compile(r"<h[1-3][^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL)
+_MAIN_RE = re.compile(r"<main\b[^>]*>.*?</main>", re.IGNORECASE | re.DOTALL)
+_BODY_RE = re.compile(r"(<body\b[^>]*>)(.*?)(</body>)", re.IGNORECASE | re.DOTALL)
+
+
+def _marker_key(raw: str, fallback: str) -> str:
+    key = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "-", raw or "").strip("-")
+    return key or fallback
+
+
+def _dedupe_key(key: str, used: set) -> str:
+    candidate = key
+    index = 2
+    while candidate in used:
+        candidate = f"{key}-{index}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _wrap_blocks(html: str, spans: List[Tuple[int, int, str]]) -> str:
+    used: set = set()
+    replacements = []
+    for index, (start, end, block) in enumerate(spans, start=1):
+        opening = block[: block.find(">") + 1]
+        match = _ID_ATTR_RE.search(opening)
+        heading = _HEADING_RE.search(block)
+        fallback = f"section-{index}"
+        raw_key = match.group(1) if match else (heading.group(1) if heading else fallback)
+        key = _dedupe_key(_marker_key(raw_key, fallback), used)
+        replacement = (
+            f"{MARKER_START.format(key=key)}\n{block}\n{MARKER_END}"
+        )
+        replacements.append((start, end, replacement))
+    result = html
+    for start, end, replacement in sorted(replacements, key=lambda item: item[0], reverse=True):
+        result = result[:start] + replacement + result[end:]
+    return result
+
+
+def ensure_section_markers(html: str) -> str:
+    """历史旧版本懒适配：按顶层 section/main/body 确定性补稳定标记。
+
+    只在 revision 需要分节替换时调用；无法安全识别结构时抛 SectionMarkerError，
+    由调用方回退整份生成。
+    """
+    if has_valid_section_markers(html):
+        return html
+
+    starts: List[int] = []
+    spans: List[Tuple[int, int, str]] = []
+    depth = 0
+    for match in _SECTION_TAG_RE.finditer(html):
+        if match.group(1):
+            if depth:
+                depth -= 1
+                if depth == 0 and starts:
+                    start = starts.pop()
+                    spans.append((start, match.end(), html[start:match.end()]))
+            continue
+        if depth == 0:
+            starts.append(match.start())
+        depth += 1
+    if depth != 0 or starts:
+        raise SectionMarkerError("unbalanced_legacy_sections")
+
+    if spans:
+        result = _wrap_blocks(html, spans)
+    else:
+        main = _MAIN_RE.search(html)
+        if main:
+            result = _wrap_blocks(html, [(main.start(), main.end(), main.group(0))])
+        else:
+            body = _BODY_RE.search(html)
+            if not body:
+                raise SectionMarkerError("legacy_structure_unknown")
+            block = body.group(2)
+            if not block.strip():
+                raise SectionMarkerError("legacy_body_empty")
+            wrapped = f"{MARKER_START.format(key='main')}\n{block}\n{MARKER_END}"
+            result = html[: body.start(2)] + wrapped + html[body.end(2) :]
+
+    try:
+        parse_marked_sections(result)
+        validate_artifact_html(result)
+    except (SectionMarkerError, ValueError) as exc:
+        raise SectionMarkerError("legacy_marker_injection_failed") from exc
+    return result
+
+
 def section_key(section: Dict[str, Any], index: int) -> str:
     """优先使用显式 key，否则从 name 推导；中英文都保留为标记 id。"""
     raw = str(section.get("key") or "").strip()

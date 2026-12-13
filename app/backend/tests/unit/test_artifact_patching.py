@@ -174,3 +174,30 @@ def test_parse_section_fragments_rejects_extra_text():
     )
     with pytest.raises(patching.SectionPatchError, match="fragment_contains_extra_text"):
         patching.parse_section_fragments(raw)
+
+
+def test_ensure_section_markers_wraps_top_level_sections():
+    legacy = (
+        "<html><body><main>"
+        '<section id="hero"><h1>首页</h1></section>'
+        "<section><h2>列表</h2></section>"
+        "</main></body></html>"
+    )
+    marked = patching.ensure_section_markers(legacy)
+    sections = patching.parse_marked_sections(marked)
+    assert [section.key for section in sections] == ["hero", "列表"]
+    assert "首页" in marked and "列表" in marked
+
+
+def test_ensure_section_markers_wraps_main_when_no_sections():
+    marked = patching.ensure_section_markers(
+        "<html><body><main><h1>唯一区块</h1></main></body></html>"
+    )
+    assert len(patching.parse_marked_sections(marked)) == 1
+
+
+def test_ensure_section_markers_is_noop_for_valid_markers_and_rejects_unknown():
+    original = _html("hero|<h1>首页</h1>")
+    assert patching.ensure_section_markers(original) == original
+    with pytest.raises(patching.SectionMarkerError):
+        patching.ensure_section_markers("<div>无法识别</div>")

@@ -2,6 +2,8 @@
 
 AI 边界仍由测试宿主的受控提供者返回固定结果；不调用真实模型。
 """
+import json
+
 from sqlalchemy import func, select
 
 from models.studio_iterations import StudioIteration
@@ -233,6 +235,171 @@ async def test_legacy_artifact_returns_iteration_id(client):
     assert version.iteration_id == body["iteration_id"]
     assert version.change_kind == "initial"
     assert version.generation_mode == "full"
+
+
+async def _seed_revision_base(client, html: str, outline: dict):
+    fixture = _fixture("记录每日饮水")
+    project_id = await _create_project(client)
+    initial = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "记录每日饮水",
+            "plan_summary": _plan_request_text(fixture["plan"]),
+            "outline": fixture["outline"],
+        },
+    )
+    assert initial.status_code == 200
+    base_id = initial.json()["version"]["id"]
+    async with host.sessions() as session:
+        version = await session.get(Studio_versions, base_id)
+        version.artifact_html = html
+        version.outline_json = json.dumps(outline, ensure_ascii=False)
+        await session.commit()
+    return project_id, base_id
+
+
+def _marked_html(*items: tuple[str, str]) -> str:
+    body = "\n".join(
+        f"<!-- atoms:section id={key} -->\n<section>{inner}</section>\n<!-- /atoms:section -->"
+        for key, inner in items
+    )
+    return f"<!DOCTYPE html><html><head></head><body><main>{body}</main></body></html>"
+
+
+async def test_revision_section_patch_preserves_unaffected_sections(client):
+    parent_outline = {
+        "title": "饮水",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "footer", "name": "页脚", "blocks": []},
+        ],
+        "interactions": [],
+        "seed_data": [],
+    }
+    current_outline = json.loads(json.dumps(parent_outline))
+    current_outline["sections"][0]["name"] = "新首页"
+    html = _marked_html(("hero", "<h1>旧</h1>"), ("footer", "<p>页脚</p>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "把首页标题改大",
+            "plan_summary": "修改首页",
+            "outline": current_outline,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "把首页标题改大",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_mode"] == "section_patch"
+    assert "新首页" in body["artifact_html"]
+    assert "<!-- atoms:section id=footer -->\n<section><p>页脚</p></section>\n<!-- /atoms:section -->" in body["artifact_html"]
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    assert iteration.generation_mode == "section_patch"
+
+
+async def test_revision_lazily_injects_markers_for_legacy_html(client):
+    parent_outline = {
+        "title": "饮水",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "footer", "name": "页脚", "blocks": []},
+        ],
+        "interactions": [],
+        "seed_data": [],
+    }
+    current_outline = json.loads(json.dumps(parent_outline))
+    current_outline["sections"][0]["name"] = "新首页"
+    legacy = (
+        "<!DOCTYPE html><html><body><main>"
+        '<section id="hero"><h1>旧</h1></section>'
+        '<section id="footer"><p>页脚</p></section>'
+        "</main></body></html>"
+    )
+    project_id, base_id = await _seed_revision_base(client, legacy, parent_outline)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "把首页标题改大",
+            "outline": current_outline,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "把首页标题改大",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_mode"] == "section_patch"
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    manifest = iteration.context_manifest_dict()
+    assert manifest["marker_adapter"] == "lazy_injection"
+    assert "<p>页脚</p>" in body["artifact_html"]
+
+
+async def test_revision_remove_only_is_deterministic_and_invalid_patch_falls_back(client):
+    parent_outline = {
+        "title": "饮水",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "list", "name": "列表", "blocks": []},
+            {"key": "footer", "name": "页脚", "blocks": []},
+        ],
+        "interactions": [],
+        "seed_data": [],
+    }
+    removed_outline = json.loads(json.dumps(parent_outline))
+    removed_outline["sections"] = [
+        section for section in removed_outline["sections"] if section["key"] != "list"
+    ]
+    html = _marked_html(
+        ("hero", "<h1>首页</h1>"), ("list", "<ul></ul>"), ("footer", "<p>页脚</p>")
+    )
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "删除列表",
+            "outline": removed_outline,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "删除列表",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_mode"] == "section_patch"
+    assert "atoms:section id=list" not in body["artifact_html"]
+    assert "atoms:section id=footer" in body["artifact_html"]
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    assert iteration.context_manifest_dict()["deterministic_removal"] is True
+
+    host.state["patch_mode"] = "invalid_section"
+    try:
+        current = json.loads(json.dumps(parent_outline))
+        current["sections"][0]["name"] = "新首页"
+        fallback = await client.post(
+            f"{API}/projects/{project_id}/changes",
+            json={
+                "requirement": "把首页标题改大",
+                "outline": current,
+                "base_version_id": base_id,
+                "change_kind": "revision",
+                "revision_note": "把首页标题改大",
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+    assert fallback.status_code == 200
+    assert fallback.json()["generation_mode"] == "fallback"
+    assert fallback.json()["fallback_reason"].startswith("section_patch_failed:")
 
 
 async def test_changes_rejects_cross_user_base_version(client, other_headers):

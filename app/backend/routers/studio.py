@@ -431,21 +431,40 @@ async def _generate_artifact(
     parent_outline = loads_json(base_version.outline_json)
     if not isinstance(parent_outline, dict):
         return await full("parent_outline_missing")
-    if not artifact_patching.has_valid_section_markers(base_version.artifact_html):
-        return await full("parent_missing_markers")
+    parent_html = base_version.artifact_html
+    marker_adapter = None
+    if not artifact_patching.has_valid_section_markers(parent_html):
+        try:
+            parent_html = artifact_patching.ensure_section_markers(parent_html)
+            marker_adapter = "lazy_injection"
+            context_inputs["parent_html"] = parent_html
+        except artifact_patching.SectionMarkerError:
+            return await full("parent_missing_markers")
 
     operations = artifact_patching.diff_outline(parent_outline, outline)
     if not operations:
         return await full("no_affected_sections")
     replacements = [operation for operation in operations if operation["op"] in {"add", "update"}]
     if not replacements:
-        return await full("no_replacement_sections")
+        try:
+            html = artifact_patching.apply_section_patch(parent_html, {}, operations)
+        except (artifact_patching.SectionPatchError, artifact_patching.SectionMarkerError) as exc:
+            logger.warning("确定性删除失败，回退整份生成：%s", exc)
+            return await full(f"section_patch_failed:{exc}")
+        manifest: Dict[str, Any] = {
+            "stage": "artifact",
+            "deterministic_removal": True,
+            "affected_sections": [operation["key"] for operation in operations],
+        }
+        if marker_adapter:
+            manifest["marker_adapter"] = marker_adapter
+        return html, "section_patch", None, manifest
     if len(replacements) > artifact_patching.MAX_PATCH_SECTIONS:
         return await full("too_many_affected_sections")
 
     parent_sections = {
         section.key: section
-        for section in artifact_patching.parse_marked_sections(base_version.artifact_html)
+        for section in artifact_patching.parse_marked_sections(parent_html)
     }
     affected_html = "\n".join(
         parent_sections[operation["key"]].block
@@ -459,16 +478,17 @@ async def _generate_artifact(
             outline,
             operations,
             affected_html,
-            artifact_patching.extract_design_tokens(base_version.artifact_html),
+            artifact_patching.extract_design_tokens(parent_html),
             profile=profile,
             change_inputs=context_inputs,
         )
         fragments = artifact_patching.parse_section_fragments(raw)
-        html = artifact_patching.apply_section_patch(
-            base_version.artifact_html, fragments, operations
-        )
-        return html, "section_patch", None, orchestrator.last_context_manifest
-    except artifact_patching.SectionPatchError as exc:
+        html = artifact_patching.apply_section_patch(parent_html, fragments, operations)
+        manifest = orchestrator.last_context_manifest or {}
+        if marker_adapter:
+            manifest["marker_adapter"] = marker_adapter
+        return html, "section_patch", None, manifest
+    except (artifact_patching.SectionPatchError, artifact_patching.SectionMarkerError) as exc:
         logger.warning("分节替换失败，回退整份生成：%s", exc)
         return await full(f"section_patch_failed:{exc}")
     except AppError:
@@ -1636,6 +1656,7 @@ async def outline(
             outline=payload,
             model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
             iteration_id=data.iteration_id,
+            generation_mode=outline_mode,
             outline_mode=outline_mode,
             fallback_reason=fallback_reason,
         )

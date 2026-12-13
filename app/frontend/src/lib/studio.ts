@@ -124,6 +124,8 @@ export interface OutlineResponse {
   outline: OutlinePayload;
   model: string;
   iteration_id?: number | null;
+  generation_mode?: 'full' | 'outline_patch' | 'fallback';
+  /** 兼容旧字段；新代码优先读取 generation_mode。 */
   outline_mode?: 'full' | 'outline_patch' | 'fallback';
   fallback_reason?: string | null;
 }
