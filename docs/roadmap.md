@@ -671,7 +671,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 **影响面（排期必须评估）**：
 
 - **数据库结构变更**：`users` / `executions` 新增认证与归属字段属于生产表结构变更，必须先做迁移评审与回填演练；存量 `projects` / `studio_messages` / `studio_versions` 的 `studio-shared` 归属同时回填为 `legacy`。
-- **现有接口与测试**：11 个 Studio 接口全部要求登录态；后端接口集成 59 条已改为由测试宿主注入固定用户并按 `user_id` 隔离；前端集成 35 条尚未登录前置改造（见遗留风险）。
+- **现有接口与测试**：11 个 Studio 接口全部要求登录态；后端接口集成已改为由测试宿主注入固定用户并按 `user_id` 隔离；前端集成尚未做登录前置改造（见遗留风险）。
 - **前端**：新增登录页与令牌持久化（`localStorage.token`）；web-sdk 请求附带 Bearer 头，401 由 `onUnauthorized` 统一跳转 `/login`。
 - **越权语义**：已确定为 404 + `RESOURCE_NOT_FOUND`（见「实施结论」）。前端只展示“资源不存在或已被删除”，不再出现“无权限”与“不存在”两套文案。
 - **模板代码取舍**：Phase 17 只保留邮箱/密码会话与凭据校验所需部分；OIDC 路由、前端认证回调、AuthContext、ProtectedAdminRoute 均已移除，不引入租户、角色、用户管理后台。
