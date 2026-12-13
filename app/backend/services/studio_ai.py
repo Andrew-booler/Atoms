@@ -340,10 +340,12 @@ def _normalize_outline(payload: Dict[str, Any]) -> Dict[str, Any]:
     interactions = [
         str(item).strip() for item in (payload.get("interactions") or []) if str(item).strip()
     ]
+    features = [str(item).strip() for item in (payload.get("features") or []) if str(item).strip()]
 
     return {
         "title": str(payload.get("title") or "Prototype").strip(),
         "sections": sections[:8],
+        "features": features[:12],
         "interactions": interactions[:8],
         "seed_data": seed_data[:10],
     }
@@ -416,6 +418,7 @@ async def generate_outline(
 返回 JSON，字段：
 - title: 产品内显示的应用名（≤14 字）
 - sections: 数组，元素为 {{"name": 区块名, "blocks": [该区块包含的具体内容元素，2-5 个]}}
+- features: 数组，列出这个版本必须具备的用户功能（每项一句短句，3-8 个）
 - interactions: 数组，列出必须真正可用的交互（如“新增一条记录后列表立即更新”）
 - seed_data: 数组，3-8 条可直接展示的真实示例数据文案
 
@@ -573,3 +576,30 @@ async def generate_artifact(
                 error_codes.STUDIO_ARTIFACT_INVALID,
                 details={"stage": "artifact", "reason": "invalid_html"},
             ) from exc
+
+
+async def generate_feature_removal_confirmation(
+    requirement: str,
+    removed: List[Dict[str, Any]],
+    retained: List[str],
+    *,
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """功能契约疑似静默移除时的小模型确认；只送功能文案，不送完整 HTML。"""
+    from services.feature_contract import confirm_payload
+
+    system, user = confirm_payload(requirement, removed, retained)
+    payload = await _gentxt_json(
+        system,
+        user,
+        stage="outline",
+        profile=profile,
+        max_completion_tokens=768,
+        required=["removal_intended"],
+        temperature=0,
+    )
+    return {
+        "removal_intended": bool(payload.get("removal_intended")),
+        "reason": str(payload.get("reason") or "").strip(),
+        "model": resolve_model(profile),
+    }

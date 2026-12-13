@@ -254,6 +254,8 @@ async def _seed_revision_base(client, html: str, outline: dict):
         version = await session.get(Studio_versions, base_id)
         version.artifact_html = html
         version.outline_json = json.dumps(outline, ensure_ascii=False)
+        # 覆盖 Outline 后必须同步清空旧快照，否则功能契约会继续读取种子版本的数据。
+        version.feature_snapshot = None
         await session.commit()
     return project_id, base_id
 
@@ -482,3 +484,99 @@ async def test_changes_rejects_cross_user_base_version(client, other_headers):
         },
     )
     assert allowed.status_code == 200
+
+
+def _feature_outline(*section_names: str, features=None) -> dict:
+    return {
+        "title": "饮水",
+        "sections": [{"name": name, "blocks": []} for name in section_names],
+        "features": list(features or []),
+        "interactions": [],
+        "seed_data": [],
+    }
+
+
+async def test_changes_persist_feature_snapshot_for_initial(client):
+    outline = _feature_outline("首页", "今日记录", features=["记录饮水量", "撤销最后一杯"])
+    project_id = await _create_project(client)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={"requirement": "记录每日饮水", "plan_summary": "做个追踪器", "outline": outline},
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+        version = await session.get(Studio_versions, body["version"]["id"])
+    snapshot = json.loads(version.feature_snapshot)
+    labels = [item["label"] for item in snapshot["features"]]
+    assert snapshot["source"] == "outline.features"
+    assert "记录饮水量" in labels and "今日记录" in labels
+    record = iteration.feature_snapshot_payload()
+    assert record["snapshot"]["features"] == snapshot["features"]
+    assert record["coverage"] is None
+    assert "feature_contract" not in (iteration.context_manifest_dict() or {})
+
+
+async def test_feature_silent_removal_is_flagged_and_explained_to_user(client):
+    parent_outline = _feature_outline("首页", "今日记录", features=["记录饮水量"])
+    html = _marked_html(("首页", "<h1>首页</h1>"), ("今日记录", "<ul></ul>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+    current = _feature_outline("首页", features=["记录饮水量"])
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "新增夜间模式",
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "feature",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+        version = await session.get(Studio_versions, body["version"]["id"])
+    contract = iteration.context_manifest_dict()["feature_contract"]
+    assert contract["action"] == "flagged"
+    assert contract["confirmation"]["decision"] == "not_intended"
+    labels = [item["label"] for item in contract["unexplained_removals"]]
+    assert "今日记录" in labels
+    assert "未在需求中明确说明" in body["message"]["content"]
+    snapshot = json.loads(version.feature_snapshot)
+    assert [item["label"] for item in snapshot["features"]] == ["记录饮水量", "首页"]
+
+
+async def test_feature_explicit_removal_is_explained_without_confirmation(client):
+    parent_outline = _feature_outline("首页", "导出", features=["导出报表"])
+    html = _marked_html(("首页", "<h1>首页</h1>"), ("导出", "<button>导出</button>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+    current = _feature_outline("首页", features=["记录饮水量"])
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "删除导出报表功能，改为记录饮水量",
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "feature",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    contract = iteration.context_manifest_dict()["feature_contract"]
+    assert contract["action"] == "pass"
+    assert contract["confirmation"] is None
+    reasons = {
+        item["label"]: item["reason"] for item in contract["explained_removals"]
+    }
+    assert reasons["导出报表"] == "requirement_explicit"
+    assert reasons["导出"] == "requirement_explicit"
+    assert "未在需求中明确说明" not in body["message"]["content"]

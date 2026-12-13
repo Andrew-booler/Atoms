@@ -29,6 +29,7 @@ class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行�
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str: ...  # pragma: no cover
     async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict: ...  # pragma: no cover
     async def section_patch(self, requirement: str, plan: dict, outline: dict, operations: list, affected_html: str, design_tokens: str, **kwargs) -> str: ...  # pragma: no cover
+    async def confirm_feature_removal(self, requirement: str, removed: list, retained: list, **kwargs) -> dict: ...  # pragma: no cover
 
 
 class MockOutputProvider:
@@ -95,6 +96,23 @@ class MockOutputProvider:
                 f"<!-- /atoms:section -->"
             )
         return "\n".join(blocks)
+
+    async def confirm_feature_removal(
+        self, requirement: str, removed: list, retained: list, **kwargs
+    ) -> dict:
+        """模拟确认：确定性判定需求是否明确要求删除，不消耗真实 token。"""
+        self._record_call()
+        labels = [str(item.get("label") or "") for item in removed if isinstance(item, dict)]
+        text = (requirement or "").lower()
+        words = ("删除", "移除", "去掉", "删掉", "remove", "delete")
+        intended = any(word in text for word in words) and any(
+            label and label.lower() in text for label in labels
+        )
+        return {
+            "removal_intended": intended,
+            "reason": "mock: 需求已明确要求删除" if intended else "mock: 需求未明确要求删除",
+            "model": "mock-fixed-v1",
+        }
 
 
 class RealOutputProvider:
@@ -173,6 +191,16 @@ class RealOutputProvider:
             design_tokens,
             profile=kwargs.get("profile"),
             change_context=kwargs.get("change_context"),
+        )
+
+    async def confirm_feature_removal(
+        self, requirement: str, removed: list, retained: list, **kwargs
+    ) -> dict:
+        return await studio_ai.generate_feature_removal_confirmation(
+            requirement,
+            removed,
+            retained,
+            profile=kwargs.get("profile"),
         )
 
 

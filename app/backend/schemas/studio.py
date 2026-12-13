@@ -113,6 +113,8 @@ class OutlineRequest(BaseModel):
 class OutlinePayload(BaseModel):
     title: str
     sections: List[Dict[str, Any]] = []
+    #: Phase 18 范围 6：版本级功能契约，用于覆盖检查与快照。
+    features: List[str] = []
     interactions: List[str] = []
     seed_data: List[str] = []
 

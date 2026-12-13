@@ -727,7 +727,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 18：多版本迭代稳定性（核心链路加固，下一轮首位）
 
-> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–5 已完成并通过真实 PostgreSQL 验证，范围 6–8 待后续。**
+> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–6 已完成并通过真实 PostgreSQL 验证，范围 7–8 待后续。**
 
 **核心问题**：
 
@@ -795,6 +795,16 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **删除后悬空引用检查**：删除区块前收集被删区块 key 及其内部元素 `id`（支持带引号与无引号写法），删除后在剩余 HTML 中检查 `href="#id"`、`getElementById("id")`、`querySelector("#id")`、`$("#id")`、`aria-controls="id"`、`data-target="#id"`、`data-bs-target="#id"` 等引用；只要仍有区块引用被删目标即抛 `SectionPatchError("dangling_references:...")`，由路由回退整份生成，避免删除后导航或脚本指向不存在的锚点。引用方本身位于被删区块内部时不算悬空。
 - **命名统一**：`OutlineResponse` 新增 `generation_mode`，保留 `outline_mode` 兼容别名；前端优先读取 `generation_mode`。
 - **验证（2026-12-13）**：`pytest tests/unit` 368 passed；`tests/unit/test_artifact_patching.py` 24 passed（含 3 条悬空引用用例）；`ruff` 通过；`tsc --noEmit` 通过。在独立库 `atoms_test_phase18_risk` 完成 `upgrade → downgrade m3h4c5d6e7f8 → upgrade`，最终 head `n4i5d6e7f8g9`；Phase 18 相关集成测试 47 passed（含新增 3 条 revision 用例）；最新悬空引用改动后 `tests/integration/test_studio_changes.py` 10 passed（含“删除后有悬空导航引用 → 回退 full”）。测试库已删除，未触碰开发库。
+
+**实施进度（2026-12-13，批次 6：范围 6 功能契约与覆盖检查）**：
+
+- **功能契约字段**：`OutlinePayload` 新增 `features`；Outline 生成提示词要求输出 3–8 条功能契约，`_normalize_outline` 保留并裁剪到 12 条；前端 `OutlinePayload` 增加可选 `features`，旧数据缺失不报错。
+- **确定性快照**：新增 `services/feature_contract.py`，把 Outline 收敛为版本级快照：显式 `features` 优先，同时补入分节（优先使用稳定 `key`）与交互，按 key/文案去重；旧版本没有快照时从 `outline_json` 推导。版本写入 `feature_snapshot` 快照，Iteration 写入 `{snapshot, coverage}` 记录。
+- **覆盖检查与 diff**：按稳定 key 计算新增 / 移除 / 保留 / 改名；移除项只有同时满足“需求同分句出现功能名与删除词”才视为明确要求，功能文案仍出现在当前 Outline 中视为改名或搬移，其余列为疑似静默移除。
+- **小模型确认与留痕**：疑似静默移除时调用 `confirm_feature_removal`（Mock 确定性判定且不产生真实调用，Real 走小模型 768 token 内确认），结果写入 `context_manifest.feature_contract.confirmation`，决策为 `intended / not_intended / unavailable`；未确认时在构建消息中显式提示“可能移除了未在需求中说明的功能”，不改变 Phase 16 错误契约。
+- **接入位置**：`/artifact` 与 `/changes` 在版本落库前统一执行检查；`manual_edit` 沿用父版本快照、不触发移除检查；`initial` 只写快照。全部查询仍按 `user_id` 隔离。
+- **验证（2026-12-13）**：新增 `tests/unit/test_feature_contract.py` 10 passed；`pytest tests/unit` 378 passed；独立库 `atoms_test_scope6` 迁移到 head `n4i5d6e7f8g9` 后 `tests/integration/test_studio_changes.py` 13 passed（含初始快照、静默移除 flagged、显式删除 pass 三条新用例），测试库已删除；`ruff` 通过；`tsc --noEmit` 通过；前端 `vitest` 45 passed。零真实 AI 调用。
+- **遗留**：真实模型的功能确认提示词只做了实现与受控路径验证，未做真实调用抽验（按计划放到范围 6 之后单独小额验证）；范围 7 版本详情/回退、范围 8 历史回填未开始。
 
 **依赖关系**：Phase 2（迭代链路与版本保存）、Phase 3（手动编辑入口）、Phase 4（真实模型按上下文改稿）；可复用 Phase 11 的 BM25 检索。不依赖 Phase 5/6/8/9，因此可前置于 Phase 5。
 

@@ -293,3 +293,20 @@ class AgentOrchestrator:
             query=requirement,
             change_inputs=change_inputs,
         )
+
+    async def confirm_feature_removal(
+        self,
+        requirement: str,
+        removed: list,
+        retained: list,
+        **kwargs: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """功能契约确认：辅助调用，不计入阶段交接，失败只降级不阻断生成。"""
+        confirm = getattr(self.provider, "confirm_feature_removal", None)
+        if confirm is None:
+            return None
+        try:
+            return await confirm(requirement, removed, retained, **kwargs)
+        except Exception:  # noqa: BLE001 - 确认失败按 flagged 记录
+            logger.warning("功能契约确认调用失败，已降级记录", exc_info=True)
+            return None

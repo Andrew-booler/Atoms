@@ -26,7 +26,7 @@ from core.exceptions import (
 from dependencies.auth import get_current_user, get_stream_user
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
-from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, loads_json
+from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, dumps_json, loads_json
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
 from schemas.auth import UserResponse
@@ -77,6 +77,7 @@ from services import (
     ai_usage_store,
     artifact_patching,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
+    feature_contract,
     generation_tools,
     project_context,
     task_queue,
@@ -391,6 +392,38 @@ def _resolve_change_kind(data: Any, **kwargs: Any) -> str:
             details={"reason": f"不支持的变更类型: {kind}"},
         )
     return kind or classify_change_kind(**kwargs)
+
+
+async def _check_feature_contract(
+    orchestrator: Any,
+    *,
+    requirement: str,
+    revision_note: Optional[str],
+    outline: Optional[Dict[str, Any]],
+    base_version: Optional[Studio_versions],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """生成版本功能快照并对比父契约；疑似静默移除时才调用小模型确认。"""
+    if not isinstance(outline, dict):
+        snapshot = feature_contract.snapshot_from_version(base_version) if base_version else None
+        return snapshot, None
+    current = feature_contract.build_snapshot(outline)
+    parent = feature_contract.snapshot_from_version(base_version) if base_version else None
+    if parent is None:
+        return current, None
+    coverage = feature_contract.check_coverage(
+        parent,
+        current,
+        requirement=requirement,
+        revision_note=revision_note or "",
+    )
+    if coverage.get("unexplained_removals"):
+        decision = await orchestrator.confirm_feature_removal(
+            requirement,
+            coverage["unexplained_removals"],
+            [item.get("label") for item in current.get("features") or []],
+        )
+        feature_contract.apply_confirmation(coverage, decision)
+    return current, coverage
 
 
 async def _generate_artifact(
@@ -1725,6 +1758,8 @@ async def artifact(
     version_no: Optional[int] = None
     response: Optional[BuildResponse] = None
     replay_response: Optional[BuildResponse] = None
+    feature_snapshot: Optional[Dict[str, Any]] = None
+    feature_coverage: Optional[Dict[str, Any]] = None
 
     async with _BuildStage(
         ctx, "artifact", *_STAGE_TEXT["artifact"],
@@ -1766,6 +1801,13 @@ async def artifact(
                 logger.error("Studio artifact failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
             model = provider.model if provider is not None else "mock-fixed-v1"
+            feature_snapshot, feature_coverage = await _check_feature_contract(
+                orchestrator,
+                requirement=data.requirement,
+                revision_note=data.revision_note,
+                outline=data.outline.model_dump(),
+                base_version=base_version,
+            )
 
         try:
             artifact_html = validate_artifact_html(artifact_html)
@@ -1831,10 +1873,16 @@ async def artifact(
                 "parent_version_id": base_version.id if base_version else None,
                 "summary": label,
             }
-            if context_manifest:
-                iteration_fields["context_manifest"] = _mark_generation(
-                    context_manifest, generation_mode, fallback_reason
-                )
+            if feature_snapshot is not None:
+                iteration_fields["feature_snapshot"] = {
+                    "snapshot": feature_snapshot,
+                    "coverage": feature_coverage,
+                }
+            if context_manifest or feature_coverage is not None:
+                manifest = _mark_generation(context_manifest, generation_mode, fallback_reason)
+                if feature_coverage is not None:
+                    manifest["feature_contract"] = feature_coverage
+                iteration_fields["context_manifest"] = manifest
             if data.iteration_id is not None:
                 iteration = await iterations.update_iteration(
                     data.iteration_id,
@@ -1860,6 +1908,7 @@ async def artifact(
                 artifact_html=artifact_html,
                 **version_fields(iteration),
             )
+            version.feature_snapshot = dumps_json(feature_snapshot)
             db.add(version)
             await db.flush()
             await iterations.set_result_version(
@@ -1872,7 +1921,8 @@ async def artifact(
                 user_id=current_user.id,
                 role="assistant",
                 kind="build",
-                content=f"已生成「{title}」的可运行版本 v{next_no}。",
+                content=f"已生成「{title}」的可运行版本 v{next_no}。"
+                + feature_contract.warning_text(feature_coverage),
                 meta={
                     "version_id": version.id,
                     "version_no": next_no,
@@ -2153,6 +2203,8 @@ async def change(
     response: Optional[BuildResponse] = None
     context_manifest: Optional[Dict[str, Any]] = None
     fallback_reason: Optional[str] = None
+    feature_snapshot: Optional[Dict[str, Any]] = None
+    feature_coverage: Optional[Dict[str, Any]] = None
 
     async with _BuildStage(
         ctx,
@@ -2169,6 +2221,10 @@ async def change(
                 raise ValidationError(
                     error_codes.ARTIFACT_INVALID, details={"reason": str(exc)}
                 ) from exc
+            # 手动编辑不改 Outline：沿用父版本功能契约，不触发移除检查。
+            feature_snapshot = (
+                feature_contract.snapshot_from_version(base_version) if base_version else None
+            )
         else:
             assert data.outline is not None
             async with user_ai_config.activate_user_provider(
@@ -2206,6 +2262,13 @@ async def change(
                     logger.error("Studio change failed: %s", type(exc).__name__)
                     raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
                 model = provider.model if provider is not None else "mock-fixed-v1"
+                feature_snapshot, feature_coverage = await _check_feature_contract(
+                    orchestrator,
+                    requirement=data.requirement,
+                    revision_note=data.revision_note,
+                    outline=data.outline.model_dump(),
+                    base_version=base_version,
+                )
 
             try:
                 artifact_html = validate_artifact_html(artifact_html)
@@ -2260,9 +2323,15 @@ async def change(
         }
         if outline_payload is not None:
             iteration_fields["outline"] = outline_payload
-        iteration_fields["context_manifest"] = _mark_generation(
-            context_manifest, generation_mode, fallback_reason
-        )
+        if feature_snapshot is not None:
+            iteration_fields["feature_snapshot"] = {
+                "snapshot": feature_snapshot,
+                "coverage": feature_coverage,
+            }
+        manifest = _mark_generation(context_manifest, generation_mode, fallback_reason)
+        if feature_coverage is not None:
+            manifest["feature_contract"] = feature_coverage
+        iteration_fields["context_manifest"] = manifest
         if data.iteration_id is not None:
             iteration = await iterations.update_iteration(
                 data.iteration_id,
@@ -2287,6 +2356,7 @@ async def change(
             artifact_html=artifact_html,
             **version_fields(iteration),
         )
+        version.feature_snapshot = dumps_json(feature_snapshot)
         db.add(version)
         await db.flush()
         await iterations.set_result_version(
@@ -2303,6 +2373,7 @@ async def change(
                 f"已手动编辑产物并保存为 {label}。"
                 if is_manual
                 else f"已生成「{current_title}」的可运行版本 v{next_no}。"
+                + feature_contract.warning_text(feature_coverage)
             ),
             meta={
                 "version_id": version.id,

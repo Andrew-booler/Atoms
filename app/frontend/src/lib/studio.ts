@@ -109,6 +109,8 @@ export interface ProjectDetail {
 export interface OutlinePayload {
   title: string;
   sections: { name: string; blocks: string[]; key?: string }[];
+  /** Phase 18 范围 6：版本级功能契约；旧数据可能缺失。 */
+  features?: string[];
   interactions: string[];
   seed_data: string[];
 }
