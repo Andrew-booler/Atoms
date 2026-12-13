@@ -792,8 +792,9 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **标记 key 对齐**：全量 artifact prompt 显式传入 Outline 的 `key -> name` 列表，要求标记 id 逐字使用 Outline key。
 - **历史旧版本懒注入**：revision 时若父 HTML 无标记，先按顶层 `<section>` / `<main>` / `<body>` 确定性补标记；结构不明确则回退 full，成功时记录 `marker_adapter=lazy_injection`。
 - **纯删除确定性处理**：只有 remove、没有 add/update 的 revision 不再回退 full，而是确定性删除对应标记块并校验 HTML；结果记录 `deterministic_removal=true`。
+- **删除后悬空引用检查**：删除区块前收集被删区块 key 及其内部元素 `id`（支持带引号与无引号写法），删除后在剩余 HTML 中检查 `href="#id"`、`getElementById("id")`、`querySelector("#id")`、`$("#id")`、`aria-controls="id"`、`data-target="#id"`、`data-bs-target="#id"` 等引用；只要仍有区块引用被删目标即抛 `SectionPatchError("dangling_references:...")`，由路由回退整份生成，避免删除后导航或脚本指向不存在的锚点。引用方本身位于被删区块内部时不算悬空。
 - **命名统一**：`OutlineResponse` 新增 `generation_mode`，保留 `outline_mode` 兼容别名；前端优先读取 `generation_mode`。
-- **验证（2026-12-13）**：`pytest tests/unit` 365 passed；`tests/unit/test_artifact_patching.py` 21 passed；`ruff` 通过；`tsc --noEmit` 通过。在独立库 `atoms_test_phase18_risk` 完成 `upgrade → downgrade m3h4c5d6e7f8 → upgrade`，最终 head `n4i5d6e7f8g9`；Phase 18 相关集成测试 47 passed（含新增 3 条 revision 用例）。测试库已删除，未触碰开发库。
+- **验证（2026-12-13）**：`pytest tests/unit` 368 passed；`tests/unit/test_artifact_patching.py` 24 passed（含 3 条悬空引用用例）；`ruff` 通过；`tsc --noEmit` 通过。在独立库 `atoms_test_phase18_risk` 完成 `upgrade → downgrade m3h4c5d6e7f8 → upgrade`，最终 head `n4i5d6e7f8g9`；Phase 18 相关集成测试 47 passed（含新增 3 条 revision 用例）；最新悬空引用改动后 `tests/integration/test_studio_changes.py` 10 passed（含“删除后有悬空导航引用 → 回退 full”）。测试库已删除，未触碰开发库。
 
 **依赖关系**：Phase 2（迭代链路与版本保存）、Phase 3（手动编辑入口）、Phase 4（真实模型按上下文改稿）；可复用 Phase 11 的 BM25 检索。不依赖 Phase 5/6/8/9，因此可前置于 Phase 5。
 

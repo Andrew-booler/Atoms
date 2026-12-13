@@ -201,3 +201,33 @@ def test_ensure_section_markers_is_noop_for_valid_markers_and_rejects_unknown():
     assert patching.ensure_section_markers(original) == original
     with pytest.raises(patching.SectionMarkerError):
         patching.ensure_section_markers("<div>无法识别</div>")
+
+
+def test_apply_section_patch_rejects_dangling_navigation_reference():
+    parent = _html("hero|<h1>首页</h1>", "stats|<div id=stats-panel>统计</div>")
+    with pytest.raises(patching.SectionPatchError, match="dangling_references:stats"):
+        patching.apply_section_patch(
+            parent.replace("</main>", '<a href="#stats-panel">统计</a></main>'),
+            {},
+            [{"op": "remove", "key": "stats", "section": None, "reason": "删除统计"}],
+        )
+
+
+def test_apply_section_patch_allows_removal_when_reference_is_removed_with_block():
+    parent = _html(
+        "hero|<h1>首页</h1>",
+        "stats|<div id=stats-panel><a href=\"#stats-panel\">统计</a></div>",
+    )
+    result = patching.apply_section_patch(
+        parent,
+        {},
+        [{"op": "remove", "key": "stats", "section": None, "reason": "删除统计"}],
+    )
+    assert "stats-panel" not in result
+    assert "hero" in result
+
+
+def test_find_dangling_references_ignores_similar_ids():
+    html = '<a href="#listing">列表</a><script>getElementById("stats")</script>'
+    assert patching.find_dangling_references(html, {"list"}) == set()
+    assert patching.find_dangling_references(html, {"stats"}) == {"stats"}

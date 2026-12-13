@@ -402,6 +402,40 @@ async def test_revision_remove_only_is_deterministic_and_invalid_patch_falls_bac
     assert fallback.json()["fallback_reason"].startswith("section_patch_failed:")
 
 
+async def test_revision_remove_with_dangling_reference_falls_back(client):
+    parent_outline = {
+        "title": "饮水",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "stats", "name": "统计", "blocks": []},
+        ],
+        "interactions": [],
+        "seed_data": [],
+    }
+    removed_outline = json.loads(json.dumps(parent_outline))
+    removed_outline["sections"] = [removed_outline["sections"][0]]
+    html = _marked_html(
+        ("hero", '<a href="#stats-panel">统计</a>'),
+        ("stats", "<div id=stats-panel>统计</div>"),
+    )
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "删除统计",
+            "outline": removed_outline,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "删除统计",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_mode"] == "fallback"
+    assert body["fallback_reason"].startswith("section_patch_failed:dangling_references:")
+
+
 async def test_changes_rejects_cross_user_base_version(client, other_headers):
     requirement = "记录每日饮水"
     fixture = _fixture(requirement)

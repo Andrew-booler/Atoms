@@ -11,7 +11,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 from services.studio_validation import validate_artifact_html
 
@@ -97,6 +97,9 @@ def has_valid_section_markers(html: str) -> bool:
 
 
 _ID_ATTR_RE = re.compile(r"""\bid\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_ELEMENT_ID_RE = re.compile(
+    r"""\bid\s*=\s*(?:["']([^"']+)["']|([^\s>]+))""", re.IGNORECASE
+)
 _SECTION_TAG_RE = re.compile(r"<(/?)(section)\b[^>]*>", re.IGNORECASE)
 _HEADING_RE = re.compile(r"<h[1-3][^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL)
 _MAIN_RE = re.compile(r"<main\b[^>]*>.*?</main>", re.IGNORECASE | re.DOTALL)
@@ -358,6 +361,44 @@ def extract_design_tokens(html: str) -> str:
     return text[:2000]
 
 
+_REFERENCE_PATTERNS = (
+    r"""href\s*=\s*["']#\s*{id}(?![\w-])""",
+    r"""getElementById\(\s*["']{id}["']\s*\)""",
+    r"""querySelector(?:All)?\(\s*["']#\s*{id}(?![\w-])""",
+    r"""\$\(\s*["']#\s*{id}(?![\w-])""",
+    r"""aria-controls\s*=\s*["']{id}["']""",
+    r"""data-(?:target|bs-target)\s*=\s*["']#\s*{id}(?![\w-])""",
+)
+
+
+def removed_element_ids(parent_html: str, operations: Sequence[Dict[str, Any]]) -> set:
+    """收集被删除标记块自身及其内部元素的 id，供悬空引用检查。"""
+    parent_map = {section.key: section for section in parse_marked_sections(parent_html)}
+    ids: set = set()
+    for operation in operations:
+        if operation.get("op") != "remove":
+            continue
+        section = parent_map.get(str(operation.get("key") or ""))
+        if section is None:
+            continue
+        ids.add(section.key)
+        for match in _ELEMENT_ID_RE.finditer(section.block):
+            ids.add(match.group(1) or match.group(2))
+    return ids
+
+
+def find_dangling_references(html: str, ids: Iterable[str]) -> set:
+    """查找删除后仍指向被删 id 的导航、aria、data-target 或 JS 选择器。"""
+    found: set = set()
+    for element_id in ids:
+        escaped = re.escape(element_id)
+        for pattern in _REFERENCE_PATTERNS:
+            if re.search(pattern.format(id=escaped), html, re.IGNORECASE):
+                found.add(element_id)
+                break
+    return found
+
+
 def apply_section_patch(
     parent_html: str,
     fragments: Dict[str, str],
@@ -434,4 +475,7 @@ def apply_section_patch(
     for key in unaffected:
         if key not in result_map or result_map[key].block != parent_map[key].block:
             raise SectionPatchError("unaffected_section_changed")
+    dangling = find_dangling_references(result, removed_element_ids(parent_html, operations))
+    if dangling:
+        raise SectionPatchError("dangling_references:" + ",".join(sorted(dangling)))
     return result
