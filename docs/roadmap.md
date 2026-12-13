@@ -727,7 +727,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 
 ### Phase 18：多版本迭代稳定性（核心链路加固，下一轮首位）
 
-> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–5 已完成，范围 6–8 待后续；范围 5 集成测试已编写，待可用 PostgreSQL 环境执行。**
+> 新增并排期于 2026-12-08。编号追加在末尾以保持既有引用稳定；实施时点前置于 Phase 5（见「实现顺序与实施时点」）。**状态：进行中（2026-12-11 开始）；批次 1–5 已完成并通过真实 PostgreSQL 验证，范围 6–8 待后续。**
 
 **核心问题**：
 
@@ -793,7 +793,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
 - **历史旧版本懒注入**：revision 时若父 HTML 无标记，先按顶层 `<section>` / `<main>` / `<body>` 确定性补标记；结构不明确则回退 full，成功时记录 `marker_adapter=lazy_injection`。
 - **纯删除确定性处理**：只有 remove、没有 add/update 的 revision 不再回退 full，而是确定性删除对应标记块并校验 HTML；结果记录 `deterministic_removal=true`。
 - **命名统一**：`OutlineResponse` 新增 `generation_mode`，保留 `outline_mode` 兼容别名；前端优先读取 `generation_mode`。
-- **验证**：`pytest tests/unit` 365 passed；`tests/unit/test_artifact_patching.py` 21 passed；`ruff` 通过；`tsc --noEmit` 通过。新增 3 条 revision 集成用例，但本机 Docker/PostgreSQL 不可用，集成测试 9 skipped；迁移 up/down 未执行。
+- **验证（2026-12-13）**：`pytest tests/unit` 365 passed；`tests/unit/test_artifact_patching.py` 21 passed；`ruff` 通过；`tsc --noEmit` 通过。在独立库 `atoms_test_phase18_risk` 完成 `upgrade → downgrade m3h4c5d6e7f8 → upgrade`，最终 head `n4i5d6e7f8g9`；Phase 18 相关集成测试 47 passed（含新增 3 条 revision 用例）。测试库已删除，未触碰开发库。
 
 **依赖关系**：Phase 2（迭代链路与版本保存）、Phase 3（手动编辑入口）、Phase 4（真实模型按上下文改稿）；可复用 Phase 11 的 BM25 检索。不依赖 Phase 5/6/8/9，因此可前置于 Phase 5。
 
