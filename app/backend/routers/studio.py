@@ -24,6 +24,7 @@ from core.exceptions import (
     ValidationError,
 )
 from dependencies.auth import get_current_user, get_stream_user
+from dependencies.tools import scope_user_tool_settings
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
 from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, StudioIteration, dumps_json, loads_json
@@ -1094,7 +1095,11 @@ async def list_agent_handoffs(
     )
 
 
-@router.get("/tools", response_model=ToolsResponse)
+@router.get(
+    "/tools",
+    response_model=ToolsResponse,
+    dependencies=[Depends(scope_user_tool_settings)],
+)
 async def list_tools(
     _current_user: UserResponse = Depends(get_current_user),
 ) -> ToolsResponse:
@@ -1113,6 +1118,7 @@ async def list_tools(
 @router.post(
     "/projects/{project_id}/tools/{tool_name}/run",
     response_model=ToolRunResponse,
+    dependencies=[Depends(scope_user_tool_settings)],
 )
 async def run_tool(
     project_id: int,

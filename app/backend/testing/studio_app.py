@@ -22,7 +22,8 @@ from models.studio_iteration_steps import StudioIterationStep
 from models.studio_iterations import StudioIteration
 from models.task_queue import TaskQueueItem
 from models.user_ai_config import UserAIConfig
-from routers import studio, user_ai, user_usage
+from models.user_tool_setting import UserToolSetting
+from routers import studio, user_ai, user_tools, user_usage
 from services import studio_output
 from services.execution import ExecutionService
 
@@ -124,6 +125,7 @@ TABLES = [
     User.__table__,
     BuildEvent.__table__,
     UserAIConfig.__table__,
+    UserToolSetting.__table__,
     AiUsageRecord.__table__,
     AgentHandoff.__table__,
     ProjectContext.__table__,
@@ -176,6 +178,7 @@ configure_app_middlewares(app)
 app.dependency_overrides[get_db] = database
 app.include_router(studio.router)
 app.include_router(user_ai.router)
+app.include_router(user_tools.router)
 app.include_router(user_usage.router)
 register_exception_handlers(app)
 
@@ -188,7 +191,7 @@ async def reset():
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 

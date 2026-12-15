@@ -16,7 +16,7 @@
 | 3 | 代码编辑器 | 前端嵌入 Monaco/CodeMirror，允许直接编辑 artifact 源码，保存后重跑预览。支持文件树、编辑会话、Diff 对比。 | 8 | 1-2 周 | Phase 1 | ✅ 已完成 |
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
 | 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 已完成（仅本地验证；真实模型端到端未验证） |
-| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期 + function-calling 只读闭环已完成） |
+| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期 + function-calling 只读闭环 + 用户级开关已完成） |
 | 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期 |
 | 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过） |
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
@@ -540,7 +540,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 开关等价：关闭时 runner 不存在，不构造 schema、不发 `tools`、不改提示词，请求参数与旧版逐字一致；工具循环独立于 `APP_MULTI_AGENT_ENABLED`。
   - checkpoint：成功步骤只追加 `tool_calls{rounds,calls,tools,errors,stop_reason}` 摘要，不存工具结果正文。
   - 测试：单测与接口集成均通过（受控模型替身，零真实 AI）；未新增迁移，`alembic heads` 仍为 `o5j6e7f8g9h0`；详见 [实施记录](实施记录/2026-W51.md)。
-  - 后续增量：MCP 客户端与连接器适配器、前端工具选择器与写工具确认卡、按租户的工具级开关与预算。
+  - 后续增量：MCP 客户端与连接器适配器、写工具确认卡。
+- **实现结果（第四块：用户级工具开关与前端选择器）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 新增 `user_tool_settings` 表（唯一约束 `(user_id, tool_key)`）与迁移 `p6k7l8m9n0a`（接在 `o5j6e7f8g9h0` 之后，heads 唯一）；默认继承部署级配置，只存「显式关闭」的覆盖记录，打开即删除记录恢复默认。
+  - 新增 `GET/PUT /api/v1/user/tools`：按登录用户隔离，只列只读内置工具；未知工具 404 `TOOL_NOT_FOUND`、写工具 403 `TOOL_PERMISSION_DENIED`、非内置来源 503 `TOOL_SOURCE_UNAVAILABLE`、部署级禁用不可单侧打开（404 `TOOL_DISABLED`）。
+  - 执行与暴露：`tool_executor` 增加请求级用户禁用集合，`is_tool_available`/`list_available_tools`/`execute_tool` 按「部署级 ∪ 用户级」判断；`agent_tool_calling` 的 schema 暴露与 `_allowed` 在生成前按用户收敛，关闭全部工具时退回无工具单次往返；`GET /tools` 与手动执行接口同样生效。
+  - 设置页新增工具选择器：展示工具名、只读分类、项目级标记与启用状态，保存后回写刷新；`APP_TOOL_FRAMEWORK_ENABLED` 关闭时不渲染。
+  - 测试：单测覆盖默认继承与覆盖写入/删除、未知/写类/部署级禁用拒绝、请求内绑定复位；接口集成覆盖租户隔离、保存后 function-calling 暴露集合收敛、框架关闭等价；前端 vitest 覆盖显示、保存、隐藏与失败提示。
+  - 后续增量：MCP 客户端与连接器适配器、写工具确认卡与按工具级预算。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

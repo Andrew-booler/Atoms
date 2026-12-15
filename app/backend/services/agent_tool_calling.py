@@ -17,14 +17,14 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import error_codes
 from core.exceptions import AppError, sanitize_details
 from schemas.aihub import ChatMessage, ToolCall
-from services import tool_executor, tool_registry
+from services import tool_executor, tool_registry, user_tool_settings
 from services.project_context import estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -93,13 +93,19 @@ def _parameters(spec: tool_registry.ToolSpec) -> Dict[str, Any]:
     }
 
 
-def exposed_tools() -> List[tool_registry.ToolSpec]:
-    """当前请求可暴露给模型的工具：开关打开、只读、内置、未禁用且权限满足。"""
+def exposed_tools(extra_disabled: FrozenSet[str] = frozenset()) -> List[tool_registry.ToolSpec]:
+    """当前请求可暴露给模型的工具：开关打开、只读、内置、未禁用且权限满足。
+
+    禁用判断取部署级、请求级与 ``extra_disabled``（用户级）的并集：
+    用户关闭的工具既不暴露也不执行。
+    """
     if not tool_executor.is_tool_framework_enabled():
         return []
     permissions = tool_executor.permissions_for_user(None)
     specs: List[tool_registry.ToolSpec] = []
     for spec in tool_executor.list_available_tools():
+        if spec.name in extra_disabled:
+            continue
         if spec.operation != tool_registry.TOOL_OPERATION_READ:
             continue
         if spec.source != tool_registry.TOOL_SOURCE_BUILTIN:
@@ -112,7 +118,7 @@ def exposed_tools() -> List[tool_registry.ToolSpec]:
     return specs
 
 
-def tool_definitions() -> List[Dict[str, Any]]:
+def tool_definitions(extra_disabled: FrozenSet[str] = frozenset()) -> List[Dict[str, Any]]:
     """provider 可识别的 function-calling schema 列表。"""
     return [
         {
@@ -123,7 +129,7 @@ def tool_definitions() -> List[Dict[str, Any]]:
                 "parameters": _parameters(spec),
             },
         }
-        for spec in exposed_tools()
+        for spec in exposed_tools(extra_disabled)
     ]
 
 
@@ -182,6 +188,7 @@ class ToolLoopRunner:
         rounds: Optional[int] = None,
         tokens: Optional[int] = None,
         result_tokens: Optional[int] = None,
+        disabled: Optional[FrozenSet[str]] = None,
     ):
         self.db = db
         self.user_id = user_id
@@ -190,11 +197,28 @@ class ToolLoopRunner:
         self.max_rounds = rounds or max_rounds()
         self.token_budget = tokens or token_budget()
         self.result_tokens = result_tokens or result_token_budget()
-        self._tools = tool_definitions()
-        self._allowed = {spec.name for spec in exposed_tools()}
+        #: 用户级禁用工具：未知时在 ``_prepare`` 里按用户加载，避免调用方重复查询。
+        self._disabled: FrozenSet[str] = frozenset(disabled or ())
+        self._prepared = disabled is not None
+        self._tools = tool_definitions(self._disabled)
+        self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
         self._calls: List[_CallRecord] = []
         self._rounds = 0
         self._stop_reason: Optional[str] = None
+
+    async def _prepare(self) -> None:
+        """首次执行前加载用户级开关；无会话的纯 schema 单测视为无覆盖。"""
+        if self._prepared:
+            return
+        self._prepared = True
+        if self.db is None:
+            return
+        disabled = await user_tool_settings.load_disabled(self.db, self.user_id)
+        if not disabled:
+            return
+        self._disabled = frozenset(disabled)
+        self._tools = tool_definitions(self._disabled)
+        self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
 
     @property
     def active(self) -> bool:
@@ -221,7 +245,7 @@ class ToolLoopRunner:
         spec = tool_registry.get_tool(name)
         if spec is None:
             return error_codes.TOOL_NOT_FOUND
-        if name in tool_executor.disabled_tools():
+        if name in tool_executor.effective_disabled_tools() or name in self._disabled:
             return error_codes.TOOL_DISABLED
         if spec.operation != tool_registry.TOOL_OPERATION_READ:
             return error_codes.TOOL_CONFIRMATION_REQUIRED
@@ -291,7 +315,11 @@ class ToolLoopRunner:
         返回 ``ToolTurn``。轮数用尽后再问一次且不提供工具，强制模型给出结论；
         仍未产出正文则按明确错误返回，避免静默空响应。
         """
+        await self._prepare()
         working: List[ChatMessage] = list(messages)
+        if not self._tools:
+            # 用户关闭了全部工具：按无工具链路单次往返，请求参数与旧版一致。
+            return (await complete(working, None)).content
         spent = 0
         while True:
             allow_tools = self._rounds < self.max_rounds

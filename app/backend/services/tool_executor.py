@@ -14,6 +14,7 @@
 - 所有失败都转成统一 ``AppError``（TOOL_* 错误码），不透出内部堆栈。
 """
 import asyncio
+import contextvars
 import logging
 import os
 import time
@@ -51,9 +52,33 @@ def is_tool_framework_enabled() -> bool:
 
 
 def disabled_tools() -> FrozenSet[str]:
-    """读取禁用名单；空值与未配置都视为全部启用。"""
+    """读取部署级禁用名单；空值与未配置都视为全部启用。"""
     raw = os.environ.get(TOOL_DISABLED_FLAG, "")
     return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
+#: 请求内绑定的用户级禁用工具；未绑定为空集，行为与部署级配置完全一致。
+_USER_DISABLED: contextvars.ContextVar[FrozenSet[str]] = contextvars.ContextVar(
+    "user_disabled_tools", default=frozenset()
+)
+
+
+def set_user_disabled_tools(disabled: FrozenSet[str]):
+    """绑定当前请求的用户级禁用集合，返回 token 供 finally 复位。"""
+    return _USER_DISABLED.set(frozenset(disabled))
+
+
+def reset_user_disabled_tools(token) -> None:
+    _USER_DISABLED.reset(token)
+
+
+def user_disabled_tools() -> FrozenSet[str]:
+    return _USER_DISABLED.get()
+
+
+def effective_disabled_tools() -> FrozenSet[str]:
+    """部署级与用户级禁用的并集：两者都不能被单侧放开。"""
+    return disabled_tools() | user_disabled_tools()
 
 
 def max_concurrency() -> int:
@@ -72,8 +97,8 @@ def permissions_for_user(_user: Any) -> FrozenSet[str]:
 
 
 def is_tool_available(spec: tool_registry.ToolSpec) -> bool:
-    """当前部署能否真正执行该工具；禁用或尚未接入来源都视为不可用。"""
-    if spec.name in disabled_tools():
+    """当前部署与当前用户能否真正执行该工具；禁用或来源未接入都视为不可用。"""
+    if spec.name in effective_disabled_tools():
         return False
     return spec.source == tool_registry.TOOL_SOURCE_BUILTIN
 
@@ -82,7 +107,7 @@ def list_available_tools() -> list[tool_registry.ToolSpec]:
     """列出未禁用工具；MCP/连接器仅用于展示（available=False），不参与执行。"""
     if not is_tool_framework_enabled():
         return []
-    blocked = disabled_tools()
+    blocked = effective_disabled_tools()
     return [spec for spec in tool_registry.list_tools() if spec.name not in blocked]
 
 
@@ -142,7 +167,7 @@ async def execute_tool(
     if spec is None:
         raise NotFoundError(error_codes.TOOL_NOT_FOUND)
 
-    if name in disabled_tools():
+    if name in effective_disabled_tools():
         raise NotFoundError(error_codes.TOOL_DISABLED)
 
     if spec.source != tool_registry.TOOL_SOURCE_BUILTIN:

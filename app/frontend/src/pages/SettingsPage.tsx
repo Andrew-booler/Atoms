@@ -2,6 +2,7 @@ import { ArrowLeft } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { AiConfigPanel } from '@/components/settings/AiConfigPanel';
 import { AiUsagePanel } from '@/components/settings/AiUsagePanel';
+import { ToolTogglePanel } from '@/components/settings/ToolTogglePanel';
 
 export default function SettingsPage() {
   const navigate = useNavigate();
@@ -39,6 +40,10 @@ export default function SettingsPage() {
           <p className="mt-4 text-[12px] leading-[1.6] text-ink-faint">
             密钥在服务端加密保存，界面只展示掩码；未添加 API Key 时只能查看已有项目，无法生成。
           </p>
+
+          <div className="mt-10">
+            <ToolTogglePanel />
+          </div>
 
           <div className="mt-10">
             <AiUsagePanel />
