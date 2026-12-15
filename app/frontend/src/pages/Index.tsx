@@ -10,7 +10,7 @@ import { RequirementComposer } from '@/components/studio/RequirementComposer';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, studioApi, type BuildResponse, type GenerationMode, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeError, studioApi, type BuildResponse, type GenerationMode, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
@@ -30,6 +30,7 @@ export default function StudioPage() {
   const [changeIntent, setChangeIntent] = useState<'auto' | 'feature' | 'revision'>('auto');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [profile, setProfile] = useState('');
+  const [multiAgent, setMultiAgent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stageLabel, setStageLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +67,7 @@ export default function StudioPage() {
         const response = await studioApi.models();
         setModels(response.profiles);
         setProfile(response.profiles[0]?.key ?? response.default_profile);
+        setMultiAgent(response.multi_agent_enabled === true);
       } finally { setStageLabel(''); }
     });
   }, [operation]);
@@ -134,6 +136,19 @@ export default function StudioPage() {
           }
           setMessages(previous => [...previous.filter(item => item.id !== savedMessage!.id), savedMessage!]);
           setRequirement('');
+        }
+        // 多 Agent 开关打开时先走问题卡澄清；无追问或开关关闭时保持原单 Agent 流程。
+        if (multiAgent) {
+          const asked = await studioApi.askQuestions(project.id, text, selectedProfile);
+          if (asked.questions.length > 0 && asked.message) {
+            const questionMessage = asked.message;
+            setMessages(previous => [
+              ...previous.filter(item => item.id !== questionMessage.id),
+              questionMessage,
+            ]);
+            setRequirement('');
+            return;
+          }
         }
         const buildId = await terminal.begin(project.id);
         terminal.watch(project.id, buildId);
@@ -227,6 +242,33 @@ export default function StudioPage() {
         setPreviewUrl(built.preview_url ?? null);
         setMobileTab('preview');
       } finally { setBuilding(false); setRunningPlan(null); setStageLabel(''); }
+    });
+  };
+
+  const answerQuestions = (message: StudioMessage, answers: Record<string, string>) => {
+    if (operation.busy || !activeProject) return;
+    const projectId = activeProject.id;
+    const selectedProfile = profile;
+    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    let answered: QuestionAnswerResponse | null = null;
+    void operation.run(async () => {
+      setStageLabel('正在整理补充信息并重新生成计划…');
+      try {
+        if (!answered) {
+          answered = await studioApi.answerQuestion(
+            projectId,
+            message.id,
+            Object.entries(answers).map(([id, answer]) => ({ id, answer }))
+          );
+        }
+        const buildId = await terminal.begin(projectId);
+        terminal.watch(projectId, buildId);
+        await studioApi.plan(projectId, answered.requirement, selectedProfile, buildId, {
+          base_version_id: baseVersion?.id,
+          change_kind: changeIntent === 'auto' ? undefined : changeIntent,
+        });
+        applyDetail(await studioApi.getProject(projectId));
+      } finally { setStageLabel(''); }
     });
   };
 
@@ -357,7 +399,7 @@ export default function StudioPage() {
               )}
             </div>
           ) : (
-            <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} />
+            <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} onAnswerQuestions={answerQuestions} />
           )}
           <BuildTerminal events={terminal.events} running={terminal.running} error={terminal.error} />
           {activeProject && activeVersion != null && (

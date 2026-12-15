@@ -442,7 +442,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
   - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
   - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
-  - 后续增量：交互卡片（Question / Plan / Version）、Reviewer 质检节点的交接记录、LangGraph 或 checkpoint 编排、按角色的真实 prompt 注入。
+  - 后续增量：计划卡与版本卡的交互细节统一（现有 `PlanCard` 与预览已具备基础能力）、Reviewer 质检节点的交接记录、LangGraph 或 checkpoint 编排、按角色的真实 prompt 注入。
+  - **实现结果（问题卡 Question Card，2026-12-15）**：
+    - 新增 `services/question_card.py`：问题与答案校验（最多 3 问、逐题必答、拒绝未知 id）、问答落库结构与需求拼装，全部纯函数。
+    - provider 新增 `questions(requirement)` 契约：Mock 固定追问 2 问，Real 走 `studio_ai.generate_questions` 新增提示词；问题由计划阶段角色生成，`@mention` 校验与计划阶段一致。
+    - 新增 `POST /projects/{id}/questions` 与 `POST /projects/{id}/questions/{message_id}/answer`：开关关闭时不调用 provider、不写消息；追问写 `kind=question`，回答写 `kind=answer` 并把问题消息置 `answered=true`；重复回答 409、答案不全 422、越权 404。
+    - `GET /models` 新增 `multi_agent_enabled`；前端仅在该开关打开时先走问题卡，关闭时请求与渲染与旧版一致。
+    - 前端新增 `QuestionCard`，回答后自动把拼接后的需求交给既有计划接口继续；计划卡与版本卡沿用现有 `PlanCard` 与预览，不另起范式。
+    - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
   - **实现结果（@mention 直接指派与角色扩展，2026-12-15）**：
     - 角色注册表补齐 `product_manager` / `data_analyst` / `deep_researcher`，三者只声明可接管 `plan` 阶段；默认交接链 Team Leader → Architect → Engineer → Reviewer 不变。每个角色新增 `stages`（能力）与 `aliases`（@别名），启动期校验别名唯一、阶段合法。
     - `@mention` 解析为纯函数（`services/agent_roles.py`）：只识别 `@词元` 且排除邮箱形态；开关关闭时不解析，输入原样传给 provider。

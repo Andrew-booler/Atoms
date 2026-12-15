@@ -25,6 +25,7 @@ def _ai_enabled() -> bool:
 
 class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行时逻辑
     async def plan(self, requirement: str, **kwargs) -> dict: ...  # pragma: no cover
+    async def questions(self, requirement: str, **kwargs) -> dict: ...  # pragma: no cover
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict: ...  # pragma: no cover
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str: ...  # pragma: no cover
     async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict: ...  # pragma: no cover
@@ -43,6 +44,24 @@ class MockOutputProvider:
     async def plan(self, requirement: str, **kwargs) -> dict:
         self._record_call()
         return deepcopy(example_fixture(requirement)["plan"])
+
+    async def questions(self, requirement: str, **kwargs) -> dict:
+        """模拟澄清：固定两问，让问题卡闭环可在无真实模型时验收。"""
+        self._record_call()
+        return {
+            "questions": [
+                {
+                    "id": "audience",
+                    "prompt": "这个原型主要给谁使用？",
+                    "options": ["个人", "团队"],
+                },
+                {
+                    "id": "scope",
+                    "prompt": "首版必须包含哪些核心功能？",
+                    "options": [],
+                },
+            ]
+        }
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
         self._record_call()
@@ -130,6 +149,11 @@ class RealOutputProvider:
         if change_context:
             plan_kwargs["change_context"] = change_context
         return await studio_ai.generate_plan(requirement, **plan_kwargs)
+
+    async def questions(self, requirement: str, **kwargs) -> dict:
+        return await studio_ai.generate_questions(
+            requirement, profile=kwargs.get("profile")
+        )
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
         change_context = kwargs.get("change_context")

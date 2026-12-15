@@ -31,6 +31,8 @@ export interface ModelOption {
 export interface ModelsResponse {
   profiles: ModelOption[];
   default_profile: string;
+  /** 多 Agent 开关：打开时提交需求前先走问题卡澄清。 */
+  multi_agent_enabled?: boolean;
 }
 
 export interface ProjectSummary {
@@ -75,6 +77,9 @@ export interface MessageMeta {
   iteration_id?: number;
   generation_mode?: string;
   revision_note?: string | null;
+  /** 问题卡：待回答的问题与是否已补充。 */
+  questions?: AgentQuestion[];
+  answered?: boolean;
 }
 
 export interface StudioMessage {
@@ -153,6 +158,24 @@ export interface PlanResponse {
   message: StudioMessage;
   model: string;
   iteration_id?: number | null;
+}
+
+export interface AgentQuestion {
+  id: string;
+  prompt: string;
+  options: string[];
+}
+
+export interface QuestionAskResponse {
+  questions: AgentQuestion[];
+  message?: StudioMessage | null;
+  model?: string;
+}
+
+export interface QuestionAnswerResponse {
+  /** 已拼接补充信息的需求文本，可直接提交给既有计划接口。 */
+  requirement: string;
+  message: StudioMessage;
 }
 
 export interface OutlineResponse {
@@ -296,6 +319,29 @@ export const studioApi = {
       options: { timeout: 600_000 },
     });
     return res.data as PlanResponse;
+  },
+
+  /** Phase 5 问题卡：开关打开时由计划角色追问；关闭时后端直接返回空列表。 */
+  async askQuestions(projectId: number, requirement: string, profile?: string): Promise<QuestionAskResponse> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/questions`,
+      method: 'POST',
+      data: { requirement, profile },
+    });
+    return res.data as QuestionAskResponse;
+  },
+
+  async answerQuestion(
+    projectId: number,
+    messageId: number,
+    answers: { id: string; answer: string }[]
+  ): Promise<QuestionAnswerResponse> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/questions/${messageId}/answer`,
+      method: 'POST',
+      data: { answers },
+    });
+    return res.data as QuestionAnswerResponse;
   },
 
   async outline(

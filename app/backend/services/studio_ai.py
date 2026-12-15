@@ -388,6 +388,30 @@ async def generate_plan(
     return _normalize_plan(payload)
 
 
+async def generate_questions(
+    requirement: str,
+    *,
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """问题卡：让模型判断需求是否缺少必要信息，最多提出 3 个澄清问题。"""
+    user = f"""判断下面这条原型需求是否缺少必要信息。
+
+需求：{requirement}
+
+返回 JSON，字段：
+- questions: 数组，元素为 {{"id": 短英文标识, "prompt": 中文问题（≤60 字）, "options": 可选项数组（没有则空数组）}}
+
+要求：最多 3 个问题；只问真正影响实现且需求未说明的信息；信息足够时返回空数组。"""
+    return await _gentxt_json(
+        PROMPT_SYSTEM,
+        user,
+        stage="plan",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("plan"),
+        required=[],
+    )
+
+
 async def generate_outline(
     requirement: str,
     plan: Dict[str, Any],

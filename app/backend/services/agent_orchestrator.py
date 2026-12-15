@@ -16,11 +16,11 @@
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from core import error_codes
 from core.exceptions import AppError, ValidationError
-from services import agent_handoffs, agent_roles, change_context, generation_tools
+from services import agent_handoffs, agent_roles, change_context, generation_tools, question_card
 from services.agent_roles import AgentRole
 
 logger = logging.getLogger(__name__)
@@ -168,6 +168,25 @@ class AgentOrchestrator:
         if not self.enabled:
             return None
         return agent_roles.role_for_stage(stage)
+
+    async def questions(self, requirement: str, **kwargs: Any) -> List[Dict[str, Any]]:
+        """问题卡：由计划阶段角色向 provider 追问，开关关闭时零调用、零写入。
+
+        问题卡不属于生成阶段边界，因此不写 ``agent_handoffs``；角色解析与
+        ``@mention`` 校验与计划阶段一致（非法角色仍返回 422）。
+        """
+        if not self.enabled:
+            return []
+        provider_method = getattr(self.provider, "questions", None)
+        if provider_method is None:
+            return []
+        mentions = _parse_mentions_or_raise(requirement)
+        default_role = agent_roles.role_for_stage("plan")
+        role = next(
+            (item for item in mentions.roles if "plan" in item.stages), default_role
+        )
+        raw = await provider_method(requirement, agent_role=role.key, **kwargs)
+        return question_card.normalize_questions(raw)
 
     def _previous_role(self, stage: str) -> Optional[AgentRole]:
         index = PIPELINE_STAGES.index(stage)

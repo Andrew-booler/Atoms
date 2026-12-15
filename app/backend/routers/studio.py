@@ -33,6 +33,7 @@ from schemas.auth import UserResponse
 from schemas.studio import (
     AgentHandoffOut,
     AgentHandoffsResponse,
+    AgentQuestion,
     ArtifactRequest,
     BuildEventOut,
     BuildEventsResponse,
@@ -58,6 +59,10 @@ from schemas.studio import (
     ProjectCreate,
     ProjectDetail,
     ProjectSummary,
+    QuestionAnswerRequest,
+    QuestionAnswerResponse,
+    QuestionAskRequest,
+    QuestionAskResponse,
     RestoreRequest,
     TaskEnqueueRequest,
     TaskQueueListResponse,
@@ -81,6 +86,7 @@ from services import (
     feature_contract,
     generation_tools,
     project_context,
+    question_card,
     task_queue,
     tool_executor,
     user_ai_config,
@@ -897,6 +903,7 @@ async def list_models(
     return ModelsResponse(
         profiles=profiles,
         default_profile=profiles[0].key if profiles else "",
+        multi_agent_enabled=agent_orchestrator.is_multi_agent_enabled(),
     )
 
 
@@ -1415,6 +1422,130 @@ async def append_message(
     )
     await _commit(db)
     return _message_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/questions",
+    response_model=QuestionAskResponse,
+)
+async def ask_questions(
+    project_id: int,
+    data: QuestionAskRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> QuestionAskResponse:
+    """问题卡：多 Agent 开关打开时由计划角色先追问；关闭时零调用直接返回空。"""
+    await _load_project(db, project_id, current_user.id)
+    model = studio_ai.resolve_model(data.profile)
+    if not agent_orchestrator.is_multi_agent_enabled():
+        return QuestionAskResponse(questions=[], message=None, model=model)
+
+    async with user_ai_config.activate_user_provider(
+        db, current_user.id, _config_id(data.profile)
+    ) as provider:
+        orchestrator = _agent_runner(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            run_id=_run_id(None),
+            provider=studio_ai.get_provider(),
+        )
+        try:
+            questions = await orchestrator.questions(
+                data.requirement, profile=data.profile
+            )
+        except AppError:
+            raise
+        except AllProvidersFailedError as exc:
+            logger.error("Studio questions failed: 全部供应商失败")
+            raise ProviderError(
+                error_codes.AGENT_QUESTION_FAILED, details=_provider_details(exc)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - 结构非法与供应商异常统一归一化
+            logger.error("Studio questions failed: %s", type(exc).__name__)
+            raise ProviderError(error_codes.AGENT_QUESTION_FAILED) from exc
+        model = provider.model if provider is not None else model
+
+    if not questions:
+        return QuestionAskResponse(questions=[], message=None, model=model)
+
+    message = await _append_message(
+        db,
+        project_id=project_id,
+        user_id=current_user.id,
+        role="assistant",
+        kind="question",
+        content=question_card.question_text(questions),
+        meta={
+            "questions": questions,
+            "requirement": data.requirement,
+            "answered": False,
+            "model": model,
+        },
+    )
+    await _commit(db)
+    return QuestionAskResponse(
+        questions=[AgentQuestion(**item) for item in questions],
+        message=_message_out(message),
+        model=model,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/questions/{message_id}/answer",
+    response_model=QuestionAnswerResponse,
+)
+async def answer_question(
+    project_id: int,
+    message_id: int,
+    data: QuestionAnswerRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> QuestionAnswerResponse:
+    """回答问题卡：校验归属与答案完整性，把问答拼回需求供计划链路继续。"""
+    await _load_project(db, project_id, current_user.id)
+    row = await db.get(Studio_messages, message_id)
+    if (
+        row is None
+        or row.user_id != current_user.id
+        or row.project_id != project_id
+        or row.kind != "question"
+    ):
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    meta = _parse_meta(row.meta)
+    if meta.get("answered") is True:
+        raise ConflictError(error_codes.INTERNAL_STATE_CONFLICT)
+    try:
+        questions = question_card.normalize_questions(meta.get("questions"))
+        if not questions:
+            raise question_card.QuestionPayloadError("问题卡缺少问题")
+        answers = question_card.normalize_answers(
+            questions, [item.model_dump() for item in data.answers]
+        )
+    except question_card.QuestionPayloadError as exc:
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED, details={"reason": str(exc)}
+        ) from exc
+
+    requirement = question_card.compose_requirement(
+        str(meta.get("requirement") or ""), questions, answers
+    )
+    answer_pairs = question_card.serialize_answers(questions, answers)
+    message = await _append_message(
+        db,
+        project_id=project_id,
+        user_id=current_user.id,
+        role="user",
+        kind="answer",
+        content=requirement,
+        meta={"question_message_id": row.id, "answers": answer_pairs},
+    )
+    meta.update(answered=True, answers=answer_pairs)
+    row.meta = json.dumps(meta, ensure_ascii=False)
+    await _commit(db)
+    return QuestionAnswerResponse(
+        requirement=requirement, message=_message_out(message)
+    )
 
 
 @router.post("/projects/{project_id}/plan", response_model=PlanResponse)

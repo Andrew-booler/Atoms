@@ -2,6 +2,7 @@ import { AlertCircle, Check, FileCode2, Layers, RotateCcw } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import { PlanCard } from './PlanCard';
+import { QuestionCard } from './QuestionCard';
 import type { StudioMessage } from '@/lib/studio';
 
 interface ConversationStreamProps {
@@ -15,6 +16,7 @@ interface ConversationStreamProps {
   busy: boolean;
   error?: string | null;
   buildStage?: string | null;
+  onAnswerQuestions?: (message: StudioMessage, answers: Record<string, string>) => void;
 }
 
 function formatTime(raw?: string | null) {
@@ -34,6 +36,7 @@ export function ConversationStream({
   busy,
   error,
   buildStage,
+  onAnswerQuestions,
 }: ConversationStreamProps) {
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -52,6 +55,35 @@ export function ConversationStream({
                   <p className="whitespace-pre-wrap break-words">{message.content}</p>
                 </div>
               </div>
+            );
+          }
+
+          if (message.kind === 'question') {
+            const questions = message.meta.questions ?? [];
+            if (!questions.length) {
+              return (
+                <div key={message.id} className="rise-in">
+                  <p className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.7] text-ink-soft">
+                    {message.content}
+                  </p>
+                </div>
+              );
+            }
+            if (message.meta.answered) {
+              return (
+                <div key={message.id} className="flex items-center gap-2 py-0.5">
+                  <Check className="h-3 w-3 text-ok" strokeWidth={2.6} />
+                  <p className="mono text-[11.5px] text-ink-faint">已补充信息，正在继续生成计划</p>
+                </div>
+              );
+            }
+            return (
+              <QuestionCard
+                key={message.id}
+                questions={questions}
+                disabled={busy}
+                onSubmit={answers => onAnswerQuestions?.(message, answers)}
+              />
             );
           }
 

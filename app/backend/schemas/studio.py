@@ -19,6 +19,8 @@ class ModelOption(BaseModel):
 class ModelsResponse(BaseModel):
     profiles: List[ModelOption]
     default_profile: str
+    #: 多 Agent 开关状态：前端据此决定是否走问题卡澄清流程（默认关闭）。
+    multi_agent_enabled: bool = False
 
 
 class ProjectCreate(BaseModel):
@@ -117,6 +119,41 @@ class PlanResponse(BaseModel):
     model: str
     #: Phase 18：关联的变更单；旧接口未创建时为 None。
     iteration_id: Optional[int] = None
+
+
+class AgentQuestion(BaseModel):
+    """问题卡中的一个问题；options 为空表示自由文本作答。"""
+
+    id: str
+    prompt: str
+    options: List[str] = []
+
+
+class QuestionAskRequest(BaseModel):
+    requirement: str = Field(min_length=1)
+    profile: Optional[str] = None
+
+
+class QuestionAskResponse(BaseModel):
+    questions: List[AgentQuestion] = []
+    #: 未追问时为 None；追问时写入一条 kind=question 的助手消息。
+    message: Optional[MessageOut] = None
+    model: str = ""
+
+
+class QuestionAnswerItem(BaseModel):
+    id: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+
+
+class QuestionAnswerRequest(BaseModel):
+    answers: List[QuestionAnswerItem]
+
+
+class QuestionAnswerResponse(BaseModel):
+    #: 已拼接补充信息的需求文本，前端原样提交给既有计划接口。
+    requirement: str
+    message: MessageOut
 
 
 class OutlineRequest(BaseModel):
