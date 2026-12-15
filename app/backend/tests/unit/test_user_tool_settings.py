@@ -195,17 +195,19 @@ async def test_scope_skips_query_when_framework_off(monkeypatch):
     assert session._results == []
 
 
-def test_runner_respects_user_disabled_tools(monkeypatch):
+async def test_runner_respects_user_disabled_tools(monkeypatch):
     monkeypatch.setenv(FLAG, "true")
     monkeypatch.delenv(tool_executor.TOOL_DISABLED_FLAG, raising=False)
     _register("uts_read")
 
+    async def _store(_user_id: str) -> frozenset:
+        """单测替身：等价于该用户显式关闭了 uts_read。"""
+        return frozenset({"uts_read"})
+
     runner = agent_tool_calling.ToolLoopRunner(
-        None,  # type: ignore[arg-type]
-        user_id="u1",
-        project_id=7,
-        disabled=frozenset({"uts_read"}),
+        user_id="u1", project_id=7, settings_loader=_store
     )
+    await runner._prepare()
     assert "uts_read" not in {tool["function"]["name"] for tool in runner.tools}
     assert "uts_read" not in runner._allowed
     assert runner._rejection("uts_read") == error_codes.TOOL_DISABLED

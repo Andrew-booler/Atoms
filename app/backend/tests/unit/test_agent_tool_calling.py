@@ -56,10 +56,52 @@ def _cleanup_registry():
     _REGISTERED.clear()
 
 
+async def _no_disabled(_user_id: str) -> frozenset:
+    """单测替身：默认所有工具启用，等价于用户没有任何覆盖记录。"""
+    return frozenset()
+
+
 def _runner(**kwargs) -> agent_tool_calling.ToolLoopRunner:
     return agent_tool_calling.ToolLoopRunner(
-        None, user_id="u1", project_id=7, **kwargs  # type: ignore[arg-type]
+        user_id="u1", project_id=7, settings_loader=_no_disabled, **kwargs
     )
+
+
+async def test_runner_requires_session_or_loader(monkeypatch):
+    """生产路径（无 db）构造后执行必须报错，不能静默放行全部工具。"""
+    monkeypatch.setenv(FLAG, "true")
+    _register("tc_read")
+
+    runner = agent_tool_calling.ToolLoopRunner(user_id="u1", project_id=7)
+    with pytest.raises(RuntimeError):
+        await runner.run(
+            [ChatMessage(role="user", content="hi")],
+            lambda _messages, _tools: None,  # type: ignore[arg-type,return-value]
+        )
+
+
+async def test_runner_loads_user_disabled_via_loader(monkeypatch):
+    """settings_loader 返回的禁用集合在首次执行时生效：全部关闭即退回无工具往返。"""
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.delenv(tool_executor.TOOL_DISABLED_FLAG, raising=False)
+    _register("tc_read")
+
+    async def loader(_user_id: str) -> frozenset:
+        # 关闭当前全部可用工具（可能同时注册了真实内置工具）。
+        return frozenset(spec.name for spec in agent_tool_calling.exposed_tools())
+
+    runner = agent_tool_calling.ToolLoopRunner(
+        user_id="u1", project_id=7, settings_loader=loader
+    )
+    calls = []
+
+    async def complete(_messages, tools):
+        calls.append(tools)
+        return agent_tool_calling.ToolTurn(content="ok")
+
+    assert await runner.run([ChatMessage(role="user", content="hi")], complete) == "ok"
+    assert calls == [None]
+    assert "tc_read" not in runner._allowed
 
 
 def test_exposes_only_enabled_read_builtin_tools(monkeypatch):

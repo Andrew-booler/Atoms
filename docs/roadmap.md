@@ -547,6 +547,8 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 执行与暴露：`tool_executor` 增加请求级用户禁用集合，`is_tool_available`/`list_available_tools`/`execute_tool` 按「部署级 ∪ 用户级」判断；`agent_tool_calling` 的 schema 暴露与 `_allowed` 在生成前按用户收敛，关闭全部工具时退回无工具单次往返；`GET /tools` 与手动执行接口同样生效。
   - 设置页新增工具选择器：展示工具名、只读分类、项目级标记与启用状态，保存后回写刷新；`APP_TOOL_FRAMEWORK_ENABLED` 关闭时不渲染。
   - 测试：单测覆盖默认继承与覆盖写入/删除、未知/写类/部署级禁用拒绝、请求内绑定复位；接口集成覆盖租户隔离、保存后 function-calling 暴露集合收敛、框架关闭等价；前端 vitest 覆盖显示、保存、隐藏与失败提示。
+  - 迁移链路：`alembic/env.py` 补读 `app/.env` 与 `app/backend/.env`（只补缺失、不覆盖、不回显密钥），连接串按 `alembic.ini` → `ALEMBIC_DATABASE_URL` → `DATABASE_URL` 解析；新增 `scripts/db-migrate.ps1` 统一入口（读取 .env、校验 heads 唯一、执行 upgrade、输出掩码目标）；开发库已实际升级到 `p6k7l8m9n0a` 并核对表结构。
+  - 执行安全：`ToolLoopRunner` 生产路径必须提供 `db` 或 `settings_loader`，缺失时直接报错；单测注入 fake store，不再以 `None` 跳过用户开关加载。
   - 后续增量：MCP 客户端与连接器适配器、写工具确认卡与按工具级预算。
 
 ### Phase 7：安全扫描与质量门禁

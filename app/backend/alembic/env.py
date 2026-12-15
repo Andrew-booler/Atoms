@@ -4,13 +4,47 @@
 
 import asyncio
 import importlib
+import os
 import pkgutil
 import sys
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import create_async_engine
+
+
+def load_env_files() -> None:
+    """本地开发时补读 ``app/.env`` 与 ``app/backend/.env``。
+
+    只做补充：已存在的环境变量优先，绝不覆盖；密钥文件只读不入日志。
+    缺少 python-dotenv 时静默跳过，避免阻塞 CI 中的显式环境变量用法。
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # pragma: no cover - 依赖已固定，仅防御
+        return
+    backend_dir = Path(__file__).resolve().parent.parent
+    for candidate in (backend_dir / ".env", backend_dir.parent / ".env"):
+        if candidate.is_file():
+            load_dotenv(candidate, override=False)
+
+
+def resolve_database_url() -> str:
+    """按优先级解析连接串：alembic.ini → ALEMBIC_DATABASE_URL → DATABASE_URL。"""
+    configured = (config.get_main_option("sqlalchemy.url") or "").strip().strip('"').strip("'")
+    for candidate in (
+        configured,
+        os.environ.get("ALEMBIC_DATABASE_URL", "").strip(),
+        os.environ.get("DATABASE_URL", "").strip(),
+    ):
+        if candidate:
+            return candidate
+    raise RuntimeError(
+        "未找到数据库连接串：请在 app/.env 或 app/backend/.env 配置 DATABASE_URL，"
+        "或设置 ALEMBIC_DATABASE_URL 后重试。"
+    )
 
 
 def clear_backend_import_cache():
@@ -35,6 +69,8 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+load_env_files()
+
 target_metadata = Base.metadata
 
 
@@ -48,11 +84,9 @@ def alembic_include_object(object, name, type_, reflected, compare_to):
 
 
 async def run_migrations_online():
-    database_url = config.get_main_option("sqlalchemy.url")
-    if not database_url or database_url.strip() in ('""', "''"):
-        import os
-        database_url = os.environ.get("DATABASE_URL", "")
-    database_url = prepare_async_database_url(database_url)
+    # env.py 使用异步引擎：同步写法（postgresql://、postgresql+psycopg2://）会由
+    # prepare_async_database_url 统一换成 asyncpg，无需再装同步驱动。
+    database_url = prepare_async_database_url(resolve_database_url())
     connectable = create_async_engine(database_url, poolclass=pool.NullPool)
     async with connectable.connect() as connection:
         await connection.run_sync(

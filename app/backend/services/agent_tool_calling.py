@@ -176,11 +176,15 @@ def current_runner() -> Optional["ToolLoopRunner"]:
 
 
 class ToolLoopRunner:
-    """绑定一次生成请求的只读工具循环。``db`` 与归属由调用方保证。"""
+    """绑定一次生成请求的只读工具循环。
+
+    生产路径必须提供 ``db``（或用 ``settings_loader`` 注入等价读取器）：
+    用户级工具开关只在请求内加载一次，缺失时直接报错而不是静默放行全部工具。
+    """
 
     def __init__(
         self,
-        db: AsyncSession,
+        db: Optional[AsyncSession] = None,
         *,
         user_id: str,
         project_id: Optional[int],
@@ -189,6 +193,7 @@ class ToolLoopRunner:
         tokens: Optional[int] = None,
         result_tokens: Optional[int] = None,
         disabled: Optional[FrozenSet[str]] = None,
+        settings_loader: Optional[Callable[[str], Awaitable[FrozenSet[str]]]] = None,
     ):
         self.db = db
         self.user_id = user_id
@@ -197,9 +202,10 @@ class ToolLoopRunner:
         self.max_rounds = rounds or max_rounds()
         self.token_budget = tokens or token_budget()
         self.result_tokens = result_tokens or result_token_budget()
-        #: 用户级禁用工具：未知时在 ``_prepare`` 里按用户加载，避免调用方重复查询。
+        #: 用户级禁用工具：显式传入视为已解析，否则在 ``_prepare`` 里加载。
         self._disabled: FrozenSet[str] = frozenset(disabled or ())
         self._prepared = disabled is not None
+        self._settings_loader = settings_loader
         self._tools = tool_definitions(self._disabled)
         self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
         self._calls: List[_CallRecord] = []
@@ -207,15 +213,18 @@ class ToolLoopRunner:
         self._stop_reason: Optional[str] = None
 
     async def _prepare(self) -> None:
-        """首次执行前加载用户级开关；无会话的纯 schema 单测视为无覆盖。"""
+        """首次执行前加载用户级开关；缺少会话与读取器时报错，绝不静默放行。"""
         if self._prepared:
             return
+        if self._settings_loader is not None:
+            disabled = await self._settings_loader(self.user_id)
+        elif self.db is not None:
+            disabled = await user_tool_settings.load_disabled(self.db, self.user_id)
+        else:
+            raise RuntimeError(
+                "ToolLoopRunner 需要 db 或 settings_loader 才能加载用户级工具开关"
+            )
         self._prepared = True
-        if self.db is None:
-            return
-        disabled = await user_tool_settings.load_disabled(self.db, self.user_id)
-        if not disabled:
-            return
         self._disabled = frozenset(disabled)
         self._tools = tool_definitions(self._disabled)
         self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
