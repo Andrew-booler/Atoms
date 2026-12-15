@@ -63,6 +63,8 @@ ALIAS_HASH_LEN = 8
 _CONFLICT_HASH_LEN = 6
 
 MCP_ALLOW_UNSANDBOXED_FLAG = "APP_MCP_ALLOW_UNSANDBOXED"
+#: 写工具总开关：默认关闭，关闭时写工具完全不进入模型 schema。
+WRITE_TOOLS_FLAG = "APP_WRITE_TOOLS_ENABLED"
 MCP_MOUNT_ROOTS_FLAG = "APP_MCP_MOUNT_ROOTS"
 
 SANDBOX_DOCKER = "docker"
@@ -109,6 +111,8 @@ class MCPServerConfig:
     allowed_tools: Tuple[str, ...] = ()
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_result_chars: int = DEFAULT_MAX_RESULT_CHARS
+    #: 写工具白名单：只有同时出现在 ``allowed_tools`` 与 ``write_tools`` 的才是写工具。
+    write_tools: Tuple[str, ...] = ()
     sandbox_mode: str = SANDBOX_DOCKER
     image: str = ""
     network: str = "none"
@@ -184,6 +188,11 @@ def is_mcp_enabled() -> bool:
     return _env_enabled(MCP_ENABLED_FLAG, False)
 
 
+def is_write_tools_enabled() -> bool:
+    """写工具总开关：关闭时写工具不进入 schema、也不可被模型触发确认。"""
+    return _env_enabled(WRITE_TOOLS_FLAG, False)
+
+
 def parse_server_configs(raw: str) -> List[MCPServerConfig]:
     """解析部署级配置；单条非法只跳过该条，整体非法返回空列表。"""
     if not raw or not raw.strip():
@@ -237,6 +246,14 @@ def _parse_server(item: Any) -> Optional[MCPServerConfig]:
     ):
         logger.warning("MCP server %s 的 allowed_tools 必须是合法工具名数组，已跳过", name)
         return None
+    write = item.get("write_tools", [])
+    if not isinstance(write, list) or any(not isinstance(tool, str) or not _TOOL_NAME.match(tool) for tool in write):
+        logger.warning("MCP server %s 的 write_tools 必须是合法工具名数组，已跳过", name)
+        return None
+    dropped = [tool for tool in write if tool not in allowed]
+    if dropped:
+        logger.warning("MCP server %s 的 write_tools 未包含在 allowed_tools 中，已忽略：%s", name, dropped)
+    write_tools = tuple(dict.fromkeys(tool for tool in write if tool in allowed))
     timeout = item.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (0 < timeout <= MAX_TIMEOUT_SECONDS):
         logger.warning("MCP server %s 的 timeout_seconds 非法，已跳过", name)
@@ -259,6 +276,7 @@ def _parse_server(item: Any) -> Optional[MCPServerConfig]:
         allowed_tools=tuple(allowed),
         timeout_seconds=float(timeout),
         max_result_chars=max_chars,
+        write_tools=write_tools,
         **sandbox,
     )
 
@@ -469,6 +487,12 @@ def describe_tool(config: MCPServerConfig, remote: MCPRemoteTool) -> Optional[MC
         name=remote.name,
         description=_clean_text(remote.description),
         parameters=parameters,
+        # 只按部署级 write_tools 白名单判定读写，不信任 server 自报的 readOnlyHint。
+        operation=(
+            tool_registry.TOOL_OPERATION_WRITE
+            if remote.name in config.write_tools
+            else tool_registry.TOOL_OPERATION_READ
+        ),
     )
 
 
@@ -514,8 +538,13 @@ class MCPToolCatalog:
                 return tool
         return None
 
-    def definitions(self) -> List[Dict[str, Any]]:
-        return [tool.to_function_schema() for tool in self.tools]
+    def definitions(self, *, include_write: bool = True) -> List[Dict[str, Any]]:
+        """function schema；``include_write=False`` 时剔除写工具（默认关闭场景）。"""
+        return [
+            tool.to_function_schema()
+            for tool in self.tools
+            if include_write or tool.operation != tool_registry.TOOL_OPERATION_WRITE
+        ]
 
     def excluding(self, blocked: AbstractSet[str]) -> "MCPToolCatalog":
         """剔除被部署级或用户级禁用的别名；未命中时原样返回。"""

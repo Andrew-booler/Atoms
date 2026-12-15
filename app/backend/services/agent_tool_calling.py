@@ -28,7 +28,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core import error_codes
 from core.exceptions import AppError, sanitize_details
 from schemas.aihub import ChatMessage, ToolCall
-from services import mcp_client, tool_executor, tool_registry, user_tool_settings
+from services import (
+    mcp_client,
+    tool_executor,
+    tool_registry,
+    user_tool_settings,
+    write_tool_confirmations,
+)
 from services.project_context import estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -121,8 +127,14 @@ def exposed_tools(extra_disabled: FrozenSet[str] = frozenset()) -> List[tool_reg
 def tool_definitions(
     extra_disabled: FrozenSet[str] = frozenset(),
     mcp: Optional["mcp_client.MCPToolCatalog"] = None,
+    *,
+    allow_mcp_write: bool = False,
 ) -> List[Dict[str, Any]]:
-    """provider 可识别的 function-calling schema 列表（内置只读 + MCP 白名单）。"""
+    """provider 可识别的 function-calling schema 列表（内置只读 + MCP 白名单）。
+
+    写工具默认不进入 schema：只有 ``APP_WRITE_TOOLS_ENABLED`` 打开时才暴露
+    MCP 写工具，且暴露后也只走确认流程，不会被直接执行。
+    """
     definitions = [
         {
             "type": "function",
@@ -135,7 +147,7 @@ def tool_definitions(
         for spec in exposed_tools(extra_disabled)
     ]
     if mcp is not None:
-        definitions.extend(mcp.definitions())
+        definitions.extend(mcp.definitions(include_write=allow_mcp_write))
     return definitions
 
 
@@ -198,6 +210,8 @@ class ToolLoopRunner:
         result_tokens: Optional[int] = None,
         disabled: Optional[FrozenSet[str]] = None,
         settings_loader: Optional[Callable[[str], Awaitable[FrozenSet[str]]]] = None,
+        iteration_id: Optional[int] = None,
+        confirmations: Optional[Callable[[Any, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         mcp_loader: Optional[Callable[[], Awaitable[mcp_client.MCPToolCatalog]]] = None,
         mcp_factory: Optional[Callable[[mcp_client.MCPServerConfig], Any]] = None,
     ):
@@ -212,6 +226,10 @@ class ToolLoopRunner:
         self._disabled: FrozenSet[str] = frozenset(disabled or ())
         self._prepared = disabled is not None
         self._settings_loader = settings_loader
+        #: 写工具确认：默认写库，测试可注入替身；写工具永不直接执行。
+        self._iteration_id = iteration_id
+        self._confirmations = confirmations
+        self._pending: List[Dict[str, Any]] = []
         #: MCP 工具目录：默认在首次执行时按部署级配置加载，测试可注入 loader/factory。
         self._mcp_loader = mcp_loader or mcp_client.load_catalog
         self._mcp_factory = mcp_factory
@@ -255,10 +273,16 @@ class ToolLoopRunner:
         self._refresh_tools()
 
     def _refresh_tools(self) -> None:
-        """按当前内置工具与 MCP 目录重算 schema 与可执行集合。"""
-        self._tools = tool_definitions(self._disabled, self._mcp)
+        """按当前内置工具与 MCP 目录重算 schema 与可执行集合（写工具受总开关约束）。"""
+        allow_write = mcp_client.is_write_tools_enabled()
+        self._tools = tool_definitions(self._disabled, self._mcp, allow_mcp_write=allow_write)
         allowed = {spec.name for spec in exposed_tools(self._disabled)}
-        self._allowed = allowed | set(self._mcp.aliases)
+        mcp_aliases = {
+            tool.alias
+            for tool in self._mcp.tools
+            if allow_write or tool.operation != tool_registry.TOOL_OPERATION_WRITE
+        }
+        self._allowed = allowed | mcp_aliases
 
     async def aclose(self) -> None:
         """关闭本次请求持有的 MCP 连接；幂等，可在未加载 MCP 时调用。"""
@@ -282,19 +306,28 @@ class ToolLoopRunner:
         """checkpoint / 交接记录只存摘要，不存完整工具结果。"""
         if not self._calls and not self._stop_reason:
             return None
-        return {
+        summary = {
             "rounds": self._rounds,
             "calls": len(self._calls),
             "tools": sorted({record.tool for record in self._calls}),
             "errors": sorted({record.error for record in self._calls if record.error}),
             "stop_reason": self._stop_reason,
         }
+        if self._pending:
+            summary["pending_confirmations"] = [item.get("id") for item in self._pending]
+        return summary
 
     def _rejection(self, name: str) -> str:
         """模型点名了未暴露工具时给出精确错误码，绝不执行。"""
         if name in self._mcp_blocked:
             # MCP 工具存在但被部署级或用户级禁用：不暴露，也不执行。
             return error_codes.TOOL_DISABLED
+        mcp_tool = self._mcp.get(name)
+        if mcp_tool is not None:
+            if mcp_tool.operation == tool_registry.TOOL_OPERATION_WRITE and not mcp_client.is_write_tools_enabled():
+                # 写工具总开关关闭：工具存在但不可用，绝不执行。
+                return error_codes.TOOL_CONFIRMATION_REQUIRED
+            return error_codes.TOOL_PERMISSION_DENIED
         spec = tool_registry.get_tool(name)
         if spec is None:
             return error_codes.TOOL_NOT_FOUND
@@ -328,6 +361,8 @@ class ToolLoopRunner:
 
         mcp_tool = self._mcp.get(name)
         if mcp_tool is not None:
+            if mcp_tool.operation == tool_registry.TOOL_OPERATION_WRITE:
+                return await self._request_confirmation(mcp_tool, arguments)
             return await self._invoke_mcp(mcp_tool, arguments)
 
         try:
@@ -377,6 +412,40 @@ class ToolLoopRunner:
             "ok": True,
             "tool": tool.alias,
             "result": _clip(output, self.result_tokens),
+        }
+
+    async def _request_confirmation(self, tool: "mcp_client.MCPTool", arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """写工具绝不执行：只落一条待确认记录并结束本轮。"""
+        code = error_codes.TOOL_CONFIRMATION_REQUIRED
+        try:
+            if self._confirmations is not None:
+                payload = await self._confirmations(tool, arguments)
+            elif self.db is not None:
+                payload = await write_tool_confirmations.create_pending(
+                    self.db,
+                    user_id=self.user_id,
+                    tool=tool,
+                    arguments=arguments,
+                    project_id=self.project_id,
+                    iteration_id=self._iteration_id,
+                    run_id=self.run_id,
+                )
+            else:
+                raise RuntimeError("写工具确认需要 db 或 confirmations 注入")
+        except Exception:  # noqa: BLE001 - 建记录失败不得中断生成
+            logger.exception("创建写工具确认记录失败：%s", tool.alias)
+            self._calls.append(_CallRecord(tool.alias, False, error=code))
+            return _error_result(tool.alias, code, error_codes.ERROR_MESSAGES[code])
+
+        self._stop_reason = "pending_confirmation"
+        self._pending.append(payload)
+        self._calls.append(_CallRecord(tool.alias, True))
+        return {
+            "ok": False,
+            "tool": tool.alias,
+            "status": "pending_confirmation",
+            "confirmation_id": payload.get("id"),
+            "message": write_tool_confirmations.MESSAGE_PENDING,
         }
 
     async def run(
@@ -444,6 +513,10 @@ class ToolLoopRunner:
             )
             for call in turn.tool_calls:
                 payload = await self._invoke(call)
+                if payload.get("status") == "pending_confirmation":
+                    # 写工具只登记待确认，本轮立即停止，等待用户确认。
+                    self._stop_reason = "pending_confirmation"
+                    return turn.content or write_tool_confirmations.MESSAGE_PENDING
                 working.append(
                     ChatMessage(
                         role="tool",

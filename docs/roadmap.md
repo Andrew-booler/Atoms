@@ -575,6 +575,12 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - **安全边界（仍未覆盖）**：没有 egress allowlist——`--network none` 等于完全断网，需要访问外部 API 的场景本批不支持；挂载只靠根目录白名单，放行宿主目录需自行承担 Docker socket/敏感目录风险；生产建议 rootless Docker 或独立 VM，且保持 `APP_MCP_ENABLED` 默认关闭。
   - 测试：`tests/unit/test_mcp_sandbox.py` 12 条（配置校验、host 拒绝、挂载越界/socket、network 拒绝、参数硬化、资源限制、缺镜像、启动失败、Windows 路径大小写），全部替身，零真实 Docker；另做了一次真实 Docker 验证（Docker 29.10.1：`busybox:latest` 最小容器退出码 0、非 root、根文件系统只读、外网阻断、Windows bind mount 可读；`atoms-mcp-verify:1` 镜像内完成 `tools/list`/`tools/call` 一轮端到端）。详见 [实施记录](实施记录/2026-W51.md)）。
   - 后续增量：egress allowlist/代理、真实容器端到端验证、远程 transport、外部连接器适配器、写工具确认卡。
+- **实现结果（第八块：写工具门禁与确认记录，后端部分）**：
+  - `APP_WRITE_TOOLS_ENABLED` 默认关闭；MCP server 新增 `write_tools`，只有同时出现在 `allowed_tools` 与 `write_tools` 的才是写工具；开关关闭时写工具完全不进模型 schema，也不可执行。
+  - 模型请求写工具时**绝不执行**：只落 `tool_confirmations` pending 记录（参数加密 + 参数哈希 + 脱敏摘要 + 过期时间），本轮立即停止；同请求同别名同参数幂等。
+  - `approve` 才执行并落库结果，`reject` 只改状态；越权/不存在统一 404，过期/已决策/参数哈希不一致 409；执行失败记 `failed` 且只回固定错误码。
+  - 新增迁移 `q7l8m9n0a1b2`（已在本地 PostgreSQL 应用）；`tests/unit/test_write_tool_confirmations.py` 10 条全 mock 用例。
+  - 待做：前端确认卡、模型侧 pending 恢复、真实写操作端到端验证、多实例并发确认。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：
