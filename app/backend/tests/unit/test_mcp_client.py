@@ -1,21 +1,30 @@
-"""Phase 6 第五块：MCP 客户端适配器单元测试（零真实子进程、零网络）。
+"""Phase 6：MCP 客户端适配器单元测试（零真实子进程、零网络）。
 
 覆盖：开关关闭零连接、配置解析与非法项跳过、白名单过滤、schema 转换与畸形丢弃、
-描述清洗、失败/超时/崩溃隔离、不信任 readOnlyHint。
+描述清洗、失败/超时/崩溃隔离、不信任 readOnlyHint、provider 安全别名与 tools/call。
 """
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
 
 import pytest
 
+from core import error_codes
 from services import mcp_client
-from services.mcp_client import MCPRemoteTool, MCPServerConfig, StdioMCPClient
+from services.mcp_client import (
+    MCPCallError,
+    MCPRemoteTool,
+    MCPServerConfig,
+    MCPTool,
+    StdioMCPClient,
+)
 from services.tool_registry import TOOL_OPERATION_READ
 
 FLAG = mcp_client.MCP_ENABLED_FLAG
 SERVERS = mcp_client.MCP_SERVERS_FLAG
+ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _config(**kwargs) -> MCPServerConfig:
@@ -143,7 +152,7 @@ async def test_only_allowed_tools_become_function_schema(monkeypatch):
 
     defs = await mcp_client.list_mcp_tool_definitions(factory=_factory({"demo": client}))
 
-    assert [item["function"]["name"] for item in defs] == ["mcp:demo:search"]
+    assert [item["function"]["name"] for item in defs] == ["mcp__demo__search"]
     function = defs[0]["function"]
     parameters = function["parameters"]
     assert parameters["type"] == "object"
@@ -226,7 +235,7 @@ async def test_server_failure_is_isolated_and_logged(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         defs = await mcp_client.list_mcp_tool_definitions(factory=factory)
 
-    assert [item["function"]["name"] for item in defs] == ["mcp:healthy:search"]
+    assert [item["function"]["name"] for item in defs] == ["mcp__healthy__search"]
     assert "broken" in caplog.text
 
 
@@ -308,3 +317,226 @@ async def test_collect_tools_tolerates_empty_listing():
         factory=_factory({"demo": _FakeClient(), "empty": _FakeClient()}),
     )
     assert tools == []
+
+
+class _TextItem:
+    type = "text"
+
+    def __init__(self, text: str):
+        self.text = text
+
+
+class _ImageItem:
+    type = "image"
+
+
+class _CallResult:
+    def __init__(self, content=None, *, is_error: bool = False):
+        self.content = list(content or [])
+        self.is_error = is_error
+
+
+class _CallClient:
+    """假 transport 层客户端：记录 tools/call 入参，返回可控结果或异常。"""
+
+    def __init__(self, *, result=None, error: Exception | None = None, delay: float = 0.0):
+        self.calls = []
+        self._result = result if result is not None else _CallResult([_TextItem("ok")])
+        self._error = error
+        self._delay = delay
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+def _connector_for(client):
+    @asynccontextmanager
+    async def _connector(_config):
+        yield client
+
+    return _connector
+
+
+def _tool(server: str = "demo", name: str = "search", **kwargs) -> MCPTool:
+    return MCPTool(
+        server=server,
+        name=name,
+        description="检索资料",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        **kwargs,
+    )
+
+
+def test_provider_alias_is_safe_and_stable():
+    assert mcp_client.provider_alias("demo", "search") == "mcp__demo__search"
+    # provider 不接受的字符统一替换为下划线。
+    assert mcp_client.provider_alias("demo", "a.b") == "mcp__demo__a_b"
+    assert mcp_client.provider_alias("demo", "a.b") == mcp_client.provider_alias("demo", "a.b")
+
+
+def test_provider_alias_truncates_long_names_deterministically():
+    alias = mcp_client.provider_alias("demo", "x" * 64)
+    assert ALIAS_PATTERN.match(alias)
+    assert len(alias) <= mcp_client.MAX_ALIAS_LEN
+    assert alias == mcp_client.provider_alias("demo", "x" * 64)
+    assert alias != mcp_client.provider_alias("demo", "y" * 64)
+
+
+def test_build_catalog_resolves_alias_conflicts_deterministically():
+    config = _config(allowed_tools=("a.b", "a_b"))
+    tools = [
+        mcp_client.MCPTool(
+            server="demo",
+            name=name,
+            description="",
+            parameters={"type": "object", "properties": {}, "required": []},
+        )
+        for name in ("a.b", "a_b")
+    ]
+
+    catalog = mcp_client.build_catalog(tools, [config])
+    aliases = [tool.alias for tool in catalog.tools]
+
+    assert len(aliases) == 2
+    assert len(set(aliases)) == 2
+    assert all(ALIAS_PATTERN.match(alias) for alias in aliases)
+    # 冲突时第二个别名带确定性哈希后缀，重建结果一致。
+    rebuilt = mcp_client.build_catalog(tools, [config])
+    assert [tool.alias for tool in rebuilt.tools] == aliases
+    assert catalog.get(aliases[1]) is not None
+
+
+def test_catalog_excluding_removes_blocked_aliases():
+    catalog = mcp_client.build_catalog([_tool()], [_config()])
+    alias = catalog.tools[0].alias
+
+    filtered = catalog.excluding({alias})
+
+    assert filtered.tools == ()
+    assert filtered.aliases == frozenset()
+    assert filtered.configs == {}
+    assert catalog.excluding(set()) is catalog
+
+
+async def test_call_tool_returns_text_and_truncates():
+    long_text = "y" * 500
+    client = _CallClient(result=_CallResult([_TextItem("第一段"), _ImageItem(), _TextItem(long_text)]))
+    stdio = StdioMCPClient(_config(max_result_chars=200), connector=_connector_for(client))
+
+    output = await stdio.call_tool("search", {"query": "x"})
+
+    assert client.calls == [("search", {"query": "x"})]
+    assert output["tool"] == "search"
+    assert output["truncated"] is True
+    assert len(output["text"]) <= 201
+    assert output["content_items"] == 2
+    assert output["text"].startswith("第一段")
+
+
+async def test_call_tool_maps_failures_to_fixed_codes():
+    cases = [
+        (_CallResult([_TextItem("x")], is_error=True), error_codes.TOOL_EXECUTION_FAILED),
+        (_CallResult([_ImageItem()]), error_codes.TOOL_EXECUTION_FAILED),
+    ]
+    for result, code in cases:
+        stdio = StdioMCPClient(_config(), connector=_connector_for(_CallClient(result=result)))
+        with pytest.raises(MCPCallError) as excinfo:
+            await stdio.call_tool("search", {"query": "x"})
+        assert excinfo.value.code == code
+        assert excinfo.value.message == error_codes.ERROR_MESSAGES[code]
+
+    # 超时与子进程/协议崩溃分别映射，且只回固定文案。
+    timeout_client = _CallClient(error=asyncio.TimeoutError())
+    stdio = StdioMCPClient(_config(), connector=_connector_for(timeout_client))
+    with pytest.raises(MCPCallError) as excinfo:
+        await stdio.call_tool("search", {"query": "x"})
+    assert excinfo.value.code == error_codes.TOOL_TIMEOUT
+
+    crash_client = _CallClient(error=RuntimeError("server 崩溃"))
+    stdio = StdioMCPClient(_config(), connector=_connector_for(crash_client))
+    with pytest.raises(MCPCallError) as excinfo:
+        await stdio.call_tool("search", {"query": "x"})
+    assert excinfo.value.code == error_codes.TOOL_SOURCE_UNAVAILABLE
+    assert "崩溃" not in excinfo.value.message
+
+    stdio = StdioMCPClient(_config(), connector=_connector_for(_CallClient()))
+    with pytest.raises(MCPCallError) as excinfo:
+        await stdio.call_tool("search", ["not", "a", "dict"])
+    assert excinfo.value.code == error_codes.TOOL_INPUT_INVALID
+
+
+async def test_call_tool_times_out_without_hanging():
+    client = _CallClient(delay=5)
+    stdio = StdioMCPClient(_config(timeout_seconds=0.05), connector=_connector_for(client))
+
+    with pytest.raises(MCPCallError) as excinfo:
+        await stdio.call_tool("search", {"query": "x"})
+
+    assert excinfo.value.code == error_codes.TOOL_TIMEOUT
+
+
+async def test_catalog_call_rejects_unknown_or_unconfigured_tools():
+    catalog = mcp_client.build_catalog([_tool()], [_config()])
+    alias = catalog.tools[0].alias
+
+    with pytest.raises(MCPCallError) as excinfo:
+        await catalog.call("mcp__demo__other", {"query": "x"})
+    assert excinfo.value.code == error_codes.TOOL_NOT_FOUND
+
+    orphan = mcp_client.MCPToolCatalog(tools=(_tool(alias=alias),), configs={})
+    with pytest.raises(MCPCallError) as excinfo:
+        await orphan.call(alias, {"query": "x"})
+    assert excinfo.value.code == error_codes.TOOL_SOURCE_UNAVAILABLE
+
+
+async def test_catalog_call_routes_arguments_through_factory():
+    client = _CallClient(result=_CallResult([_TextItem("命中")]))
+    catalog = mcp_client.build_catalog([_tool()], [_config()])
+    alias = catalog.tools[0].alias
+    built = []
+
+    def factory(config):
+        built.append(config.name)
+        return StdioMCPClient(config, connector=_connector_for(client))
+
+    output = await catalog.call(alias, {"query": "x"}, factory=factory)
+
+    assert built == ["demo"]
+    assert client.calls == [("search", {"query": "x"})]
+    assert output["text"] == "命中"
+
+
+async def test_load_catalog_builds_alias_catalog_and_respects_switch(monkeypatch):
+    client = _FakeClient(tools=[_remote("search")])
+    calls = []
+
+    def factory(config):
+        calls.append(config.name)
+        return client
+
+    # 开关关闭：不创建 client，也不返回任何工具。
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv(
+        SERVERS,
+        json.dumps([{"name": "demo", "command": "python", "allowed_tools": ["search"]}]),
+    )
+    assert (await mcp_client.load_catalog(factory=factory)).tools == ()
+    assert calls == []
+
+    monkeypatch.setenv(FLAG, "true")
+    catalog = await mcp_client.load_catalog(factory=factory)
+
+    assert calls == ["demo"]
+    assert [tool.alias for tool in catalog.tools] == ["mcp__demo__search"]
+    assert catalog.configs["demo"].command == "python"
+    assert catalog.definitions()[0]["function"]["name"] == "mcp__demo__search"

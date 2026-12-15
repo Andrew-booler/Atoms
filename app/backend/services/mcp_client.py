@@ -1,38 +1,45 @@
-"""Phase 6 第五块：MCP 客户端适配器（首期只读、仅 stdio）。
+"""Phase 6 MCP 客户端适配器（只读、仅 stdio）。
 
 约定：
 - ``APP_MCP_ENABLED`` 默认关闭；关闭时不启动子进程、不连接 server，也不导入官方 SDK。
 - MCP server 配置只来自部署级环境变量 ``APP_MCP_SERVERS``（JSON 数组），
   由部署方维护；不支持用户填写任意 URL 或命令。首期只支持 ``transport=stdio``。
-- 只暴露 ``allowed_tools`` 白名单内的工具，统一命名 ``mcp:<server>:<tool>``；
-  未列入白名单的工具不生成描述符，即未知/未授权一律不暴露。
-- server 返回的工具描述与 inputSchema 视为不可信数据：描述去除控制字符并截断，
-  schema 只保留 ``properties``/``required``，畸形 schema 直接丢弃该工具。
+- 只暴露 ``allowed_tools`` 白名单内的工具；内部键名 ``mcp:<server>:<tool>`` 含冒号，
+  不能直接当 provider 的 function name，因此再派生稳定别名 ``mcp__server__tool``
+  （冲突或超长时加确定性后缀），模型只能通过别名调用。
+- server 返回的工具描述、inputSchema 与调用结果都视为不可信数据：描述去除控制字符
+  并截断，schema 只保留 ``properties``/``required``，畸形 schema 直接丢弃该工具；
+  结果只取 text content，按 ``max_result_chars`` 截断，错误只映射为固定错误码。
 - 不信任 ``readOnlyHint``：MCP 工具统一按平台只读分类（``operation=read``），
   白名单是唯一暴露依据；该 hint 只记录，不参与任何放行判断。
-- 连接、初始化、``tools/list`` 失败与超时只记日志并跳过该 server，不影响主流程。
-- 本批止于 ``tools/list`` 与 function schema 转换；``tools/call`` 与 function-calling
-  接入在下一批，因此 MCP 工具当前不会出现在模型的工具定义里。
+- 连接、初始化、``tools/list``、``tools/call`` 失败与超时只记日志：
+  列工具时跳过该 server，调用时抛 ``MCPCallError``（固定错误码）由上层转错误结果。
+- 生产启用前需要为 MCP server 增加容器隔离与出站网络限制：当前由后端进程直接拉起
+  stdio 子进程，子进程与后端同权限。
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     AbstractSet,
     Any,
     Callable,
     Dict,
+    FrozenSet,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
     Tuple,
 )
 
+from core import error_codes
 from services import tool_registry
 
 logger = logging.getLogger(__name__)
@@ -49,8 +56,14 @@ MAX_MAX_RESULT_CHARS = 20000
 #: 描述来自外部 server，只保留截断后的纯文本，避免注入指令或撑爆提示词。
 MAX_DESCRIPTION_CHARS = 200
 
+#: provider function name 的通用约束：``[A-Za-z0-9_-]``，最长 64。
+MAX_ALIAS_LEN = 64
+ALIAS_HASH_LEN = 8
+_CONFLICT_HASH_LEN = 6
+
 _SERVER_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_ALIAS_INVALID = re.compile(r"[^A-Za-z0-9_-]")
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -95,6 +108,8 @@ class MCPTool:
     description: str
     parameters: Dict[str, Any]
     operation: str = tool_registry.TOOL_OPERATION_READ
+    #: provider 安全别名，由 ``build_catalog`` 分配；空串表示尚未分配。
+    alias: str = ""
 
     @property
     def key(self) -> str:
@@ -104,17 +119,29 @@ class MCPTool:
         return {
             "type": "function",
             "function": {
-                "name": self.key,
+                "name": self.alias or self.key,
                 "description": self.description,
                 "parameters": self.parameters,
             },
         }
 
 
+class MCPCallError(Exception):
+    """一次 MCP 工具调用的失败；只带固定错误码与用户可读文案，不透出内部细节。"""
+
+    def __init__(self, code: str):
+        message = error_codes.ERROR_MESSAGES.get(code, error_codes.ERROR_MESSAGES[error_codes.TOOL_EXECUTION_FAILED])
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class MCPClient(Protocol):
-    """MCP 客户端适配器；首期只需要列出工具。"""
+    """MCP 客户端适配器：列出白名单工具并执行调用。"""
 
     async def list_tools(self) -> Sequence[MCPRemoteTool]: ...
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]: ...
 
 
 def is_mcp_enabled() -> bool:
@@ -252,6 +279,101 @@ def describe_tool(config: MCPServerConfig, remote: MCPRemoteTool) -> Optional[MC
     )
 
 
+def provider_alias(server: str, name: str) -> str:
+    """把 ``mcp:<server>:<tool>`` 派生为 provider 安全别名 ``mcp__<server>__<tool>``。
+
+    非法字符统一替换为 ``_``；超过 64 字符时截断并附确定性哈希后缀，
+    保证同名输入永远得到同一个别名。
+    """
+    base = f"mcp__{_ALIAS_INVALID.sub('_', server)}__{_ALIAS_INVALID.sub('_', name)}"
+    if len(base) <= MAX_ALIAS_LEN:
+        return base
+    suffix = hashlib.sha256(f"{server}:{name}".encode("utf-8")).hexdigest()[:ALIAS_HASH_LEN]
+    return f"{base[: MAX_ALIAS_LEN - ALIAS_HASH_LEN - 1]}_{suffix}"
+
+
+def _conflict_alias(alias: str, key: str) -> str:
+    """别名撞车时加确定性后缀；仍超长则截断，结果仍在同一命名空间内。"""
+    suffix = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_CONFLICT_HASH_LEN]
+    truncated = alias[: MAX_ALIAS_LEN - _CONFLICT_HASH_LEN - 1]
+    return f"{truncated}_{suffix}"
+
+
+@dataclass(frozen=True)
+class MCPToolCatalog:
+    """一次请求内的 MCP 工具目录：别名 → 工具，按 server 保留调用配置。"""
+
+    tools: Tuple[MCPTool, ...] = ()
+    configs: Mapping[str, MCPServerConfig] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.tools)
+
+    @property
+    def aliases(self) -> FrozenSet[str]:
+        return frozenset(tool.alias for tool in self.tools)
+
+    def get(self, alias: str) -> Optional[MCPTool]:
+        for tool in self.tools:
+            if tool.alias == alias:
+                return tool
+        return None
+
+    def definitions(self) -> List[Dict[str, Any]]:
+        return [tool.to_function_schema() for tool in self.tools]
+
+    def excluding(self, blocked: AbstractSet[str]) -> "MCPToolCatalog":
+        """剔除被部署级或用户级禁用的别名；未命中时原样返回。"""
+        if not blocked:
+            return self
+        tools = tuple(tool for tool in self.tools if tool.alias not in blocked)
+        if len(tools) == len(self.tools):
+            return self
+        servers = {tool.server for tool in tools}
+        return MCPToolCatalog(
+            tools=tools,
+            configs={name: cfg for name, cfg in self.configs.items() if name in servers},
+        )
+
+    async def call(
+        self,
+        alias: str,
+        arguments: Dict[str, Any],
+        *,
+        factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None,
+    ) -> Dict[str, Any]:
+        """按别名调用一次工具；未授权/未知别名与配置缺失都转固定错误码。"""
+        tool = self.get(alias)
+        if tool is None:
+            raise MCPCallError(error_codes.TOOL_NOT_FOUND)
+        config = self.configs.get(tool.server)
+        if config is None:
+            raise MCPCallError(error_codes.TOOL_SOURCE_UNAVAILABLE)
+        build = factory or StdioMCPClient
+        return await build(config).call_tool(tool.name, arguments)
+
+
+def build_catalog(tools: Sequence[MCPTool], configs: Sequence[MCPServerConfig]) -> MCPToolCatalog:
+    """为工具分配稳定别名并绑定 server 配置；别名二次冲突的工具直接丢弃。"""
+    by_server = {config.name: config for config in configs}
+    used: Dict[str, str] = {}
+    entries: List[MCPTool] = []
+    for tool in tools:
+        alias = provider_alias(tool.server, tool.name)
+        if alias in used and used[alias] != tool.key:
+            alias = _conflict_alias(alias, tool.key)
+        if alias in used:
+            logger.warning("MCP 工具别名冲突且无法消解，已忽略：%s（%s）", tool.key, alias)
+            continue
+        used[alias] = tool.key
+        entries.append(replace(tool, alias=alias))
+    servers = {tool.server for tool in entries}
+    return MCPToolCatalog(
+        tools=tuple(entries),
+        configs={name: cfg for name, cfg in by_server.items() if name in servers},
+    )
+
+
 def _remote_tool(item: Any) -> Optional[MCPRemoteTool]:
     """把 SDK 返回对象转成内部描述；字段类型不符时丢弃该工具。"""
     name = getattr(item, "name", None)
@@ -285,7 +407,7 @@ def _default_connector(config: MCPServerConfig) -> Any:
 
 
 class StdioMCPClient:
-    """基于官方 SDK 的 stdio 客户端；只做 ``tools/list``。
+    """基于官方 SDK 的 stdio 客户端：``tools/list`` 与 ``tools/call``。
 
     ``connector`` 用于测试注入假 transport（返回异步上下文管理器），
     生产默认启动真实子进程。
@@ -306,6 +428,54 @@ class StdioMCPClient:
                 result = await client.list_tools(cache_mode="bypass")
         items = getattr(result, "tools", None) or []
         return [tool for tool in (_remote_tool(item) for item in items) if tool is not None]
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """执行一次只读工具调用；超时/崩溃/协议异常统一映射为固定错误码。"""
+        if not isinstance(arguments, dict):
+            raise MCPCallError(error_codes.TOOL_INPUT_INVALID)
+        if not isinstance(name, str) or not name.strip():
+            raise MCPCallError(error_codes.TOOL_NOT_FOUND)
+        try:
+            async with asyncio.timeout(self._config.timeout_seconds):
+                async with self._connector(self._config) as client:
+                    result = await client.call_tool(name, arguments)
+        except MCPCallError:
+            raise
+        except TimeoutError as exc:
+            logger.warning("MCP server %s 调用工具 %s 超时", self._config.name, name)
+            raise MCPCallError(error_codes.TOOL_TIMEOUT) from exc
+        except Exception as exc:  # noqa: BLE001 - 连接/协议/子进程崩溃统一按来源不可用
+            logger.warning("MCP server %s 调用工具 %s 失败", self._config.name, name, exc_info=True)
+            raise MCPCallError(error_codes.TOOL_SOURCE_UNAVAILABLE) from exc
+        return self._render_result(name, result)
+
+    def _render_result(self, name: str, result: Any) -> Dict[str, Any]:
+        """只取 text content；服务端报错与无文本结果都按执行失败处理。"""
+        if getattr(result, "is_error", False):
+            raise MCPCallError(error_codes.TOOL_EXECUTION_FAILED)
+        items = getattr(result, "content", None)
+        texts: List[str] = []
+        if isinstance(items, (list, tuple)):
+            for item in items:
+                if getattr(item, "type", None) != "text":
+                    continue
+                text = getattr(item, "text", None)
+                if isinstance(text, str):
+                    texts.append(text)
+        if not texts:
+            raise MCPCallError(error_codes.TOOL_EXECUTION_FAILED)
+        text = "\n".join(texts)
+        limit = self._config.max_result_chars
+        truncated = len(text) > limit
+        if truncated:
+            text = text[:limit] + "…"
+        return {
+            "server": self._config.name,
+            "tool": name,
+            "text": text,
+            "truncated": truncated,
+            "content_items": len(texts),
+        }
 
 
 async def collect_tools(
@@ -330,14 +500,19 @@ async def collect_tools(
     return tools
 
 
+async def load_catalog(*, factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None) -> MCPToolCatalog:
+    """加载当前部署的 MCP 工具目录；开关关闭或配置为空时不创建任何 client。"""
+    configs = server_configs()
+    if not configs:
+        return MCPToolCatalog()
+    return build_catalog(await collect_tools(configs, factory=factory), configs)
+
+
 async def list_mcp_tool_definitions(
     *, factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None
 ) -> List[Dict[str, Any]]:
-    """把启用 server 的白名单工具转成 provider function schema。
+    """把启用 server 的白名单工具转成 provider function schema（使用安全别名）。
 
     开关关闭或无有效配置时返回空列表，且不会创建任何 client。
     """
-    configs = server_configs()
-    if not configs:
-        return []
-    return [tool.to_function_schema() for tool in await collect_tools(configs, factory=factory)]
+    return (await load_catalog(factory=factory)).definitions()

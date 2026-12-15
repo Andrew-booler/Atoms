@@ -1,17 +1,21 @@
-"""Phase 6 第三块：Agent 只读工具 function-calling 最小闭环。
+"""Phase 6：Agent 只读工具 function-calling 最小闭环。
 
-本模块把已启用的只读内置工具暴露为 provider 可识别的 function schema，并在
-``APP_TOOL_FRAMEWORK_ENABLED`` 打开时接管模型调用：模型请求工具 → 校验 → 经既有
-``tool_executor`` 执行 → 结果脱敏并按预算裁剪 → 回注上下文 → 有限轮循环。
+本模块把已启用的只读内置工具与 MCP 白名单工具暴露为 provider 可识别的 function
+schema，并在 ``APP_TOOL_FRAMEWORK_ENABLED`` 打开时接管模型调用：模型请求工具 →
+校验 → 内置工具经 ``tool_executor`` 执行、MCP 工具经 ``mcp_client`` 执行 →
+结果脱敏并按预算裁剪 → 回注上下文 → 有限轮循环。
 
 安全与开关约定：
 - 开关关闭（默认）：不构造 runner、不向模型发送 ``tools``、提示词与旧版逐字一致。
-- 只读：写类工具、非内置来源、禁用工具一律不暴露；即便模型点名也只返回错误结果。
+- 只读：写类工具、非内置且非 MCP 的来源、禁用工具一律不暴露；即便模型点名也只返回错误结果。
+- MCP：只在 ``APP_MCP_ENABLED`` 与 ``allowed_tools`` 白名单同时满足时暴露，
+  模型只能通过 provider 安全别名（``mcp__<server>__<tool>``）调用。
 - 数据归属：项目级工具必须带 ``project_id``，工具实现内部按 ``user_id + project_id`` 查询。
 - 不泄露：错误只回传错误码与固定文案，结果复用 ``sanitize_details`` 脱敏并裁剪。
 - 上限：``APP_AGENT_TOOL_MAX_ROUNDS`` 限制工具轮数，``APP_AGENT_TOOL_TOKEN_BUDGET``
   限制累计 token；超限返回明确业务错误，不无限循环。
 """
+
 import contextvars
 import json
 import logging
@@ -24,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core import error_codes
 from core.exceptions import AppError, sanitize_details
 from schemas.aihub import ChatMessage, ToolCall
-from services import tool_executor, tool_registry, user_tool_settings
+from services import mcp_client, tool_executor, tool_registry, user_tool_settings
 from services.project_context import estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -73,11 +77,7 @@ def result_token_budget() -> int:
 def _strip_titles(value: Any) -> Any:
     """去掉 JSON Schema 里的 title 等展示字段，避免把内部模型类名暴露给模型。"""
     if isinstance(value, dict):
-        return {
-            key: _strip_titles(item)
-            for key, item in value.items()
-            if key not in ("title", "description")
-        }
+        return {key: _strip_titles(item) for key, item in value.items() if key not in ("title", "description")}
     if isinstance(value, list):
         return [_strip_titles(item) for item in value]
     return value
@@ -118,9 +118,12 @@ def exposed_tools(extra_disabled: FrozenSet[str] = frozenset()) -> List[tool_reg
     return specs
 
 
-def tool_definitions(extra_disabled: FrozenSet[str] = frozenset()) -> List[Dict[str, Any]]:
-    """provider 可识别的 function-calling schema 列表。"""
-    return [
+def tool_definitions(
+    extra_disabled: FrozenSet[str] = frozenset(),
+    mcp: Optional["mcp_client.MCPToolCatalog"] = None,
+) -> List[Dict[str, Any]]:
+    """provider 可识别的 function-calling schema 列表（内置只读 + MCP 白名单）。"""
+    definitions = [
         {
             "type": "function",
             "function": {
@@ -131,6 +134,9 @@ def tool_definitions(extra_disabled: FrozenSet[str] = frozenset()) -> List[Dict[
         }
         for spec in exposed_tools(extra_disabled)
     ]
+    if mcp is not None:
+        definitions.extend(mcp.definitions())
+    return definitions
 
 
 def _clip(value: Any, budget_tokens: int) -> Any:
@@ -158,9 +164,7 @@ class _CallRecord:
     error: Optional[str] = None
 
 
-_RUNNER: contextvars.ContextVar[Optional["ToolLoopRunner"]] = contextvars.ContextVar(
-    "agent_tool_runner", default=None
-)
+_RUNNER: contextvars.ContextVar[Optional["ToolLoopRunner"]] = contextvars.ContextVar("agent_tool_runner", default=None)
 
 
 def bind_runner(runner: Optional["ToolLoopRunner"]):
@@ -194,6 +198,8 @@ class ToolLoopRunner:
         result_tokens: Optional[int] = None,
         disabled: Optional[FrozenSet[str]] = None,
         settings_loader: Optional[Callable[[str], Awaitable[FrozenSet[str]]]] = None,
+        mcp_loader: Optional[Callable[[], Awaitable[mcp_client.MCPToolCatalog]]] = None,
+        mcp_factory: Optional[Callable[[mcp_client.MCPServerConfig], Any]] = None,
     ):
         self.db = db
         self.user_id = user_id
@@ -206,6 +212,12 @@ class ToolLoopRunner:
         self._disabled: FrozenSet[str] = frozenset(disabled or ())
         self._prepared = disabled is not None
         self._settings_loader = settings_loader
+        #: MCP 工具目录：默认在首次执行时按部署级配置加载，测试可注入 loader/factory。
+        self._mcp_loader = mcp_loader or mcp_client.load_catalog
+        self._mcp_factory = mcp_factory
+        self._mcp: mcp_client.MCPToolCatalog = mcp_client.MCPToolCatalog()
+        self._mcp_blocked: FrozenSet[str] = frozenset()
+        self._mcp_loaded = False
         self._tools = tool_definitions(self._disabled)
         self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
         self._calls: List[_CallRecord] = []
@@ -213,21 +225,40 @@ class ToolLoopRunner:
         self._stop_reason: Optional[str] = None
 
     async def _prepare(self) -> None:
-        """首次执行前加载用户级开关；缺少会话与读取器时报错，绝不静默放行。"""
-        if self._prepared:
+        """首次执行前加载用户级开关与 MCP 目录；缺少会话与读取器时报错，绝不静默放行。"""
+        if not self._prepared:
+            if self._settings_loader is not None:
+                disabled = await self._settings_loader(self.user_id)
+            elif self.db is not None:
+                disabled = await user_tool_settings.load_disabled(self.db, self.user_id)
+            else:
+                raise RuntimeError("ToolLoopRunner 需要 db 或 settings_loader 才能加载用户级工具开关")
+            self._prepared = True
+            self._disabled = frozenset(disabled)
+            self._refresh_tools()
+        if not self._mcp_loaded:
+            await self._load_mcp()
+
+    async def _load_mcp(self) -> None:
+        """加载 MCP 目录；失败只记日志并降级为空目录，不阻断生成。"""
+        self._mcp_loaded = True
+        if not tool_executor.is_tool_framework_enabled():
             return
-        if self._settings_loader is not None:
-            disabled = await self._settings_loader(self.user_id)
-        elif self.db is not None:
-            disabled = await user_tool_settings.load_disabled(self.db, self.user_id)
-        else:
-            raise RuntimeError(
-                "ToolLoopRunner 需要 db 或 settings_loader 才能加载用户级工具开关"
-            )
-        self._prepared = True
-        self._disabled = frozenset(disabled)
-        self._tools = tool_definitions(self._disabled)
-        self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
+        try:
+            catalog = await self._mcp_loader()
+        except Exception:  # noqa: BLE001 - MCP 目录不可用不得中断生成
+            logger.warning("MCP 工具目录加载失败，本次不暴露 MCP 工具", exc_info=True)
+            return
+        blocked = self._disabled | tool_executor.disabled_tools()
+        self._mcp_blocked = catalog.aliases - catalog.excluding(blocked).aliases
+        self._mcp = catalog.excluding(blocked)
+        self._refresh_tools()
+
+    def _refresh_tools(self) -> None:
+        """按当前内置工具与 MCP 目录重算 schema 与可执行集合。"""
+        self._tools = tool_definitions(self._disabled, self._mcp)
+        allowed = {spec.name for spec in exposed_tools(self._disabled)}
+        self._allowed = allowed | set(self._mcp.aliases)
 
     @property
     def active(self) -> bool:
@@ -251,6 +282,9 @@ class ToolLoopRunner:
 
     def _rejection(self, name: str) -> str:
         """模型点名了未暴露工具时给出精确错误码，绝不执行。"""
+        if name in self._mcp_blocked:
+            # MCP 工具存在但被部署级或用户级禁用：不暴露，也不执行。
+            return error_codes.TOOL_DISABLED
         spec = tool_registry.get_tool(name)
         if spec is None:
             return error_codes.TOOL_NOT_FOUND
@@ -282,6 +316,10 @@ class ToolLoopRunner:
                 error_codes.ERROR_MESSAGES[error_codes.TOOL_INPUT_INVALID],
             )
 
+        mcp_tool = self._mcp.get(name)
+        if mcp_tool is not None:
+            return await self._invoke_mcp(mcp_tool, arguments)
+
         try:
             result = await tool_executor.execute_tool(
                 name,
@@ -309,6 +347,26 @@ class ToolLoopRunner:
             "ok": True,
             "tool": name,
             "result": _clip(result.output, self.result_tokens),
+        }
+
+    async def _invoke_mcp(self, tool: "mcp_client.MCPTool", arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """按别名调用 MCP 工具；失败只回固定错误码，让模型自行纠错或换路。"""
+        try:
+            output = await self._mcp.call(tool.alias, arguments, factory=self._mcp_factory)
+        except mcp_client.MCPCallError as exc:
+            self._calls.append(_CallRecord(tool.alias, False, error=exc.code))
+            return _error_result(tool.alias, exc.code, exc.message)
+        except Exception:  # noqa: BLE001 - 外部 server 异常不得中断生成
+            logger.exception("MCP 工具调用失败：%s", tool.alias)
+            code = error_codes.TOOL_EXECUTION_FAILED
+            self._calls.append(_CallRecord(tool.alias, False, error=code))
+            return _error_result(tool.alias, code, error_codes.ERROR_MESSAGES[code])
+
+        self._calls.append(_CallRecord(tool.alias, True))
+        return {
+            "ok": True,
+            "tool": tool.alias,
+            "result": _clip(output, self.result_tokens),
         }
 
     async def run(

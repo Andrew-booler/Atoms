@@ -559,6 +559,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 本批不接入 function-calling：`list_mcp_tool_definitions()` 目前只被单测调用，模型工具定义仍只含内置只读工具。
   - 测试：`tests/unit/test_mcp_client.py` 12 条全 mock（开关关闭零连接、配置解析、白名单、schema、畸形丢弃、失败/超时隔离、hint 不生效）；另做一次真实 stdio 子进程端到端手工验证（未纳入自动测试）。
   - 后续增量：`tools/call`（超时与 `max_result_chars` 裁剪）、把 MCP 工具接入 `ToolLoopRunner`、远程 transport 与连接器适配器。
+- **实现结果（第六块：MCP tools/call 与 function-calling 接入）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 别名：内部键名 `mcp:<server>:<tool>` 含冒号，不能直接作为 provider function name；派生稳定别名 `mcp__<server>__<tool>`（非法字符替换为 `_`，超 64 字符截断并附 sha256 前 8 位，重名时再加 6 位确定性后缀，仍冲突则丢弃该工具）。模型只能通过别名调用，别名到 server/tool 的映射由 `MCPToolCatalog` 维护。
+  - `tools/call`：`StdioMCPClient.call_tool` 复用同一 stdio 连接器，整次调用受 `timeout_seconds` 约束；只接受对象参数、只取 text content，按 `max_result_chars` 截断并标记 `truncated`；`isError`、无文本结果、超时、子进程/协议崩溃分别映射为 `TOOL_EXECUTION_FAILED`/`TOOL_TIMEOUT`/`TOOL_SOURCE_UNAVAILABLE` 固定错误码，错误文案不透出内部细节。
+  - function-calling：`agent_tool_calling` 在内置只读工具之外追加 MCP 白名单工具；`ToolLoopRunner` 首次执行前加载目录并剔除部署级/用户级禁用别名，模型调用别名时经 `MCPToolCatalog.call` 执行，结果复用 `sanitize_details` 与既有 token 预算裁剪后回注，失败以错误结果回注让模型自纠。
+  - 开关等价：`APP_MCP_ENABLED` 或 `APP_TOOL_FRAMEWORK_ENABLED` 关闭时不加载目录、不创建 client、不暴露任何 MCP 工具；目录加载失败只记日志并降级为无 MCP 工具，不阻断生成；MCP 工具统一按只读处理，不开放写工具。
+  - 测试：`tests/unit/test_mcp_client.py` 22 条 + `tests/unit/test_agent_tool_calling.py` 新增 MCP 循环用例，全部使用替身（假 transport / 假 catalog），零真实子进程、零网络、零真实 AI。
+  - **生产启用前必须补齐**：MCP server 由后端进程直接拉起 stdio 子进程，与后端同权限、无沙箱隔离，且 server 的 stderr 直接进入后端日志；上线前需要容器隔离与出站网络限制。
+  - 后续增量：远程 transport、外部连接器适配器、写工具确认卡。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

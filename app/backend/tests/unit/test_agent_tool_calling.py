@@ -1,8 +1,10 @@
-"""Phase 6 第三块：Agent 只读工具 function-calling 单元测试（零真实 AI）。
+"""Phase 6：Agent 只读工具 function-calling 单元测试（零真实 AI、零真实 MCP 连接）。
 
 覆盖：schema 暴露、开关等价、权限/存在性校验、结果脱敏与裁剪、轮数与 token 预算、
-上下文回注与摘要。所有工具执行均由替身或轻量注册工具完成，不发网络请求。
+上下文回注与摘要、MCP 别名工具的暴露/调用/失败回注/禁用与零连接。
+所有工具执行均由替身或轻量注册工具完成，不发网络请求、不启动子进程。
 """
+
 import json
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from core import error_codes
 from core.exceptions import AppError
 from schemas.aihub import ChatMessage, ToolCall
-from services import agent_tool_calling, tool_executor, tool_registry
+from services import agent_tool_calling, mcp_client, tool_executor, tool_registry
 from services.tool_executor import PROJECT_READ, ToolExecution
 from services.tool_registry import ToolInput, ToolSpec, register_tool, unregister_tool
 
@@ -62,9 +64,7 @@ async def _no_disabled(_user_id: str) -> frozenset:
 
 
 def _runner(**kwargs) -> agent_tool_calling.ToolLoopRunner:
-    return agent_tool_calling.ToolLoopRunner(
-        user_id="u1", project_id=7, settings_loader=_no_disabled, **kwargs
-    )
+    return agent_tool_calling.ToolLoopRunner(user_id="u1", project_id=7, settings_loader=_no_disabled, **kwargs)
 
 
 async def test_runner_requires_session_or_loader(monkeypatch):
@@ -90,9 +90,7 @@ async def test_runner_loads_user_disabled_via_loader(monkeypatch):
         # 关闭当前全部可用工具（可能同时注册了真实内置工具）。
         return frozenset(spec.name for spec in agent_tool_calling.exposed_tools())
 
-    runner = agent_tool_calling.ToolLoopRunner(
-        user_id="u1", project_id=7, settings_loader=loader
-    )
+    runner = agent_tool_calling.ToolLoopRunner(user_id="u1", project_id=7, settings_loader=loader)
     calls = []
 
     async def complete(_messages, tools):
@@ -111,9 +109,7 @@ def test_exposes_only_enabled_read_builtin_tools(monkeypatch):
     _register("tc_write", operation=tool_registry.TOOL_OPERATION_WRITE)
     _register("tc_mcp", source=tool_registry.TOOL_SOURCE_MCP)
 
-    definitions = {
-        item["function"]["name"]: item for item in agent_tool_calling.tool_definitions()
-    }
+    definitions = {item["function"]["name"]: item for item in agent_tool_calling.tool_definitions()}
     assert "tc_read" in definitions
     assert "tc_write" not in definitions
     assert "tc_mcp" not in definitions
@@ -274,3 +270,181 @@ async def test_oversized_result_is_truncated(monkeypatch):
     assert payload["ok"] is True
     assert payload["result"]["truncated"] is True
     assert "x" * 2000 not in json.dumps(payload, ensure_ascii=False)
+
+
+# --- MCP 别名工具接入（全部替身，不启动子进程） ---------------------------------
+
+
+def _mcp_catalog(*, server: str = "demo", name: str = "search"):
+    config = mcp_client.MCPServerConfig(name=server, command="python", allowed_tools=(name,))
+    tool = mcp_client.MCPTool(
+        server=server,
+        name=name,
+        description="检索资料",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    )
+    return mcp_client.build_catalog([tool], [config])
+
+
+def _catalog_loader(catalog):
+    async def load():
+        return catalog
+
+    return load
+
+
+class _FakeMCPClient:
+    """假 MCPClient：记录 tools/call 并可返回结果或抛 MCPCallError。"""
+
+    def __init__(self, output=None, error: Exception | None = None):
+        self.calls = []
+        self._output = output if output is not None else {"text": "命中"}
+        self._error = error
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        if self._error is not None:
+            raise self._error
+        return self._output
+
+
+def _mcp_runner(catalog, client, **kwargs):
+    return agent_tool_calling.ToolLoopRunner(
+        user_id="u1",
+        project_id=7,
+        settings_loader=_no_disabled,
+        mcp_loader=_catalog_loader(catalog),
+        mcp_factory=lambda _config: client,
+        **kwargs,
+    )
+
+
+async def test_mcp_tool_is_exposed_and_invoked_in_loop(monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.delenv(tool_executor.TOOL_DISABLED_FLAG, raising=False)
+    catalog = _mcp_catalog()
+    client = _FakeMCPClient()
+    runner = _mcp_runner(catalog, client, rounds=2, tokens=1000)
+    turns = []
+
+    async def complete(messages, tools):
+        turns.append((list(messages), tools))
+        if len(turns) == 1:
+            names = {tool["function"]["name"] for tool in tools}
+            # 其他用例可能注册了真实内置工具，这里只断言 MCP 别名已暴露。
+            assert "mcp__demo__search" in names
+            return agent_tool_calling.ToolTurn(
+                tool_calls=(ToolCall(id="c1", name="mcp__demo__search", arguments='{"query": "x"}'),),
+                total_tokens=10,
+            )
+        return agent_tool_calling.ToolTurn(content="最终结果", total_tokens=10)
+
+    text = await runner.run([ChatMessage(role="user", content="hi")], complete)
+
+    assert text == "最终结果"
+    assert client.calls == [("search", {"query": "x"})]
+    tool_message = [m for m in turns[1][0] if m.role == "tool"][0]
+    payload = json.loads(tool_message.content)
+    assert payload["ok"] is True
+    assert payload["tool"] == "mcp__demo__search"
+    assert payload["result"]["text"] == "命中"
+    assert runner.summary()["tools"] == ["mcp__demo__search"]
+    assert runner.summary()["errors"] == []
+
+
+async def test_mcp_failure_is_reinjected_as_error_result(monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    catalog = _mcp_catalog()
+    client = _FakeMCPClient(error=mcp_client.MCPCallError(error_codes.TOOL_TIMEOUT))
+    runner = _mcp_runner(catalog, client)
+
+    await runner._prepare()
+    payload = await runner._invoke(ToolCall(id="c1", name="mcp__demo__search", arguments='{"query": "x"}'))
+
+    assert payload["ok"] is False
+    assert payload["error"] == error_codes.TOOL_TIMEOUT
+    assert payload["message"] == error_codes.ERROR_MESSAGES[error_codes.TOOL_TIMEOUT]
+    assert runner.summary()["errors"] == [error_codes.TOOL_TIMEOUT]
+
+
+async def test_mcp_unexpected_exception_becomes_execution_failure(monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    catalog = _mcp_catalog()
+    client = _FakeMCPClient(error=RuntimeError("内部堆栈不应外泄"))
+    runner = _mcp_runner(catalog, client)
+
+    await runner._prepare()
+    payload = await runner._invoke(ToolCall(id="c1", name="mcp__demo__search", arguments="{}"))
+
+    assert payload["error"] == error_codes.TOOL_EXECUTION_FAILED
+    assert "堆栈" not in json.dumps(payload, ensure_ascii=False)
+
+
+async def test_mcp_alias_disabled_by_user_is_not_exposed(monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    catalog = _mcp_catalog()
+    alias = catalog.tools[0].alias
+    runner = _mcp_runner(catalog, _FakeMCPClient(), disabled=frozenset({alias}))
+
+    await runner._prepare()
+
+    assert alias not in runner._allowed
+    assert alias not in {tool["function"]["name"] for tool in runner.tools}
+    assert runner._rejection(alias) == error_codes.TOOL_DISABLED
+    assert runner._rejection("mcp__demo__other") == error_codes.TOOL_NOT_FOUND
+
+
+async def test_mcp_disabled_makes_zero_connections(monkeypatch):
+    """MCP 开关关闭：即使配置了 server 也不加载目录、不创建 client。"""
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.delenv(mcp_client.MCP_ENABLED_FLAG, raising=False)
+    monkeypatch.setenv(
+        mcp_client.MCP_SERVERS_FLAG,
+        json.dumps([{"name": "demo", "command": "python", "allowed_tools": ["search"]}]),
+    )
+
+    def _forbidden(_config):
+        raise AssertionError("MCP 开关关闭时不得创建 client")
+
+    monkeypatch.setattr(mcp_client, "StdioMCPClient", _forbidden)
+    runner = _runner()
+    calls = []
+
+    async def complete(messages, tools):
+        calls.append(tools)
+        return agent_tool_calling.ToolTurn(content="ok")
+
+    assert await runner.run([ChatMessage(role="user", content="hi")], complete) == "ok"
+    assert not any(tool["function"]["name"].startswith("mcp__") for tool in (calls[0] or []))
+    assert runner._mcp.tools == ()
+
+
+async def test_mcp_listing_failure_degrades_without_breaking_generation(monkeypatch, caplog):
+    monkeypatch.setenv(FLAG, "true")
+
+    async def boom():
+        raise RuntimeError("server 启动失败")
+
+    runner = agent_tool_calling.ToolLoopRunner(
+        user_id="u1",
+        project_id=7,
+        settings_loader=_no_disabled,
+        mcp_loader=boom,
+    )
+    calls = []
+
+    async def complete(messages, tools):
+        calls.append(tools)
+        return agent_tool_calling.ToolTurn(content="ok")
+
+    with caplog.at_level("WARNING"):
+        text = await runner.run([ChatMessage(role="user", content="hi")], complete)
+
+    assert text == "ok"
+    assert not any(tool["function"]["name"].startswith("mcp__") for tool in (calls[0] or []))
+    assert "MCP" in caplog.text
