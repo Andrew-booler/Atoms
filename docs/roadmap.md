@@ -1,6 +1,6 @@
  # Atoms Studio 后续路线图
 
-> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5/8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
+> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排与 @mention/角色增量（交互卡与 LangGraph 编排未做），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
 >
 > 参考来源：Atoms 官网 atomsai.com 与帮助中心 help.atoms.dev 的 Agent 协作、集成、代码编辑、发布等文档。
 
@@ -108,7 +108,7 @@
 | 6 | 认证与多用户数据隔离（登录/会话 + `user_id` 过滤） | Phase 17 | 已完成（仅本地验证） | 无（依赖 Phase 16 的错误契约） | 共享账号与数据串用属事故级风险 |
 | 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（仅本地验证） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁已落地 |
 | 8 | 多版本迭代稳定性（Iteration 语义层 + `/changes` 统一入口 + 上下文分层 + 功能契约 + 版本详情/回填） | Phase 18 | 已完成（范围 1–8） | Phase 2/3/4；可复用 Phase 11 的 BM25 检索 | 已落地范围 1–8：Iteration 与版本扩展、`/changes`、L0–L3 上下文预算、Outline 补丁/分节替换、功能契约、版本详情与历史回填；下一轮进入 Phase 5 |
-| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批） | Phase 5 | Phase 18 之后 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
+| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批 + @mention 指派） | Phase 5 | 首批与 @mention 增量已完成 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
 | 10 | 工具与集成框架（内置工具、MCP、外部连接器） | Phase 6 | Phase 5 之后（可提前做内置工具） | Phase 4（或 Phase 5） | 多 Agent 需要工具才能落地；先内置后扩展 |
 | 11 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期 | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
 | 12 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | 暂缓 | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
@@ -442,7 +442,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
   - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
   - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
-  - 后续增量：PM / Data Analyst / Deep Researcher 角色、@mention 直接指派、交互卡片（Question / Plan / Version）、Reviewer 质检节点的交接记录、LangGraph 或 checkpoint 编排。
+  - 后续增量：交互卡片（Question / Plan / Version）、Reviewer 质检节点的交接记录、LangGraph 或 checkpoint 编排、按角色的真实 prompt 注入。
+  - **实现结果（@mention 直接指派与角色扩展，2026-12-15）**：
+    - 角色注册表补齐 `product_manager` / `data_analyst` / `deep_researcher`，三者只声明可接管 `plan` 阶段；默认交接链 Team Leader → Architect → Engineer → Reviewer 不变。每个角色新增 `stages`（能力）与 `aliases`（@别名），启动期校验别名唯一、阶段合法。
+    - `@mention` 解析为纯函数（`services/agent_roles.py`）：只识别 `@词元` 且排除邮箱形态；开关关闭时不解析，输入原样传给 provider。
+    - 编排器按「被指派角色只接管其 `stages` 声明的阶段」路由，其余阶段沿用默认绑定；发生接管时交接 payload 增加 `assigned_by=mention` / `assigned_role` / `default_role`，成功与失败记录一致。
+    - 非法 `@角色` 返回 422 `AGENT_ROLE_UNKNOWN`（details 含非法词元与可用角色），不调用 provider、不写交接记录。
+    - plan 消息 meta 增加 `agent_assignment{role,label,mention,stages}`；`stage_started` 按实际执行角色下发 `agent_role/agent_label`，构建终端据此展示，不新增事件类型或交互卡。
+    - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
 - **与 Phase 18 的关系（2026-12-08）**：Phase 18 先统一 Iteration / Version 语义；Phase 5 的版本卡、交接记录与审批应复用该语义，不再另建版本来源。
 
 ### Phase 6：工具与集成框架

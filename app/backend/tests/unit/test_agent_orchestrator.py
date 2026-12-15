@@ -323,3 +323,122 @@ async def test_no_context_builder_when_feature_disabled():
         }
     ]
 
+
+async def test_mention_assigns_plan_stage_to_specialist(monkeypatch):
+    """@角色 直接指派：计划阶段由被指派角色执行，并在交接记录中标注来源。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    provider = _RecordingProvider()
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, handoffs=recorder)
+
+    await orchestrator.plan("@产品经理 做一个活动落地页", project_name="活动")
+
+    assert provider.calls[0]["agent_role"] == "product_manager"
+    # 输入原文不改写，保留用户可见的 @mention。
+    assert provider.calls[0]["requirement"] == "@产品经理 做一个活动落地页"
+    assert recorder.records[0]["to_role"] == "product_manager"
+    assert recorder.records[0]["payload"] == {
+        "summary": "plan",
+        "steps": 1,
+        "files": 1,
+        "assigned_by": "mention",
+        "assigned_role": "product_manager",
+        "default_role": "team_leader",
+    }
+
+
+async def test_mention_only_takes_over_supported_stage(monkeypatch):
+    """被指派角色不支持的阶段沿用默认绑定，且不写指派来源字段。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    provider = _RecordingProvider()
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, handoffs=recorder)
+
+    await orchestrator.plan("@pm 需求", project_name="项目")
+    await orchestrator.outline("@pm 需求", {"summary": "s"})
+    await orchestrator.artifact("@pm 需求", {"summary": "s"}, {"title": "t"})
+
+    assert [call["agent_role"] for call in provider.calls] == [
+        "product_manager",
+        "architect",
+        "engineer",
+    ]
+    assert "assigned_by" not in recorder.records[1]["payload"]
+    assert "assigned_by" not in recorder.records[2]["payload"]
+
+
+async def test_mention_matching_default_role_keeps_payload_shape(monkeypatch):
+    """指派角色与默认角色一致时视作未发生接管，payload 与既有形状一致。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        _RecordingProvider(), handoffs=recorder
+    )
+
+    await orchestrator.outline("@架构师 需求", {"summary": "s"})
+
+    assert recorder.records[0]["to_role"] == "architect"
+    assert recorder.records[0]["payload"] == {"title": "outline", "sections": 1, "interactions": 0}
+
+
+async def test_unknown_mention_raises_validation_error_before_generation(monkeypatch):
+    """非法 @角色：按 Phase 16 错误契约返回 422，不调用 provider、不写交接记录。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    provider = _RecordingProvider()
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, handoffs=recorder)
+
+    with pytest.raises(AppError) as excinfo:
+        await orchestrator.plan("@nobody 做一个页面", project_name="项目")
+
+    assert excinfo.value.code == error_codes.AGENT_ROLE_UNKNOWN
+    assert excinfo.value.http_status == 422
+    assert excinfo.value.details["mentions"] == ["@nobody"]
+    assert "product_manager" in excinfo.value.details["available"]
+    assert provider.calls == []
+    assert recorder.records == []
+
+
+async def test_disabled_orchestrator_treats_mention_as_plain_text(monkeypatch):
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+
+    provider = _RecordingProvider()
+    orchestrator = agent_orchestrator.AgentOrchestrator(provider, enabled=False)
+
+    await orchestrator.plan("@pm 做一个页面", project_name="项目")
+
+    assert provider.calls == [
+        {"method": "plan", "requirement": "@pm 做一个页面", "project_name": "项目"}
+    ]
+
+
+def test_resolve_stage_role_follows_mention_capability(monkeypatch):
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+    assert agent_orchestrator.resolve_stage_role("plan", "@pm 需求") is None
+
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+    assert agent_orchestrator.resolve_stage_role("plan", "@pm 需求").key == "product_manager"
+    assert agent_orchestrator.resolve_stage_role("plan", "普通需求").key == "team_leader"
+    # 不支持该阶段的角色不影响默认绑定；非法角色在终端侧按未接管处理。
+    assert agent_orchestrator.resolve_stage_role("outline", "@pm 需求").key == "architect"
+    assert agent_orchestrator.resolve_stage_role("plan", "@nobody 需求").key == "team_leader"
+
+
+def test_assignment_for_requirement_is_switch_gated(monkeypatch):
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+    assert agent_orchestrator.assignment_for_requirement("@pm 需求") is None
+
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+    assert agent_orchestrator.assignment_for_requirement("普通需求") is None
+    assert agent_orchestrator.assignment_for_requirement("@分析 需求") is None
+    assert agent_orchestrator.assignment_for_requirement("@data_analyst 分析数据") == {
+        "role": "data_analyst",
+        "label": "Data Analyst",
+        "mention": "@data_analyst",
+        "stages": ["plan"],
+    }
+

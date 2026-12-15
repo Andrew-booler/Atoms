@@ -1,12 +1,13 @@
-"""多 Agent 编排器（Phase 5 ②③）。
+"""多 Agent 编排器（Phase 5 ②③ + @mention 直接指派）。
 
 在既有 plan → outline → artifact 流水线上加一层「角色路由」与可选交接记录：
 
 - ``APP_MULTI_AGENT_ENABLED`` 关闭（默认）时，所有调用原样直达 provider，
-  不读取角色注册表、不写任何新表，与单 Agent 行为完全等价。
-- 开启时，每个阶段绑定一个角色（Team Leader / Architect / Engineer），
+  不读取角色注册表、不解析 ``@mention``、不写任何新表，与单 Agent 行为完全等价。
+- 开启时，每个阶段绑定一个角色（plan→Team Leader、outline→Architect、
+  artifact→Engineer）；输入中的 ``@角色`` 会接管该角色所支持的阶段，
   以 ``agent_role`` 关键字告知 provider，并在阶段边界写入一条交接记录
-  （成功与失败都写，含产物摘要、错误码与耗时）。
+  （成功与失败都写，含产物摘要、错误码与耗时；指派时额外记录来源）。
 
 之所以默认关闭：Phase 5 属增量能力，生产端当前暂停推进，默认关闭可保证
 升级后响应形状、调用次数与数据库写入完全不变，出问题只需回滚环境变量。
@@ -18,7 +19,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from core import error_codes
-from core.exceptions import AppError
+from core.exceptions import AppError, ValidationError
 from services import agent_handoffs, agent_roles, change_context, generation_tools
 from services.agent_roles import AgentRole
 
@@ -50,10 +51,69 @@ def is_multi_agent_enabled() -> bool:
 
 
 def stage_role(stage: str) -> Optional[AgentRole]:
-    """当前开关下的阶段角色；关闭时直接返回 None，不读取角色注册表。"""
+    """当前开关下的默认阶段角色；关闭时直接返回 None，不读取角色注册表。"""
     if not is_multi_agent_enabled():
         return None
     return agent_roles.role_for_stage(stage)
+
+
+def resolve_stage_role(stage: str, requirement: str = "") -> Optional[AgentRole]:
+    """解析本阶段实际执行角色：``@mention`` 角色支持该阶段则接管，否则用默认绑定。
+
+    供构建终端展示使用，未知别名按「不接管」处理；真正的合法性校验在
+    编排器 ``_run`` 内完成并抛出统一业务异常。
+    """
+    default = stage_role(stage)
+    if default is None or not requirement:
+        return default
+    for role in agent_roles.parse_mentions(requirement).roles:
+        if stage in role.stages:
+            return role
+    return default
+
+
+def assignment_for_requirement(requirement: str) -> Optional[Dict[str, Any]]:
+    """提取消息 meta 用的指派摘要；开关关闭或无合法指派时返回 None。"""
+    if not is_multi_agent_enabled():
+        return None
+    mentions = agent_roles.parse_mentions(requirement)
+    role = mentions.primary
+    if role is None:
+        return None
+    token = mentions.tokens[0] if mentions.tokens else role.key
+    return {
+        "role": role.key,
+        "label": role.label,
+        "mention": f"@{token}",
+        "stages": [stage for stage in PIPELINE_STAGES if stage in role.stages],
+    }
+
+
+def _parse_mentions_or_raise(requirement: str) -> agent_roles.MentionParse:
+    """解析 @mention；未注册角色按 Phase 16 错误契约返回 422。"""
+    mentions = agent_roles.parse_mentions(requirement)
+    if mentions.unknown:
+        raise ValidationError(
+            error_codes.AGENT_ROLE_UNKNOWN,
+            details={
+                "mentions": [f"@{token}" for token in mentions.unknown],
+                "available": [role.key for role in agent_roles.list_roles()],
+            },
+        )
+    return mentions
+
+
+def _assignment_payload(
+    role: Optional[AgentRole], default: Optional[AgentRole]
+) -> Dict[str, Any]:
+    """指派来源审计字段；未发生接管时为空，保持既有 payload 形状不变。"""
+    if role is None or default is None or role.key == default.key:
+        return {}
+    return {
+        "assigned_by": "mention",
+        "assigned_role": role.key,
+        "default_role": default.key,
+    }
 
 
 def summarize_payload(stage: str, result: Any) -> Dict[str, Any]:
@@ -148,9 +208,14 @@ class AgentOrchestrator:
             # 开关关闭时 extra 恒为空，参数与既有单 Agent 路径逐字一致。
             return await factory(extra)
 
-        role = agent_roles.role_for_stage(stage)
-        if role is None:
+        default_role = agent_roles.role_for_stage(stage)
+        if default_role is None:
             raise AppError(error_codes.AGENT_ROLE_UNKNOWN, details={"stage": stage})
+
+        # @mention 直接指派：只接管该角色声明支持的阶段，其余阶段沿用默认绑定。
+        mentions = _parse_mentions_or_raise(query)
+        role = next((item for item in mentions.roles if stage in item.stages), default_role)
+        assignment = _assignment_payload(role, default_role)
 
         started = time.monotonic()
         previous = self._previous_role(stage)
@@ -165,7 +230,11 @@ class AgentOrchestrator:
                     from_role=previous.key if previous else None,
                     to_role=role.key,
                     status=agent_handoffs.STATUS_FAILED,
-                    payload={"tool": tool_result.tool, "reason": tool_result.reason},
+                    payload={
+                        "tool": tool_result.tool,
+                        "reason": tool_result.reason,
+                        **assignment,
+                    },
                     error_code=tool_result.error_code,
                     duration_ms=0,
                 )
@@ -191,7 +260,7 @@ class AgentOrchestrator:
                 from_role=previous.key if previous else None,
                 to_role=role.key,
                 status=agent_handoffs.STATUS_FAILED,
-                payload={"reason": type(exc).__name__},
+                payload={"reason": type(exc).__name__, **assignment},
                 error_code=getattr(exc, "code", None) or _STAGE_FAILURE_CODES.get(stage),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
@@ -201,7 +270,7 @@ class AgentOrchestrator:
             from_role=previous.key if previous else None,
             to_role=role.key,
             status=agent_handoffs.STATUS_COMPLETED,
-            payload=summarize_payload(stage, result),
+            payload={**summarize_payload(stage, result), **assignment},
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         return result

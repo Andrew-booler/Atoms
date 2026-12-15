@@ -202,3 +202,86 @@ def test_approval_timeout_config_falls_back_to_default(monkeypatch):
 
     monkeypatch.setenv(agent_handoffs.APPROVAL_TIMEOUT_FLAG, "0")
     assert agent_handoffs.approval_timeout_minutes() == 0
+
+
+async def test_mention_assignment_is_visible_in_meta_and_handoff(client, monkeypatch):
+    """@角色 指派：计划由被指派角色执行，消息 meta 与交接记录都可追溯。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "指派")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": "@数据分析师 增加备注"}
+    )
+    assert response.status_code == 200, response.text
+
+    meta = response.json()["message"]["meta"]
+    assert meta["agent_assignment"] == {
+        "role": "data_analyst",
+        "label": "Data Analyst",
+        "mention": "@数据分析师",
+        "stages": ["plan"],
+    }
+
+    rows = await _handoffs(client, project_id)
+    assert len(rows) == 1
+    assert rows[0]["stage"] == "plan"
+    assert rows[0]["to_role"] == "data_analyst"
+    assert rows[0]["payload"]["assigned_by"] == "mention"
+    assert rows[0]["payload"]["assigned_role"] == "data_analyst"
+    assert rows[0]["payload"]["default_role"] == "team_leader"
+
+
+async def test_mention_applies_only_to_matching_stage(client, monkeypatch):
+    """@角色 只接管其能力阶段：outline 仍是 Architect，不写入指派来源。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "跨阶段")
+
+    requirement = "@pm 增加备注"
+    plan = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": requirement}
+    )
+    assert plan.status_code == 200, plan.text
+    fixture = studio_output.fixture(requirement)
+    outline = await client.post(
+        f"{API}/projects/{project_id}/outline",
+        json={"requirement": requirement, "plan_summary": _plan_request_text(fixture["plan"])},
+    )
+    assert outline.status_code == 200, outline.text
+
+    rows = await _handoffs(client, project_id)
+    stages = {row["stage"]: row for row in rows}
+    assert stages["plan"]["to_role"] == "product_manager"
+    assert stages["plan"]["payload"]["assigned_by"] == "mention"
+    assert stages["outline"]["to_role"] == "architect"
+    assert "assigned_by" not in stages["outline"]["payload"]
+
+
+async def test_unknown_mention_returns_validation_error(client, monkeypatch):
+    """非法 @角色：422 AGENT_ROLE_UNKNOWN，且不产生任何交接记录。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "非法指派")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": "@nobody 增加备注"}
+    )
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert body["code"] == "AGENT_ROLE_UNKNOWN"
+    assert body["details"]["mentions"] == ["@nobody"]
+    assert await _handoffs(client, project_id) == []
+
+
+async def test_disabled_multi_agent_treats_mention_as_plain_text(client, monkeypatch):
+    """开关关闭：@角色 原样作为需求文本，不写 meta 指派、不写交接记录。"""
+    monkeypatch.delenv(FLAG, raising=False)
+    project_id = await _create_project(client, "关闭指派")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": "@pm 增加备注"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert "agent_assignment" not in response.json()["message"]["meta"]
+    assert await _handoffs(client, project_id) == []
+    assert await _count_handoffs() == 0

@@ -601,12 +601,15 @@ class _BuildStage:
         finish: str,
         *,
         usage_ctx: Optional[Dict[str, Any]] = None,
+        requirement: str = "",
     ):
         self.ctx = ctx
         self.usage_ctx = usage_ctx
         self.stage = stage
         self.start_message = start
         self.finish_message = finish
+        # @mention 指派会让本阶段由非默认角色执行，终端按实际角色展示。
+        self.requirement = requirement
         self._started_at = 0.0
         self._usage_token = None
 
@@ -614,7 +617,7 @@ class _BuildStage:
         self._started_at = time.monotonic()
         self._usage_token = ai_usage.begin_stage(self.stage)
         # 仅在多 Agent 开关打开时附带角色信息；关闭时事件 data 与既有形态一致。
-        role = agent_orchestrator.stage_role(self.stage)
+        role = agent_orchestrator.resolve_stage_role(self.stage, self.requirement)
         data = {"agent_role": role.key, "agent_label": role.label} if role else None
         await _emit_event(
             self.ctx,
@@ -1453,6 +1456,7 @@ async def plan(
     async with _BuildStage(
         ctx, "plan", *_STAGE_TEXT["plan"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
             db, current_user.id, _config_id(data.profile)
@@ -1528,6 +1532,7 @@ async def plan(
                 summary=text,
                 context_manifest=context_manifest,
             )
+            assignment = agent_orchestrator.assignment_for_requirement(data.requirement)
             message = await _append_message(
                 db,
                 project_id=project_id,
@@ -1543,6 +1548,8 @@ async def plan(
                     "requirement_message_id": latest_user.id if latest_user else None,
                     "iteration_id": iteration.id,
                     "change_kind": change_kind,
+                    # 仅在多 Agent 开关打开且存在合法 @mention 时出现。
+                    **({"agent_assignment": assignment} if assignment else {}),
                 },
             )
             if not (project.description or "").strip():
@@ -1605,6 +1612,7 @@ async def outline(
     async with _BuildStage(
         ctx, "outline", *_STAGE_TEXT["outline"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
             db, current_user.id, _config_id(data.profile)
@@ -1797,6 +1805,7 @@ async def artifact(
     async with _BuildStage(
         ctx, "artifact", *_STAGE_TEXT["artifact"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
             db, current_user.id, _config_id(data.profile)
@@ -2245,6 +2254,7 @@ async def change(
         "开始处理变更",
         "变更已保存",
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        requirement=data.requirement,
     ):
         model = "manual-edit"
         if is_manual:
