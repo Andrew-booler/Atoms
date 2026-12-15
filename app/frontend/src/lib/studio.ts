@@ -178,6 +178,31 @@ export interface QuestionAnswerResponse {
   message: StudioMessage;
 }
 
+export interface CheckpointStep {
+  id: number;
+  stage: string;
+  status: string;
+  attempt: number;
+  error_code?: string | null;
+  payload?: Record<string, unknown> | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CheckpointInfo {
+  iteration_id: number;
+  resume_stage: string | null;
+  steps: CheckpointStep[];
+}
+
+export interface CheckpointResumeResult {
+  iteration_id: number;
+  resumed: boolean;
+  stage?: string | null;
+  status?: string | null;
+  version_id?: number | null;
+}
+
 export interface OutlineResponse {
   outline: OutlinePayload;
   model: string;
@@ -342,6 +367,27 @@ export const studioApi = {
       data: { answers },
     });
     return res.data as QuestionAnswerResponse;
+  },
+
+  /** Phase 5 checkpoint：开关关闭或越权时后端返回 404，前端据此隐藏入口。 */
+  async getCheckpoint(projectId: number, iterationId: number): Promise<CheckpointInfo> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/checkpoints/${iterationId}`,
+      method: 'GET',
+      data: {},
+    });
+    return res.data as CheckpointInfo;
+  },
+
+  /** 单次恢复只推进一个阶段；调用方循环直到 `resumed=false`。 */
+  async resumeCheckpoint(projectId: number, iterationId: number): Promise<CheckpointResumeResult> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/checkpoints/${iterationId}/resume`,
+      method: 'POST',
+      data: {},
+      options: { timeout: 600_000 },
+    });
+    return res.data as CheckpointResumeResult;
   },
 
   async outline(

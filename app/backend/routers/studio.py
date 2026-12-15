@@ -3157,38 +3157,55 @@ async def _checkpoint_parent_version(
     ).scalar_one_or_none()
 
 
+async def _save_resume_usage(
+    db: AsyncSession, user_id: str, stage: str, token: Any
+) -> None:
+    """恢复路径与正常生成共用同一用量口径：每次 provider 调用落库一行。"""
+    usage = ai_usage.finish_stage(token)
+    if usage:
+        await _persist_usage(
+            {"db": db, "user_id": user_id, "build_id": None},
+            stage,
+            usage.get("entries") or [],
+        )
+
+
 async def _resume_plan(
     db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
 ) -> None:
     parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
-    async with user_ai_config.activate_user_provider(
-        db, user.id, _config_id(None)
-    ):
-        orchestrator = _agent_runner(
-            db,
-            user_id=user.id,
-            project_id=project.id,
-            run_id=f"resume-{iteration.id}",
-            provider=studio_ai.get_provider(),
-            iteration_id=iteration.id,
-        )
-        try:
-            raw_plan = await orchestrator.plan(
-                iteration.requirement,
-                project_name=project.name,
-                change_inputs=_context_inputs(
-                    project_name=project.name,
-                    parent_html=parent.artifact_html if parent else None,
-                ),
+    usage_token = ai_usage.begin_stage("plan")
+    try:
+        async with user_ai_config.activate_user_provider(
+            db, user.id, _config_id(None)
+        ):
+            orchestrator = _agent_runner(
+                db,
+                user_id=user.id,
+                project_id=project.id,
+                run_id=f"resume-{iteration.id}",
+                provider=studio_ai.get_provider(),
+                iteration_id=iteration.id,
             )
-        except AppError:
-            raise
-        except AllProvidersFailedError as exc:
-            raise ProviderError(
-                error_codes.STUDIO_PLAN_FAILED, details=_provider_details(exc)
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
+            try:
+                raw_plan = await orchestrator.plan(
+                    iteration.requirement,
+                    project_name=project.name,
+                    change_inputs=_context_inputs(
+                        project_name=project.name,
+                        parent_html=parent.artifact_html if parent else None,
+                    ),
+                )
+            except AppError:
+                raise
+            except AllProvidersFailedError as exc:
+                raise ProviderError(
+                    error_codes.STUDIO_PLAN_FAILED, details=_provider_details(exc)
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
+    finally:
+        await _save_resume_usage(db, user.id, "plan", usage_token)
     try:
         payload = validate_plan_payload(raw_plan)
     except ValueError as exc:
@@ -3239,34 +3256,38 @@ async def _resume_outline(
     db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
 ) -> None:
     plan = iteration.plan_payload() or {}
-    async with user_ai_config.activate_user_provider(
-        db, user.id, _config_id(None)
-    ):
-        orchestrator = _agent_runner(
-            db,
-            user_id=user.id,
-            project_id=project.id,
-            run_id=f"resume-{iteration.id}",
-            provider=studio_ai.get_provider(),
-            iteration_id=iteration.id,
-        )
-        try:
-            raw = await orchestrator.outline(
-                iteration.requirement,
-                plan,
-                change_inputs=_context_inputs(
-                    project_name=project.name,
-                    plan_summary=str(plan.get("summary") or ""),
-                ),
+    usage_token = ai_usage.begin_stage("outline")
+    try:
+        async with user_ai_config.activate_user_provider(
+            db, user.id, _config_id(None)
+        ):
+            orchestrator = _agent_runner(
+                db,
+                user_id=user.id,
+                project_id=project.id,
+                run_id=f"resume-{iteration.id}",
+                provider=studio_ai.get_provider(),
+                iteration_id=iteration.id,
             )
-        except AppError:
-            raise
-        except AllProvidersFailedError as exc:
-            raise ProviderError(
-                error_codes.STUDIO_OUTLINE_FAILED, details=_provider_details(exc)
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
+            try:
+                raw = await orchestrator.outline(
+                    iteration.requirement,
+                    plan,
+                    change_inputs=_context_inputs(
+                        project_name=project.name,
+                        plan_summary=str(plan.get("summary") or ""),
+                    ),
+                )
+            except AppError:
+                raise
+            except AllProvidersFailedError as exc:
+                raise ProviderError(
+                    error_codes.STUDIO_OUTLINE_FAILED, details=_provider_details(exc)
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
+    finally:
+        await _save_resume_usage(db, user.id, "outline", usage_token)
     try:
         payload = validate_outline_payload(raw)
     except ValueError as exc:
@@ -3291,37 +3312,41 @@ async def _resume_artifact(
     plan = iteration.plan_payload() or {}
     outline = iteration.outline_payload() or {}
     parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
-    async with user_ai_config.activate_user_provider(
-        db, user.id, _config_id(None)
-    ):
-        orchestrator = _agent_runner(
-            db,
-            user_id=user.id,
-            project_id=project.id,
-            run_id=f"resume-{iteration.id}",
-            provider=studio_ai.get_provider(),
-            iteration_id=iteration.id,
-        )
-        try:
-            artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
-                orchestrator,
-                project_name=project.name,
-                requirement=iteration.requirement,
-                plan_summary=str(plan.get("summary") or iteration.summary or ""),
-                outline=outline,
-                profile=None,
-                base_version=parent,
-                change_kind=iteration.change_kind,
-                requested_mode=None,
+    usage_token = ai_usage.begin_stage("artifact")
+    try:
+        async with user_ai_config.activate_user_provider(
+            db, user.id, _config_id(None)
+        ):
+            orchestrator = _agent_runner(
+                db,
+                user_id=user.id,
+                project_id=project.id,
+                run_id=f"resume-{iteration.id}",
+                provider=studio_ai.get_provider(),
+                iteration_id=iteration.id,
             )
-        except AppError:
-            raise
-        except AllProvidersFailedError as exc:
-            raise ProviderError(
-                error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+            try:
+                artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                    orchestrator,
+                    project_name=project.name,
+                    requirement=iteration.requirement,
+                    plan_summary=str(plan.get("summary") or iteration.summary or ""),
+                    outline=outline,
+                    profile=None,
+                    base_version=parent,
+                    change_kind=iteration.change_kind,
+                    requested_mode=None,
+                )
+            except AppError:
+                raise
+            except AllProvidersFailedError as exc:
+                raise ProviderError(
+                    error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+    finally:
+        await _save_resume_usage(db, user.id, "artifact", usage_token)
     try:
         artifact_html = validate_artifact_html(artifact_html)
     except ValueError as exc:

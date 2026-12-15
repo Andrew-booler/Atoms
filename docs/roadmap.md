@@ -476,7 +476,8 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
     - plan / questions / outline / artifact 在开关打开时提前创建并绑定 Iteration；artifact 校验失败会把步骤置 `failed`，版本落库后回填 `version_id`。
     - 新增 `GET /projects/{id}/checkpoints/{iteration_id}` 与 `POST .../resume`：按 plan→outline→artifact 续跑，复用已保存的 plan / outline；artifact 已完成且已有 `result_version_id` 时幂等短路，不重复调用 provider、不新建版本；开关关闭或越权统一 404。
     - 新增 `APP_STUDIO_CHECKPOINT_ENABLED`，默认关闭；关闭时零读写、零查询。未引入 LangGraph 依赖。
-    - **验收状态（2026-12-15）**：内部 checkpoint 已满足该增量验收点——步骤表与唯一约束、可替换 `CheckpointStore` 协议、plan/questions/outline/artifact/review 记录、失败后按阶段恢复、重复恢复幂等且不新建版本、开关关闭零读写、租户隔离与集成回归均有通过证据。LangGraph 是可选的实现替换，不构成硬依赖，未引入不代表该项未完成；Phase 5 其余增量均已落地，但生产端仍默认关闭、未做真实模型端到端验证，父级 Phase 5 状态不因此单独升级。
+    - **验收状态（2026-12-15）**：内部 checkpoint 已满足该增量验收点——步骤表与唯一约束、可替换 `CheckpointStore` 协议、plan/questions/outline/artifact/review 记录、失败后按阶段恢复、重复恢复幂等且不新建版本、开关关闭零读写、租户隔离、前端恢复入口与恢复用量均有通过证据。LangGraph 是可选的实现替换，不构成硬依赖，未引入不代表该项未完成；Phase 5 其余增量均已落地，但生产端仍默认关闭、未做真实模型端到端验证，父级 Phase 5 状态不因此单独升级。
+    - **用户闭环增量（2026-12-15）**：前端新增 `CheckpointResume` 入口（`Index.tsx` 接线），checkpoint 开启且当前 iteration 有可恢复步骤时显示「继续生成」，点击后按阶段循环 `POST .../resume`，展示当前阶段与错误；接口 404（开关关闭/越权）时隐藏。后端恢复路径与正常生成共用 `ai_usage` 口径落库（`build_id=None`），重复恢复已完成阶段直接幂等短路、不重复计量。
     - 未新增其它迁移，`alembic heads` 唯一为 `o5j6e7f8g9h0`。
 - **与 Phase 18 的关系（2026-12-08）**：Phase 18 先统一 Iteration / Version 语义；Phase 5 的版本卡、交接记录与审批应复用该语义，不再另建版本来源。
 

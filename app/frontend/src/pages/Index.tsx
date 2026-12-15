@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArtifactEditor } from '@/components/studio/ArtifactEditor';
 import { ArtifactPreview } from '@/components/studio/ArtifactPreview';
 import { BuildTerminal } from '@/components/studio/BuildTerminal';
+import { CheckpointResume } from '@/components/studio/CheckpointResume';
 import { ConversationStream } from '@/components/studio/ConversationStream';
 import { ProjectRail } from '@/components/studio/ProjectRail';
 import { RequirementComposer } from '@/components/studio/RequirementComposer';
@@ -42,6 +43,14 @@ export default function StudioPage() {
   const [drawer, setDrawer] = useState(false);
   const operation = useMemo(() => new StudioOperation(setBusy, setError, describeError), []);
   const terminal = useBuildTerminal();
+  // 恢复入口以最近一条带 iteration_id 的消息为准；无迭代或接口 404 时组件自行隐藏。
+  const latestIterationId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const value = messages[index].meta?.iteration_id;
+      if (typeof value === 'number') return value;
+    }
+    return null;
+  }, [messages]);
 
   const updateSummary = (project: ProjectSummary) => {
     setActiveProject(project);
@@ -402,6 +411,19 @@ export default function StudioPage() {
             <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} onAnswerQuestions={answerQuestions} />
           )}
           <BuildTerminal events={terminal.events} running={terminal.running} error={terminal.error} />
+          {activeProject && latestIterationId != null && (
+            <CheckpointResume
+              projectId={activeProject.id}
+              iterationId={latestIterationId}
+              disabled={busy}
+              onCompleted={() => operation.run(async () => {
+                setStageLabel('正在刷新恢复结果…');
+                try {
+                  applyDetail(await studioApi.getProject(activeProject.id));
+                } finally { setStageLabel(''); }
+              })}
+            />
+          )}
           {activeProject && activeVersion != null && (
             <div className="border-t border-line bg-paper px-4 py-2">
               <div className="mx-auto flex w-full max-w-[720px] items-center gap-2">

@@ -222,6 +222,45 @@ async def test_disabled_checkpoint_returns_404_and_writes_nothing(client, monkey
     assert await _step_count() == 0
 
 
+async def _usage_rows(user_id: str):
+    async with host.engine.connect() as conn:
+        return (
+            await conn.execute(
+                select(host.AiUsageRecord)
+                .where(host.AiUsageRecord.user_id == user_id)
+                .order_by(host.AiUsageRecord.id.asc())
+            )
+        ).all()
+
+
+async def test_resume_records_usage_once_and_repeat_is_idempotent(
+    client, monkeypatch, test_user_id
+):
+    """恢复与正常生成同口径计量；重复恢复已完成链路不重复计量。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "恢复用量")
+
+    await _fault(client, "plan")
+    assert (await _plan(client, project_id)).status_code >= 500
+    iteration_id = await _latest_iteration_id()
+    assert await _usage_rows(test_user_id) == []
+
+    assert (await _resume(client, project_id, iteration_id)).json()["stage"] == "plan"
+    assert (await _resume(client, project_id, iteration_id)).json()["stage"] == "outline"
+    assert (await _resume(client, project_id, iteration_id)).json()["stage"] == "artifact"
+
+    rows = await _usage_rows(test_user_id)
+    assert [row.stage for row in rows] == ["plan", "outline", "artifact"]
+    assert all(row.provider == "mock" for row in rows)
+    assert all(row.build_id is None for row in rows)
+    # 模拟输出没有 token 明细，按约定留空而不是伪造 0。
+    assert all(row.prompt_tokens is None for row in rows)
+
+    again = await _resume(client, project_id, iteration_id)
+    assert again.json()["resumed"] is False
+    assert len(await _usage_rows(test_user_id)) == 3
+
+
 async def test_checkpoint_is_tenant_isolated(client, monkeypatch, other_headers):
     """越权：其他用户读写同一 iteration 统一 404，且不产生额外步骤。"""
     monkeypatch.setenv(FLAG, "true")
