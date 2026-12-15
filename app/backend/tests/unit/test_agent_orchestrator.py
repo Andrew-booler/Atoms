@@ -1,4 +1,5 @@
 """Phase 5 ②③：编排器开关、单 Agent 等价性与交接记录。"""
+import json
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -6,6 +7,13 @@ import pytest
 from core import error_codes
 from core.exceptions import AppError
 from services import agent_orchestrator
+
+_VALID_HTML = "<!DOCTYPE html><html><head><title>t</title></head><body><h1>你好</h1></body></html>"
+_BLOCKED_HTML = (
+    "<!DOCTYPE html><html><body>"
+    "<button onclick=\"alert(1)\">点我</button>"
+    "</body></html>"
+)
 
 
 class _RecordingHandoffs:
@@ -414,6 +422,87 @@ async def test_disabled_orchestrator_treats_mention_as_plain_text(monkeypatch):
     assert provider.calls == [
         {"method": "plan", "requirement": "@pm 做一个页面", "project_name": "项目"}
     ]
+
+
+async def test_review_records_completed_handoff_when_enabled(monkeypatch):
+    """Reviewer 质检：结构完整、无阻断项时写一条 completed 的 review 交接。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        _RecordingProvider(), handoffs=recorder
+    )
+
+    report = await orchestrator.review(_VALID_HTML, source="artifact")
+
+    assert report is not None
+    assert report["passed"] is True
+    assert report["error_code"] is None
+    record = recorder.records[0]
+    assert record["stage"] == "review"
+    assert (record["from_role"], record["to_role"]) == ("engineer", "reviewer")
+    assert record["status"] == "completed"
+    assert record["error_code"] is None
+    assert record["payload"]["passed"] is True
+    assert record["payload"]["blocked"] is False
+    assert record["payload"]["structure_ok"] is True
+    assert set(record["payload"]["counts"]) == {"critical", "high", "medium", "low"}
+    assert isinstance(record["duration_ms"], int) and record["duration_ms"] >= 0
+    # 交接只存摘要，绝不落产物 HTML。
+    assert _VALID_HTML[:20] not in json.dumps(record["payload"], ensure_ascii=False)
+
+
+async def test_review_records_failed_handoff_for_incomplete_structure(monkeypatch):
+    """结构不完整：review 记录 failed，错误码复用 STUDIO_ARTIFACT_INVALID。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        _RecordingProvider(), handoffs=recorder
+    )
+
+    report = await orchestrator.review("<div>缺少文档结构</div>")
+
+    assert report is not None
+    assert report["passed"] is False
+    assert report["structure_ok"] is False
+    assert report["error_code"] == error_codes.STUDIO_ARTIFACT_INVALID
+    assert recorder.records[0]["status"] == "failed"
+    assert recorder.records[0]["error_code"] == error_codes.STUDIO_ARTIFACT_INVALID
+    assert recorder.records[0]["payload"]["structure_ok"] is False
+
+
+async def test_review_records_blocking_finding_as_failed(monkeypatch):
+    """安全扫描出现阻断级发现：review 记录 failed，仍不抛错、不阻断生成。"""
+    monkeypatch.setenv(agent_orchestrator.MULTI_AGENT_FLAG, "true")
+
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        _RecordingProvider(), handoffs=recorder
+    )
+
+    report = await orchestrator.review(_BLOCKED_HTML)
+
+    assert report is not None
+    assert report["structure_ok"] is True
+    assert report["blocked"] is True
+    assert report["passed"] is False
+    assert report["counts"]["high"] >= 1
+    assert recorder.records[0]["status"] == "failed"
+    assert recorder.records[0]["payload"]["blocked"] is True
+
+
+async def test_review_is_switch_gated(monkeypatch):
+    """开关关闭：不扫描、不写交接记录，调用方拿到 None。"""
+    monkeypatch.delenv(agent_orchestrator.MULTI_AGENT_FLAG, raising=False)
+
+    recorder = _RecordingHandoffs()
+    orchestrator = agent_orchestrator.AgentOrchestrator(
+        _RecordingProvider(), handoffs=recorder
+    )
+
+    assert await orchestrator.review(_VALID_HTML) is None
+    assert recorder.records == []
 
 
 def test_resolve_stage_role_follows_mention_capability(monkeypatch):

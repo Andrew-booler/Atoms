@@ -11,6 +11,9 @@
 
 之所以默认关闭：Phase 5 属增量能力，生产端当前暂停推进，默认关闭可保证
 升级后响应形状、调用次数与数据库写入完全不变，出问题只需回滚环境变量。
+
+产物生成后的 Reviewer 质检（本地结构校验 + 安全扫描）也由本类的 ``review``
+统一触发：关闭时零扫描、零写入，开启时只写审计用的 ``review`` 交接记录。
 """
 
 import logging
@@ -20,7 +23,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 from core import error_codes
 from core.exceptions import AppError, ValidationError
-from services import agent_handoffs, agent_roles, change_context, generation_tools, question_card
+from services import (
+    agent_handoffs,
+    agent_roles,
+    change_context,
+    generation_tools,
+    question_card,
+    reviewer_gate,
+)
 from services.agent_roles import AgentRole
 
 logger = logging.getLogger(__name__)
@@ -301,6 +311,35 @@ class AgentOrchestrator:
             await self.handoffs.record(**fields)
         except Exception:  # noqa: BLE001 - 记录失败不影响业务结果
             logger.warning("写入多 Agent 交接记录失败：%s", fields.get("stage"), exc_info=True)
+
+    async def review(self, html: str, *, source: str = "") -> Optional[Dict[str, Any]]:
+        """Reviewer 质检：本地结构校验 + 安全扫描，并写一条 ``review`` 交接记录。
+
+        开关关闭时直接返回 None：不扫描、不写表，与单 Agent 行为等价；质检本身
+        只做审计，不阻断产物保存与预览，异常一律降级为「跳过审计记录」。
+        """
+        if not self.enabled:
+            return None
+        started = time.monotonic()
+        try:
+            report = reviewer_gate.review_artifact(html, source=source)
+        except Exception:  # noqa: BLE001 - 质检属观测能力，不得影响生成结果
+            logger.warning("Reviewer 质检执行失败，已跳过审计记录", exc_info=True)
+            return None
+        await self._record(
+            stage=reviewer_gate.REVIEW_STAGE,
+            from_role=reviewer_gate.UPSTREAM_ROLE,
+            to_role=reviewer_gate.REVIEWER_ROLE,
+            status=(
+                agent_handoffs.STATUS_COMPLETED
+                if report["passed"]
+                else agent_handoffs.STATUS_FAILED
+            ),
+            payload=reviewer_gate.summary_payload(report),
+            error_code=report["error_code"],
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return report
 
     async def plan(
         self, requirement: str, change_inputs: Optional[Dict[str, Any]] = None, **kwargs: Any

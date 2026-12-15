@@ -87,6 +87,7 @@ from services import (
     generation_tools,
     project_context,
     question_card,
+    reviewer_gate,
     task_queue,
     tool_executor,
     user_ai_config,
@@ -392,6 +393,27 @@ def _agent_runner(
         handoffs=recorder,
         tool_context=tool_context,
         project_context=context_builder,
+    )
+
+
+async def _emit_review(
+    ctx: Optional[Dict[str, Any]],
+    orchestrator: Optional[agent_orchestrator.AgentOrchestrator],
+    html: str,
+    *,
+    source: str,
+) -> None:
+    """Reviewer 质检：开关关闭或无编排器时不扫描、不写记录、不发事件。"""
+    if orchestrator is None:
+        return
+    report = await orchestrator.review(html, source=source)
+    if report is None:
+        return
+    await _emit_event(
+        ctx,
+        build_log.LOG,
+        message=reviewer_gate.summary_text(report),
+        data={"review": reviewer_gate.summary_payload(report)},
     )
 
 
@@ -1988,6 +2010,7 @@ async def artifact(
             raise ProviderError(
                 error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
             ) from exc
+        await _emit_review(ctx, orchestrator, artifact_html, source="artifact")
         project = await _load_project(db, project_id, current_user.id)
         plans = (await db.execute(select(Studio_messages).where(
             Studio_messages.project_id == project_id,
@@ -2311,6 +2334,8 @@ async def change(
     run_id = _run_id(build_id)
 
     is_manual = data.html is not None
+    # 只有生成路径会构造编排器；手动编辑没有 Agent 参与，Reviewer 质检按未启用处理。
+    orchestrator: Optional[agent_orchestrator.AgentOrchestrator] = None
     base_version = None
     base_version_id = data.base_version_id
     if is_manual and base_version_id is None:
@@ -2451,6 +2476,7 @@ async def change(
                     error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
                 ) from exc
 
+        await _emit_review(ctx, orchestrator, artifact_html, source="change")
         project = await _load_project(db, project_id, current_user.id)
         latest_no = await db.scalar(
             select(func.max(Studio_versions.version_no)).where(

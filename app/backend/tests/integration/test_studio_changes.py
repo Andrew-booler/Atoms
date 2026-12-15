@@ -580,3 +580,64 @@ async def test_feature_explicit_removal_is_explained_without_confirmation(client
     assert reasons["导出报表"] == "requirement_explicit"
     assert reasons["导出"] == "requirement_explicit"
     assert "未在需求中明确说明" not in body["message"]["content"]
+
+
+async def _handoffs(client, project_id: int):
+    response = await client.get(f"{API}/projects/{project_id}/agents/handoffs")
+    assert response.status_code == 200, response.text
+    return response.json()["handoffs"]
+
+
+async def test_changes_generation_records_review_handoff(client, monkeypatch):
+    """Reviewer 质检：/changes 生成路径同样写一条 review 交接记录。"""
+    monkeypatch.setenv("APP_MULTI_AGENT_ENABLED", "true")
+    requirement = "记录每日饮水"
+    fixture = _fixture(requirement)
+    project_id = await _create_project(client, "变更质检")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": requirement,
+            "plan_summary": _plan_request_text(fixture["plan"]),
+            "outline": fixture["outline"],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    review = next(
+        row for row in await _handoffs(client, project_id) if row["stage"] == "review"
+    )
+    assert (review["from_role"], review["to_role"]) == ("engineer", "reviewer")
+    assert review["status"] == "completed"
+    assert review["payload"]["passed"] is True
+
+
+async def test_changes_manual_edit_writes_no_review_handoff(client, monkeypatch):
+    """手动编辑不经 Agent：开关打开时也不产生 review 交接记录。"""
+    monkeypatch.setenv("APP_MULTI_AGENT_ENABLED", "true")
+    requirement = "记录每日饮水"
+    fixture = _fixture(requirement)
+    project_id = await _create_project(client, "手改质检")
+    first = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": requirement,
+            "plan_summary": _plan_request_text(fixture["plan"]),
+            "outline": fixture["outline"],
+        },
+    )
+    assert first.status_code == 200
+    base_version_id = first.json()["version"]["id"]
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "手动编辑源码",
+            "html": HTML,
+            "base_version_id": base_version_id,
+        },
+    )
+    assert response.status_code == 200
+    stages = [row["stage"] for row in await _handoffs(client, project_id)]
+    assert stages.count("review") == 1

@@ -2,6 +2,8 @@
 
 真实路由 + 真实 PostgreSQL；AI 边界仍由测试宿主受控提供者（零真实调用）。
 """
+import json
+
 from sqlalchemy import func, select, text
 
 from routers.studio import _plan_request_text
@@ -63,24 +65,47 @@ async def test_disabled_multi_agent_writes_no_handoffs(client, monkeypatch):
 
 
 async def test_enabled_multi_agent_records_handoff_chain(client, monkeypatch):
-    """③ 开启：三个阶段各写一条记录，角色链与产物摘要、耗时齐全。"""
+    """③ 开启：三个阶段各写一条记录，Reviewer 质检再写一条 review 记录。"""
     monkeypatch.setenv(FLAG, "true")
     project_id = await _create_project(client, "开启")
 
     await _run_full_flow(client, project_id)
     rows = await _handoffs(client, project_id)
 
-    assert len(rows) == 3
+    assert len(rows) == 4
     assert [(row["from_role"], row["to_role"]) for row in rows] == [
         (None, "team_leader"),
         ("team_leader", "architect"),
         ("architect", "engineer"),
+        ("engineer", "reviewer"),
     ]
-    assert [row["stage"] for row in rows] == ["plan", "outline", "artifact"]
+    assert [row["stage"] for row in rows] == ["plan", "outline", "artifact", "review"]
     assert all(row["status"] == "completed" or row["status"] == "approved" for row in rows)
     assert all(isinstance(row["duration_ms"], int) and row["duration_ms"] >= 0 for row in rows)
     assert all(isinstance(row["payload"], dict) and row["payload"] for row in rows)
     assert all(row["run_id"] for row in rows)
+
+
+async def test_review_handoff_summarizes_without_artifact_html(client, monkeypatch):
+    """Reviewer 质检：只落 passed/blocked/计数摘要，绝不写产物 HTML 或证据。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "质检")
+
+    await _run_full_flow(client, project_id)
+
+    review = next(
+        row for row in await _handoffs(client, project_id) if row["stage"] == "review"
+    )
+    assert review["status"] == "completed"
+    assert review["error_code"] is None
+    payload = review["payload"]
+    assert payload["passed"] is True
+    assert payload["blocked"] is False
+    assert payload["structure_ok"] is True
+    assert set(payload["counts"]) == {"critical", "high", "medium", "low"}
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "<html" not in serialized
+    assert "<body" not in serialized
 
 
 async def test_plan_handoff_waits_for_approval_then_approved(client, monkeypatch):
