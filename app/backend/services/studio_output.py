@@ -11,11 +11,19 @@ from copy import deepcopy
 from html import escape
 from typing import Optional, Protocol
 
-from services import ai_usage, aihub, artifact_patching, studio_ai
+from services import agent_prompts, ai_usage, aihub, artifact_patching, studio_ai
 from services.studio_examples import fixture as example_fixture
 
 # 向后兼容的公开出口：历史调用方（测试、宿主注入）依赖 studio_output.fixture。
 fixture = example_fixture
+
+
+def _role_instruction(kwargs: dict, stage: str) -> Optional[str]:
+    """按编排器下发的 ``agent_role`` 取角色指令；开关关闭时返回 None。"""
+    role_key = kwargs.get("agent_role")
+    if not role_key:
+        return None
+    return agent_prompts.instruction_for(str(role_key), stage) or None
 
 
 def _ai_enabled() -> bool:
@@ -144,6 +152,9 @@ class RealOutputProvider:
             "context": "" if change_context else (kwargs.get("tools_context") or kwargs.get("context", "")),
             "profile": kwargs.get("profile"),
         }
+        role_instruction = _role_instruction(kwargs, "plan")
+        if role_instruction:
+            plan_kwargs["role_instruction"] = role_instruction
         if kwargs.get("project_context") and not change_context:
             plan_kwargs["project_context"] = kwargs["project_context"]
         if change_context:
@@ -151,8 +162,12 @@ class RealOutputProvider:
         return await studio_ai.generate_plan(requirement, **plan_kwargs)
 
     async def questions(self, requirement: str, **kwargs) -> dict:
+        extra = {}
+        role_instruction = _role_instruction(kwargs, "plan")
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
         return await studio_ai.generate_questions(
-            requirement, profile=kwargs.get("profile")
+            requirement, profile=kwargs.get("profile"), **extra
         )
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
@@ -164,6 +179,9 @@ class RealOutputProvider:
             extra["project_context"] = kwargs["project_context"]
         if change_context:
             extra["change_context"] = change_context
+        role_instruction = _role_instruction(kwargs, "outline")
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
         return await studio_ai.generate_outline(
             requirement, plan, profile=kwargs.get("profile"), **extra
         )
@@ -177,6 +195,9 @@ class RealOutputProvider:
             extra["project_context"] = kwargs["project_context"]
         if change_context:
             extra["change_context"] = change_context
+        role_instruction = _role_instruction(kwargs, "artifact")
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
         return await studio_ai.generate_artifact(
             requirement,
             plan,
@@ -188,12 +209,17 @@ class RealOutputProvider:
 
     async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict:
         change_context = kwargs.get("change_context")
+        extra = {}
+        role_instruction = _role_instruction(kwargs, "outline")
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
         return await studio_ai.generate_outline_patch(
             requirement,
             parent_outline,
             revision_note=kwargs.get("revision_note", ""),
             profile=kwargs.get("profile"),
             change_context=change_context,
+            **extra,
         )
 
     async def section_patch(
@@ -206,6 +232,10 @@ class RealOutputProvider:
         design_tokens: str,
         **kwargs,
     ) -> str:
+        extra = {}
+        role_instruction = _role_instruction(kwargs, "artifact")
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
         return await studio_ai.generate_section_patch(
             requirement,
             plan,
@@ -215,6 +245,7 @@ class RealOutputProvider:
             design_tokens,
             profile=kwargs.get("profile"),
             change_context=kwargs.get("change_context"),
+            **extra,
         )
 
     async def confirm_feature_removal(

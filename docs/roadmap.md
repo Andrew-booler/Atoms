@@ -1,6 +1,6 @@
  # Atoms Studio 后续路线图
 
-> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排、@mention/角色、问题卡与 Reviewer 质检增量（计划卡/版本卡沿用现有交互，LangGraph 编排未做），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
+> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排、@mention/角色、问题卡、Reviewer 质检与按角色提示词注入（计划卡/版本卡沿用现有交互，LangGraph 编排未做），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
 >
 > 参考来源：Atoms 官网 atomsai.com 与帮助中心 help.atoms.dev 的 Agent 协作、集成、代码编辑、发布等文档。
 
@@ -442,7 +442,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
   - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
   - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
-  - 后续增量：计划卡与版本卡的交互细节统一（已完成，沿用现有 `PlanCard` 与预览区版本卡，不另建范式）、Reviewer 质检节点的交接记录（已完成，见下条）、LangGraph 或 checkpoint 编排、按角色的真实 prompt 注入。
+  - 后续增量：计划卡与版本卡的交互细节统一（已完成，沿用现有 `PlanCard` 与预览区版本卡，不另建范式）、Reviewer 质检节点的交接记录（已完成，见下条）、按角色的真实 prompt 注入（已完成，见下条）、LangGraph 或 checkpoint 编排。
   - **实现结果（问题卡 Question Card，2026-12-15）**：
     - 新增 `services/question_card.py`：问题与答案校验（最多 3 问、逐题必答、拒绝未知 id）、问答落库结构与需求拼装，全部纯函数。
     - provider 新增 `questions(requirement)` 契约：Mock 固定追问 2 问，Real 走 `studio_ai.generate_questions` 新增提示词；问题由计划阶段角色生成，`@mention` 校验与计划阶段一致。
@@ -462,6 +462,12 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
     - 编排器新增 `review(html, source=...)`：开关关闭时直接返回 `None`（零扫描、零写入）；开启时写一条 `stage="review"`、`from_role="engineer"`、`to_role="reviewer"` 的交接记录，通过写 `completed`，结构不完整或存在阻断级发现写 `failed`，payload 仅含判定与计数摘要。
     - 错误码复用既有 `STUDIO_ARTIFACT_INVALID`，不新增错误码；质检只做审计与观测，不阻断产物保存与预览，质检异常一律降级为跳过记录。
     - 产物构建路由与 `/changes` 生成路径在 HTML 校验通过后触发质检，并通过既有 `log` 事件输出一行摘要，不新增 SSE 事件类型；手动编辑（源码编辑与 `/changes` 的 `html` 分支）不经 Agent，不产生 `review` 记录。
+    - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
+  - **实现结果（按角色提示词注入，2026-12-15）**：
+    - 新增 `services/agent_prompts.py`：`ROLE_INSTRUCTIONS` 为每个角色的声明阶段提供中文指令（Team Leader / Product Manager / Data Analyst / Deep Researcher → plan，Architect → outline，Engineer → artifact；Reviewer 不参与生成，无指令），`instruction_for` 纯函数按 `角色 + 阶段` 取值，未知角色或未声明阶段返回空串。
+    - `services/studio_ai.py` 的 plan / questions / outline / outline_patch / section_patch / artifact 六个入口新增可选 `role_instruction`，通过 `_with_role` 追加到系统提示词末尾；未提供时原样返回，旧提示词逐字不变（artifact 的修复重试同样携带角色指令）。
+    - `RealOutputProvider` 读取编排器下发的 `agent_role`，换算为角色指令后仅在非空时向 `studio_ai` 追加该关键字；开关关闭时编排器不传 `agent_role`，provider 参数与提示词均与旧版一致。
+    - `@mention` 指派因此真正改变模型行为：plan 由被指派角色（如 Product Manager / Data Analyst）执行对应指令，outline / artifact 仍按阶段绑定 Architect / Engineer；LangGraph 或 checkpoint 编排留待后续批次。
     - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
 - **与 Phase 18 的关系（2026-12-08）**：Phase 18 先统一 Iteration / Version 语义；Phase 5 的版本卡、交接记录与审批应复用该语义，不再另建版本来源。
 

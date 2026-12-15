@@ -108,6 +108,36 @@ async def test_review_handoff_summarizes_without_artifact_html(client, monkeypat
     assert "<body" not in serialized
 
 
+async def test_provider_receives_role_only_when_switch_enabled(client, monkeypatch):
+    """角色下发：开关打开时各阶段带 agent_role（含 @mention），关闭时参数与旧版一致。"""
+    monkeypatch.setenv(FLAG, "true")
+    project_id = await _create_project(client, "角色下发")
+
+    await _run_full_flow(client, project_id)
+    roles = {
+        call["stage"]: call["kwargs"].get("agent_role")
+        for call in host.state["calls"]
+    }
+    assert roles == {
+        "plan": "team_leader",
+        "outline": "architect",
+        "artifact": "engineer",
+    }
+
+    host.state["calls"].clear()
+    await client.post(
+        f"{API}/projects/{project_id}/plan", json={"requirement": "@pm 增加备注"}
+    )
+    mention_call = [call for call in host.state["calls"] if call["stage"] == "plan"][-1]
+    assert mention_call["kwargs"]["agent_role"] == "product_manager"
+
+    host.state["calls"].clear()
+    monkeypatch.delenv(FLAG, raising=False)
+    await _run_full_flow(client, project_id)
+    assert host.state["calls"]
+    assert all("agent_role" not in call["kwargs"] for call in host.state["calls"])
+
+
 async def test_plan_handoff_waits_for_approval_then_approved(client, monkeypatch):
     """④ plan 完成 → awaiting_approval；进入 outline（用户确认）→ approved。"""
     monkeypatch.setenv(FLAG, "true")

@@ -98,6 +98,12 @@ SECTION_PATCH_SYSTEM = """你是前端增量修改助手。只输出本次真正
 """
 
 
+def _with_role(system: str, role_instruction: Optional[str]) -> str:
+    """把角色指令追加到系统提示词；未提供时原样返回，保证旧路径逐字一致。"""
+    text = (role_instruction or "").strip()
+    return f"{system}\n\n{text}" if text else system
+
+
 def _profile(profile: Optional[str]) -> Dict[str, str]:
     key = (profile or DEFAULT_PROFILE).strip()
     return MODEL_PROFILES.get(key, MODEL_PROFILES[DEFAULT_PROFILE])
@@ -359,6 +365,7 @@ async def generate_plan(
     profile: Optional[str] = None,
     project_context: Optional[str] = None,
     change_context: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     project_block = ""
     if project_context and not change_context:
@@ -382,7 +389,8 @@ async def generate_plan(
 
 要求：steps 为 3-5 个，必须是实现该需求真正需要的步骤，不要写“需求分析”这种空话。"""
     payload = await _gentxt_json(
-        PROMPT_SYSTEM, user, stage="plan", profile=profile,
+        _with_role(PROMPT_SYSTEM, role_instruction),
+        user, stage="plan", profile=profile,
         max_completion_tokens=_stage_request_tokens("plan"), required=["summary", "steps"],
     )
     return _normalize_plan(payload)
@@ -392,6 +400,7 @@ async def generate_questions(
     requirement: str,
     *,
     profile: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """问题卡：让模型判断需求是否缺少必要信息，最多提出 3 个澄清问题。"""
     user = f"""判断下面这条原型需求是否缺少必要信息。
@@ -403,7 +412,7 @@ async def generate_questions(
 
 要求：最多 3 个问题；只问真正影响实现且需求未说明的信息；信息足够时返回空数组。"""
     return await _gentxt_json(
-        PROMPT_SYSTEM,
+        _with_role(PROMPT_SYSTEM, role_instruction),
         user,
         stage="plan",
         profile=profile,
@@ -420,6 +429,7 @@ async def generate_outline(
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
     change_context: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     tools_block = ""
     if tools_context and not change_context:
@@ -448,7 +458,8 @@ async def generate_outline(
 
 要求：sections 为 3-5 个；内容要具体，能直接写成界面，不要抽象占位。"""
     payload = await _gentxt_json(
-        PROMPT_SYSTEM, user, stage="outline", profile=profile,
+        _with_role(PROMPT_SYSTEM, role_instruction),
+        user, stage="outline", profile=profile,
         max_completion_tokens=_stage_request_tokens("outline"), required=["title", "sections"],
     )
     return _normalize_outline(payload)
@@ -461,6 +472,7 @@ async def generate_outline_patch(
     revision_note: str = "",
     profile: Optional[str] = None,
     change_context: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """基于父 Outline 生成 add/update/remove 操作，而不是重写整份 Outline。"""
     change_block = ""
@@ -481,7 +493,7 @@ async def generate_outline_patch(
 
 不要输出完整 Outline，只输出操作。"""
     return await _gentxt_json(
-        PROMPT_SYSTEM,
+        _with_role(PROMPT_SYSTEM, role_instruction),
         user,
         stage="outline",
         profile=profile,
@@ -500,6 +512,7 @@ async def generate_section_patch(
     *,
     profile: Optional[str] = None,
     change_context: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> str:
     """只为受影响分节生成替换块，输出由确定性逻辑应用到父 HTML。"""
     change_block = ""
@@ -519,7 +532,7 @@ async def generate_section_patch(
 
 只输出 add/update 区块，每个区块使用父 Outline 的 key 作为标记 id。"""
     return await _gentxt(
-        SECTION_PATCH_SYSTEM,
+        _with_role(SECTION_PATCH_SYSTEM, role_instruction),
         user,
         stage="artifact",
         profile=profile,
@@ -538,6 +551,7 @@ async def generate_artifact(
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
     change_context: Optional[str] = None,
+    role_instruction: Optional[str] = None,
 ) -> str:
     context_block = ""
     if context and not change_context:
@@ -578,14 +592,18 @@ async def generate_artifact(
 界面语言与需求语言保持一致。现在直接输出 HTML。"""
 
     raw = await _gentxt(
-        ARTIFACT_SYSTEM, user, stage="artifact", profile=profile,
-        max_completion_tokens=_stage_request_tokens("artifact"), temperature=0.7,
+        _with_role(ARTIFACT_SYSTEM, role_instruction),
+        user,
+        stage="artifact",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("artifact"),
+        temperature=0.7,
     )
     try:
         return sanitize_html(raw)
     except ValueError:
         repaired = await _gentxt(
-            ARTIFACT_SYSTEM,
+            _with_role(ARTIFACT_SYSTEM, role_instruction),
             "上一次输出不是完整 HTML。请重新输出完整文档，从 <!DOCTYPE html> 开始、到 </html> 结束，只输出 HTML。\n\n需求："
             + requirement,
             stage="artifact",
