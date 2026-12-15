@@ -573,7 +573,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 启动参数：`docker run --rm -i --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges` + 内存/CPU/pids/用户限制 + 只读 bind mount；不挂 Docker socket、不传 `-e` 宿主环境变量；Windows 路径先 `realpath + normcase`（统一盘符大小写与分隔符）再做根目录包含判断。
   - 失败映射：docker 不存在、镜像启动失败、连接异常统一映射为 `TOOL_SOURCE_UNAVAILABLE`/`TOOL_TIMEOUT` 固定错误码，错误文案不透出内部细节。
   - **安全边界（仍未覆盖）**：没有 egress allowlist——`--network none` 等于完全断网，需要访问外部 API 的场景本批不支持；挂载只靠根目录白名单，放行宿主目录需自行承担 Docker socket/敏感目录风险；生产建议 rootless Docker 或独立 VM，且保持 `APP_MCP_ENABLED` 默认关闭。
-  - 测试：`tests/unit/test_mcp_sandbox.py` 12 条（配置校验、host 拒绝、挂载越界/socket、network 拒绝、参数硬化、资源限制、缺镜像、启动失败、Windows 路径大小写），全部替身，零真实 Docker。
+  - 测试：`tests/unit/test_mcp_sandbox.py` 12 条（配置校验、host 拒绝、挂载越界/socket、network 拒绝、参数硬化、资源限制、缺镜像、启动失败、Windows 路径大小写），全部替身，零真实 Docker；另做了一次真实 Docker 验证（Docker 29.10.1：`busybox:latest` 最小容器退出码 0、非 root、根文件系统只读、外网阻断、Windows bind mount 可读；`atoms-mcp-verify:1` 镜像内完成 `tools/list`/`tools/call` 一轮端到端）。详见 [实施记录](实施记录/2026-W51.md)）。
   - 后续增量：egress allowlist/代理、真实容器端到端验证、远程 transport、外部连接器适配器、写工具确认卡。
 
 ### Phase 7：安全扫描与质量门禁
