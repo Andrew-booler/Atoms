@@ -550,6 +550,15 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 迁移链路：`alembic/env.py` 补读 `app/.env` 与 `app/backend/.env`（只补缺失、不覆盖、不回显密钥），连接串按 `alembic.ini` → `ALEMBIC_DATABASE_URL` → `DATABASE_URL` 解析；新增 `scripts/db-migrate.ps1` 统一入口（读取 .env、校验 heads 唯一、执行 upgrade、输出掩码目标）；开发库已实际升级到 `p6k7l8m9n0a` 并核对表结构。
   - 执行安全：`ToolLoopRunner` 生产路径必须提供 `db` 或 `settings_loader`，缺失时直接报错；单测注入 fake store，不再以 `None` 跳过用户开关加载。
   - 后续增量：MCP 客户端与连接器适配器、写工具确认卡与按工具级预算。
+- **实现结果（第五块：MCP 客户端适配器，首期只读）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 依赖：官方 Python SDK `mcp==2.3.0` 锁版本写入 `requirements.txt`；首期只支持 `transport=stdio`，用 `mcp.Client` + `StdioServerParameters` 启动子进程；`tools/call` 不在本批。
+  - 开关与配置：`APP_MCP_ENABLED` 默认关闭（关闭时不解析配置、不导入 SDK、不建 client、不起子进程）；`APP_MCP_SERVERS` 为部署级 JSON 数组，字段 `name`（`[a-z0-9_-]`，≤40）/`transport`（仅 stdio）/`command`/`args`/`allowed_tools`/`timeout_seconds`（0–60，默认 10）/`max_result_chars`（200–20000，默认 4000）；单条非法只跳过该条并记 warning，不接受用户填写任意 URL。
+  - 适配层：`services/mcp_client.py` 定义 `MCPClient` 协议（`list_tools`）与 `StdioMCPClient`（connector 可注入，测试用假 transport）；连接、初始化、`tools/list` 失败与超时只记日志并跳过该 server，不影响主流程。
+  - 暴露规则：只把 `allowed_tools` 白名单内的工具转成 function schema，命名 `mcp:<server>:<tool>`；工具描述去控制字符并截断到 200 字符，参数只保留 `properties`/`required`（去掉 `title`），畸形 schema 直接丢弃该工具。
+  - 不信任 `readOnlyHint`：MCP 工具统一按平台只读分类（`operation=read`），白名单是唯一暴露依据，hint 仅记录不使用。
+  - 本批不接入 function-calling：`list_mcp_tool_definitions()` 目前只被单测调用，模型工具定义仍只含内置只读工具。
+  - 测试：`tests/unit/test_mcp_client.py` 12 条全 mock（开关关闭零连接、配置解析、白名单、schema、畸形丢弃、失败/超时隔离、hint 不生效）；另做一次真实 stdio 子进程端到端手工验证（未纳入自动测试）。
+  - 后续增量：`tools/call`（超时与 `max_result_chars` 裁剪）、把 MCP 工具接入 `ToolLoopRunner`、远程 transport 与连接器适配器。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

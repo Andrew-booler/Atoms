@@ -29,6 +29,9 @@ greenlet
 # auth module dependencies
 python-jose[cryptography]>=3.3.0
 
+# MCP 工具客户端（Phase 6）：官方 SDK 锁版本，升级需重新验证 tools/list 适配与 Python 兼容性
+mcp==2.3.0
+
 # aihub module dependencies
 openai==2.16.0
 sse-starlette>=1.6.0
