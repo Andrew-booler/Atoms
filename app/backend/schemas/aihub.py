@@ -29,6 +29,14 @@ class ContentPartImage(BaseModel):
     image_url: ImageUrl = Field(..., description="Image URL configuration.")
 
 
+class ToolCall(BaseModel):
+    """模型请求调用工具时返回的函数调用（arguments 保持原始 JSON 字符串）。"""
+
+    id: str = Field(default="call-0", description="Tool call identifier.")
+    name: str = Field(..., description="Tool (function) name.")
+    arguments: str = Field(default="{}", description="Raw JSON arguments string.")
+
+
 class ChatMessage(BaseModel):
     """
     Chat message format.
@@ -36,11 +44,19 @@ class ChatMessage(BaseModel):
     Supports two `content` formats:
     1. Plain text: content = "Hello"
     2. Multimodal: content = [{"type": "text", "text": "..."}, {"type": "image_url", "image_url": {"url": "..."}}]
+
+    Assistant 消息可携带 `tool_calls`，工具结果消息使用 `role="tool"` 与 `tool_call_id`。
     """
 
-    role: str = Field(..., description="Message role: system/user/assistant.")
+    role: str = Field(..., description="Message role: system/user/assistant/tool.")
     content: Union[str, List[Union[ContentPartText, ContentPartImage]]] = Field(
         ..., description="Message content: a string or a list of content parts (multimodal)."
+    )
+    tool_calls: Optional[List[ToolCall]] = Field(
+        default=None, description="Assistant tool calls requested by the model."
+    )
+    tool_call_id: Optional[str] = Field(
+        default=None, description="Identifier of the tool call this message answers."
     )
 
 
@@ -55,6 +71,12 @@ class GenTxtRequest(BaseModel):
         default=4096,
         description="Maximum tokens for the whole completion (reasoning + answer).",
     )
+    tools: Optional[List[dict]] = Field(
+        default=None, description="Function-calling tool definitions (OpenAI compatible)."
+    )
+    tool_choice: Optional[str] = Field(
+        default=None, description="Tool choice strategy, e.g. auto/none; omitted when tools is None."
+    )
 
 
 class GenTxtResponse(BaseModel):
@@ -63,6 +85,9 @@ class GenTxtResponse(BaseModel):
     content: str = Field(..., description="Generated text content.")
     model: str = Field(..., description="Name of the model used.")
     usage: Optional[dict] = Field(default=None, description="Token usage statistics.")
+    tool_calls: Optional[List[ToolCall]] = Field(
+        default=None, description="Tool calls requested by the model; empty content is expected then."
+    )
 
 
 # ==================== Generate Image ====================

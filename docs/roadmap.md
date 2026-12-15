@@ -16,7 +16,7 @@
 | 3 | 代码编辑器 | 前端嵌入 Monaco/CodeMirror，允许直接编辑 artifact 源码，保存后重跑预览。支持文件树、编辑会话、Diff 对比。 | 8 | 1-2 周 | Phase 1 | ✅ 已完成 |
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
 | 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 已完成（仅本地验证；真实模型端到端未验证） |
-| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期已完成） |
+| 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期 + function-calling 只读闭环已完成） |
 | 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期 |
 | 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过） |
 | 9 | 发布与部署 | 一键发布到公开 URL，支持自定义域名、暂停/下线、版本回滚、自托管导出。把预览产物变成可对外的正式站点。 | 13 | 2-3 周 | Phase 8, Phase 7 | 暂缓（连带于 Phase 8） |
@@ -532,7 +532,15 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 并发与超时：`APP_TOOL_MAX_CONCURRENCY` 默认 2，信号量等待计入工具超时预算，排队过久同样返回 `TOOL_TIMEOUT`(504)，避免与 AI 并发槽位叠加。
   - MCP / 连接器：仅做注册与列出预留；列表返回 `available=false`，执行返回 `TOOL_SOURCE_UNAVAILABLE`(503)，不实现真实外部调用。
   - 测试：工具框架、接口与生成链路、交接并发均通过，零真实 AI 调用；详见 [实施记录](实施记录/2026-W45.md)。
-  - 后续增量：MCP 客户端与连接器适配器、前端工具选择器与写工具确认卡、Agent function-calling、按租户的工具级开关。
+  - 后续增量：MCP 客户端与连接器适配器、前端工具选择器与写工具确认卡、按租户的工具级开关。
+- **实现结果（第三块：Agent function-calling 只读闭环）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 暴露：`APP_TOOL_FRAMEWORK_ENABLED` 打开时，把已启用、来源 `builtin`、`operation=read`、权限满足的工具按 provider function schema 暴露给模型（参数取 Pydantic JSON Schema，去掉内部 `title`，`additionalProperties=false`）；写工具与 MCP/连接器本批不暴露。
+  - 校验与执行：模型请求的工具必须属于本次暴露集合；未知/禁用/写类/非内置/权限不足分别返回 `TOOL_NOT_FOUND`/`TOOL_DISABLED`/`TOOL_CONFIRMATION_REQUIRED`/`TOOL_SOURCE_UNAVAILABLE`/`TOOL_PERMISSION_DENIED` 错误结果且不执行；已暴露工具经既有 `tool_executor`（`for_generation=True`）执行，项目级工具带 `project_id`，实现内部仍按 `user_id + project_id` 查询。
+  - 回注与上限：工具结果以 `role="tool"` 回注，复用 `sanitize_details` 脱敏并按 `APP_AGENT_TOOL_RESULT_TOKENS`（默认 320）裁剪；`APP_AGENT_TOOL_MAX_ROUNDS`（默认 2）与 `APP_AGENT_TOOL_TOKEN_BUDGET`（默认 3000）限制回合，超限分别返回 `TOOL_MAX_ROUNDS_EXCEEDED`(429) / `TOOL_BUDGET_EXCEEDED`(429)。
+  - 开关等价：关闭时 runner 不存在，不构造 schema、不发 `tools`、不改提示词，请求参数与旧版逐字一致；工具循环独立于 `APP_MULTI_AGENT_ENABLED`。
+  - checkpoint：成功步骤只追加 `tool_calls{rounds,calls,tools,errors,stop_reason}` 摘要，不存工具结果正文。
+  - 测试：单测与接口集成均通过（受控模型替身，零真实 AI）；未新增迁移，`alembic heads` 仍为 `o5j6e7f8g9h0`；详见 [实施记录](实施记录/2026-W51.md)。
+  - 后续增量：MCP 客户端与连接器适配器、前端工具选择器与写工具确认卡、按租户的工具级开关与预算。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

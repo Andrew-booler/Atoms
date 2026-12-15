@@ -26,6 +26,7 @@ from core.exceptions import AppError, ValidationError
 from services import (
     agent_handoffs,
     agent_roles,
+    agent_tool_calling,
     change_context,
     generation_tools,
     question_card,
@@ -164,6 +165,7 @@ class AgentOrchestrator:
         tool_context: Optional[generation_tools.GenerationToolContext] = None,
         project_context: Any = None,
         checkpoints: Optional[studio_checkpoints.CheckpointStore] = None,
+        tool_loop: Optional[agent_tool_calling.ToolLoopRunner] = None,
     ):
         self.provider = provider
         self.enabled = is_multi_agent_enabled() if enabled is None else enabled
@@ -171,6 +173,8 @@ class AgentOrchestrator:
         self.handoffs = handoffs if self.enabled else None
         # 工具上下文只在多 Agent 开关打开时注入；关闭时该字段不参与任何调用。
         self.tool_context = tool_context if self.enabled else None
+        # Phase 6 function-calling：独立于多 Agent 开关，由工具框架开关决定是否存在。
+        self.tool_loop = tool_loop
         # Phase 11 上下文由路由在开关打开时才创建；None 表示零额外查询。
         self.project_context = project_context
         # Phase 5 checkpoint：独立开关，关闭时强制置 None，保证零读写。
@@ -253,7 +257,7 @@ class AgentOrchestrator:
         if not self.enabled:
             # 开关关闭时 extra 恒为空，参数与既有单 Agent 路径逐字一致。
             try:
-                result = await factory(extra)
+                result = await self._call_provider(factory, extra)
             except Exception as exc:
                 await self._fail_step(
                     stage,
@@ -261,7 +265,7 @@ class AgentOrchestrator:
                     or _STAGE_FAILURE_CODES.get(stage),
                 )
                 raise
-            await self._succeed_step(stage, summarize_payload(stage, result))
+            await self._succeed_step(stage, self._step_payload(stage, result))
             return result
 
         default_role = agent_roles.role_for_stage(stage)
@@ -309,7 +313,7 @@ class AgentOrchestrator:
             params["change_context"] = built.text
             self.last_context_manifest = built.manifest
         try:
-            result = await factory(params)
+            result = await self._call_provider(factory, params)
         except Exception as exc:
             error_code = getattr(exc, "code", None) or _STAGE_FAILURE_CODES.get(stage)
             await self._record(
@@ -332,9 +336,27 @@ class AgentOrchestrator:
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         await self._succeed_step(
-            stage, {**summarize_payload(stage, result), **assignment}
+            stage, {**self._step_payload(stage, result), **assignment}
         )
         return result
+
+    async def _call_provider(self, factory: Callable[[dict], Any], params: Dict[str, Any]) -> Any:
+        """在有工具循环时把 runner 绑定到当前上下文，provider 内部据此发起工具调用。"""
+        if self.tool_loop is None:
+            return await factory(params)
+        token = agent_tool_calling.bind_runner(self.tool_loop)
+        try:
+            return await factory(params)
+        finally:
+            agent_tool_calling.reset_runner(token)
+
+    def _step_payload(self, stage: str, result: Any) -> Dict[str, Any]:
+        """checkpoint 步骤摘要：工具循环只记录轮数/工具名/错误码，不记录结果正文。"""
+        payload = summarize_payload(stage, result)
+        summary = self.tool_loop.summary() if self.tool_loop is not None else None
+        if summary:
+            payload["tool_calls"] = summary
+        return payload
 
     async def _record(self, **fields: Any) -> None:
         if self.handoffs is None:

@@ -1,0 +1,334 @@
+"""Phase 6 第三块：Agent 只读工具 function-calling 最小闭环。
+
+本模块把已启用的只读内置工具暴露为 provider 可识别的 function schema，并在
+``APP_TOOL_FRAMEWORK_ENABLED`` 打开时接管模型调用：模型请求工具 → 校验 → 经既有
+``tool_executor`` 执行 → 结果脱敏并按预算裁剪 → 回注上下文 → 有限轮循环。
+
+安全与开关约定：
+- 开关关闭（默认）：不构造 runner、不向模型发送 ``tools``、提示词与旧版逐字一致。
+- 只读：写类工具、非内置来源、禁用工具一律不暴露；即便模型点名也只返回错误结果。
+- 数据归属：项目级工具必须带 ``project_id``，工具实现内部按 ``user_id + project_id`` 查询。
+- 不泄露：错误只回传错误码与固定文案，结果复用 ``sanitize_details`` 脱敏并裁剪。
+- 上限：``APP_AGENT_TOOL_MAX_ROUNDS`` 限制工具轮数，``APP_AGENT_TOOL_TOKEN_BUDGET``
+  限制累计 token；超限返回明确业务错误，不无限循环。
+"""
+import contextvars
+import json
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core import error_codes
+from core.exceptions import AppError, sanitize_details
+from schemas.aihub import ChatMessage, ToolCall
+from services import tool_executor, tool_registry
+from services.project_context import estimate_tokens
+
+logger = logging.getLogger(__name__)
+
+MAX_ROUNDS_FLAG = "APP_AGENT_TOOL_MAX_ROUNDS"
+TOKEN_BUDGET_FLAG = "APP_AGENT_TOOL_TOKEN_BUDGET"
+RESULT_BUDGET_FLAG = "APP_AGENT_TOOL_RESULT_TOKENS"
+DEFAULT_MAX_ROUNDS = 2
+DEFAULT_TOKEN_BUDGET = 3000
+DEFAULT_RESULT_TOKENS = 320
+
+#: 结果裁剪前的最大字符数，避免单条工具结果把上下文撑爆。
+MAX_RESULT_CHARS = 4000
+
+
+@dataclass(frozen=True)
+class ToolTurn:
+    """一次模型往返：正文与（可选的）工具调用请求。"""
+
+    content: str = ""
+    tool_calls: Tuple[ToolCall, ...] = ()
+    total_tokens: int = 0
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def max_rounds() -> int:
+    return _env_int(MAX_ROUNDS_FLAG, DEFAULT_MAX_ROUNDS)
+
+
+def token_budget() -> int:
+    return _env_int(TOKEN_BUDGET_FLAG, DEFAULT_TOKEN_BUDGET)
+
+
+def result_token_budget() -> int:
+    return _env_int(RESULT_BUDGET_FLAG, DEFAULT_RESULT_TOKENS)
+
+
+def _strip_titles(value: Any) -> Any:
+    """去掉 JSON Schema 里的 title 等展示字段，避免把内部模型类名暴露给模型。"""
+    if isinstance(value, dict):
+        return {
+            key: _strip_titles(item)
+            for key, item in value.items()
+            if key not in ("title", "description")
+        }
+    if isinstance(value, list):
+        return [_strip_titles(item) for item in value]
+    return value
+
+
+def _parameters(spec: tool_registry.ToolSpec) -> Dict[str, Any]:
+    schema = _strip_titles(spec.input_model.model_json_schema())
+    return {
+        "type": "object",
+        "properties": schema.get("properties") or {},
+        "required": list(schema.get("required") or []),
+        "additionalProperties": False,
+    }
+
+
+def exposed_tools() -> List[tool_registry.ToolSpec]:
+    """当前请求可暴露给模型的工具：开关打开、只读、内置、未禁用且权限满足。"""
+    if not tool_executor.is_tool_framework_enabled():
+        return []
+    permissions = tool_executor.permissions_for_user(None)
+    specs: List[tool_registry.ToolSpec] = []
+    for spec in tool_executor.list_available_tools():
+        if spec.operation != tool_registry.TOOL_OPERATION_READ:
+            continue
+        if spec.source != tool_registry.TOOL_SOURCE_BUILTIN:
+            continue
+        if not tool_executor.is_tool_available(spec):
+            continue
+        if spec.permission not in permissions:
+            continue
+        specs.append(spec)
+    return specs
+
+
+def tool_definitions() -> List[Dict[str, Any]]:
+    """provider 可识别的 function-calling schema 列表。"""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": _parameters(spec),
+            },
+        }
+        for spec in exposed_tools()
+    ]
+
+
+def _clip(value: Any, budget_tokens: int) -> Any:
+    """按 token 预算裁剪工具结果；超预算时只保留截断预览。"""
+    cleaned = sanitize_details(value)
+    try:
+        text = json.dumps(cleaned, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"truncated": True, "preview": str(cleaned)[:200]}
+    if len(text) > MAX_RESULT_CHARS or estimate_tokens(text) > budget_tokens:
+        budget_chars = max(80, budget_tokens * 2)
+        return {"truncated": True, "preview": text[:budget_chars]}
+    return cleaned
+
+
+def _error_result(name: str, code: str, message: str) -> Dict[str, Any]:
+    """统一错误结果：只回错误码与固定文案，不透出异常与内部实现。"""
+    return {"ok": False, "tool": name, "error": code, "message": message}
+
+
+@dataclass(frozen=True)
+class _CallRecord:
+    tool: str
+    ok: bool
+    error: Optional[str] = None
+
+
+_RUNNER: contextvars.ContextVar[Optional["ToolLoopRunner"]] = contextvars.ContextVar(
+    "agent_tool_runner", default=None
+)
+
+
+def bind_runner(runner: Optional["ToolLoopRunner"]):
+    return _RUNNER.set(runner)
+
+
+def reset_runner(token) -> None:
+    _RUNNER.reset(token)
+
+
+def current_runner() -> Optional["ToolLoopRunner"]:
+    return _RUNNER.get()
+
+
+class ToolLoopRunner:
+    """绑定一次生成请求的只读工具循环。``db`` 与归属由调用方保证。"""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        project_id: Optional[int],
+        run_id: Optional[str] = None,
+        rounds: Optional[int] = None,
+        tokens: Optional[int] = None,
+        result_tokens: Optional[int] = None,
+    ):
+        self.db = db
+        self.user_id = user_id
+        self.project_id = project_id
+        self.run_id = run_id
+        self.max_rounds = rounds or max_rounds()
+        self.token_budget = tokens or token_budget()
+        self.result_tokens = result_tokens or result_token_budget()
+        self._tools = tool_definitions()
+        self._allowed = {spec.name for spec in exposed_tools()}
+        self._calls: List[_CallRecord] = []
+        self._rounds = 0
+        self._stop_reason: Optional[str] = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self._tools)
+
+    @property
+    def tools(self) -> List[Dict[str, Any]]:
+        return self._tools
+
+    def summary(self) -> Optional[Dict[str, Any]]:
+        """checkpoint / 交接记录只存摘要，不存完整工具结果。"""
+        if not self._calls and not self._stop_reason:
+            return None
+        return {
+            "rounds": self._rounds,
+            "calls": len(self._calls),
+            "tools": sorted({record.tool for record in self._calls}),
+            "errors": sorted({record.error for record in self._calls if record.error}),
+            "stop_reason": self._stop_reason,
+        }
+
+    def _rejection(self, name: str) -> str:
+        """模型点名了未暴露工具时给出精确错误码，绝不执行。"""
+        spec = tool_registry.get_tool(name)
+        if spec is None:
+            return error_codes.TOOL_NOT_FOUND
+        if name in tool_executor.disabled_tools():
+            return error_codes.TOOL_DISABLED
+        if spec.operation != tool_registry.TOOL_OPERATION_READ:
+            return error_codes.TOOL_CONFIRMATION_REQUIRED
+        if spec.source != tool_registry.TOOL_SOURCE_BUILTIN:
+            return error_codes.TOOL_SOURCE_UNAVAILABLE
+        return error_codes.TOOL_PERMISSION_DENIED
+
+    async def _invoke(self, call: ToolCall) -> Dict[str, Any]:
+        name = call.name
+        if name not in self._allowed:
+            # 未暴露的工具（未知、禁用、写类、非内置或权限不足）一律拒绝执行。
+            code = self._rejection(name)
+            self._calls.append(_CallRecord(name, False, error=code))
+            return _error_result(name, code, error_codes.ERROR_MESSAGES[code])
+
+        try:
+            arguments = json.loads(call.arguments or "{}")
+        except (TypeError, json.JSONDecodeError):
+            arguments = None
+        if not isinstance(arguments, dict):
+            self._calls.append(_CallRecord(name, False, error_codes.TOOL_INPUT_INVALID))
+            return _error_result(
+                name,
+                error_codes.TOOL_INPUT_INVALID,
+                error_codes.ERROR_MESSAGES[error_codes.TOOL_INPUT_INVALID],
+            )
+
+        try:
+            result = await tool_executor.execute_tool(
+                name,
+                context=tool_executor.ToolContext(
+                    db=self.db,
+                    user_id=self.user_id,
+                    project_id=self.project_id,
+                    run_id=self.run_id,
+                ),
+                permissions=tool_executor.permissions_for_user(None),
+                raw_input=arguments,
+                for_generation=True,
+            )
+        except AppError as exc:
+            self._calls.append(_CallRecord(name, False, error=exc.code))
+            return _error_result(name, exc.code, exc.message)
+        except Exception:  # noqa: BLE001 - 工具失败不得中断生成
+            logger.exception("模型工具调用失败：%s", name)
+            code = error_codes.TOOL_EXECUTION_FAILED
+            self._calls.append(_CallRecord(name, False, error=code))
+            return _error_result(name, code, error_codes.ERROR_MESSAGES[code])
+
+        self._calls.append(_CallRecord(name, True))
+        return {
+            "ok": True,
+            "tool": name,
+            "result": _clip(result.output, self.result_tokens),
+        }
+
+    async def run(
+        self,
+        messages: Sequence[ChatMessage],
+        complete: Callable[[Sequence[ChatMessage], Optional[List[Dict[str, Any]]]], Awaitable[ToolTurn]],
+        *,
+        stage: str = "",
+    ) -> str:
+        """执行有限轮工具循环并返回最终正文。
+
+        ``complete`` 为单次模型往返：入参为消息与（或为 None 的）工具定义，
+        返回 ``ToolTurn``。轮数用尽后再问一次且不提供工具，强制模型给出结论；
+        仍未产出正文则按明确错误返回，避免静默空响应。
+        """
+        working: List[ChatMessage] = list(messages)
+        spent = 0
+        while True:
+            allow_tools = self._rounds < self.max_rounds
+            turn = await complete(working, self._tools if allow_tools else None)
+            spent += max(0, turn.total_tokens)
+            if not turn.tool_calls:
+                return turn.content
+            if not allow_tools:
+                # 已达轮数上限：有正文就按降级返回，否则明确报错。
+                self._stop_reason = "max_rounds"
+                if turn.content:
+                    return turn.content
+                raise AppError(error_codes.TOOL_MAX_ROUNDS_EXCEEDED, http_status=429)
+            if spent >= self.token_budget:
+                self._stop_reason = "token_budget"
+                if turn.content:
+                    return turn.content
+                raise AppError(
+                    error_codes.TOOL_BUDGET_EXCEEDED,
+                    http_status=429,
+                    details={"stage": stage, "spent_tokens": spent},
+                )
+
+            working.append(
+                ChatMessage(
+                    role="assistant",
+                    content=turn.content or "",
+                    tool_calls=list(turn.tool_calls),
+                )
+            )
+            for call in turn.tool_calls:
+                payload = await self._invoke(call)
+                working.append(
+                    ChatMessage(
+                        role="tool",
+                        content=json.dumps(payload, ensure_ascii=False),
+                        tool_call_id=call.id or "call-0",
+                    )
+                )
+            self._rounds += 1

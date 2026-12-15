@@ -434,12 +434,54 @@ class AIHubService:
         return self.client
 
     def _convert_message(self, msg) -> dict:
-        """Convert message format and support multimodal content."""
+        """Convert message format and support multimodal content / function calling."""
         content = msg.content
         # If content is a list (multimodal), convert it to plain dicts
         if isinstance(content, list):
             content = [item.model_dump() if hasattr(item, "model_dump") else item for item in content]
-        return {"role": msg.role, "content": content}
+        payload: Dict[str, Any] = {"role": msg.role, "content": content}
+        tool_calls = getattr(msg, "tool_calls", None)
+        if tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": str(getattr(call, "id", "call-0") or "call-0"),
+                    "type": "function",
+                    "function": {
+                        "name": str(getattr(call, "name", "") or ""),
+                        "arguments": str(getattr(call, "arguments", "{}") or "{}"),
+                    },
+                }
+                for call in tool_calls
+            ]
+            # OpenAI 语义：仅请求工具调用时 assistant content 为 null。
+            if not content:
+                payload["content"] = None
+        tool_call_id = getattr(msg, "tool_call_id", None)
+        if tool_call_id:
+            payload["tool_call_id"] = tool_call_id
+        return payload
+
+    @staticmethod
+    def _extract_tool_calls(message: object) -> list:
+        """把供应商返回的 tool_calls 统一成 ``schemas.aihub.ToolCall``；无则空列表。"""
+        from schemas.aihub import ToolCall
+
+        calls = []
+        for index, item in enumerate(getattr(message, "tool_calls", None) or []):
+            function = getattr(item, "function", None)
+            if function is None:
+                continue
+            arguments = getattr(function, "arguments", "{}")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, ensure_ascii=False)
+            calls.append(
+                ToolCall(
+                    id=str(getattr(item, "id", None) or f"call-{index}"),
+                    name=str(getattr(function, "name", "") or ""),
+                    arguments=arguments or "{}",
+                )
+            )
+        return calls
 
     async def _call_provider(
         self,
@@ -475,6 +517,9 @@ class AIHubService:
             create_kwargs["timeout"] = timeout
         if extra_body:
             create_kwargs["extra_body"] = extra_body
+        if request.tools:
+            create_kwargs["tools"] = request.tools
+            create_kwargs["tool_choice"] = request.tool_choice or "auto"
 
         attempt = 0
         while True:
@@ -524,7 +569,9 @@ class AIHubService:
                 continue
 
             content = response.choices[0].message.content or ""
-            if not content.strip():
+            tool_calls = self._extract_tool_calls(response.choices[0].message)
+            # 仅请求工具调用时正文为空属正常响应，不能按空响应降级。
+            if not content.strip() and not tool_calls:
                 failures.append(ProviderFailure(provider.name, provider.model, "empty response"))
                 logger.warning("AI 供应商 %s 返回空响应，降级到下一家", provider.name)
                 continue
@@ -541,7 +588,12 @@ class AIHubService:
                 }
 
             _record_fallback(failures, provider)
-            return GenTxtResponse(content=content, model=provider.model, usage=usage)
+            return GenTxtResponse(
+                content=content,
+                model=provider.model,
+                usage=usage,
+                tool_calls=tool_calls or None,
+            )
 
         logger.error("AI 全部供应商失败: %s", "; ".join(f"{f.provider}: {f.reason}" for f in failures))
         raise AllProvidersFailedError(failures)

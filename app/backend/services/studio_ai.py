@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 from core import error_codes
 from core.exceptions import ProviderError
 from schemas.aihub import ChatMessage, GenTxtRequest
-from services import ai_usage
+from services import agent_tool_calling, ai_usage
 from services.aihub import (
     AI_MAX_RETRIES,
     AIHubService,
@@ -200,6 +200,46 @@ def sanitize_html(raw: str) -> str:
     return document
 
 
+async def _chat_turn(
+    service: Any,
+    spec: Dict[str, str],
+    messages: List[ChatMessage],
+    tools: Optional[List[Dict[str, Any]]],
+    *,
+    stage: str,
+    max_completion_tokens: int,
+    temperature: float,
+    request_timeout: float,
+) -> "agent_tool_calling.ToolTurn":
+    """单次模型往返（可选携带工具定义），空正文且无工具请求时退避重试。"""
+    request = GenTxtRequest(
+        messages=messages,
+        model=spec["id"],
+        max_completion_tokens=max_completion_tokens,
+        temperature=temperature,
+        tools=tools,
+        tool_choice="auto" if tools else None,
+    )
+    for attempt in range(AI_MAX_RETRIES + 1):
+        response = await service.gentxt(request, timeout=request_timeout)
+        # 阶段级 token 用量：模拟提供者没有 usage 时不会累加，最终为 None。
+        ai_usage.record_usage(getattr(response, "usage", None))
+        content = (response.content or "").strip()
+        tool_calls = tuple(getattr(response, "tool_calls", None) or ())
+        if content or tool_calls:
+            tokens = int((getattr(response, "usage", None) or {}).get("total_tokens") or 0)
+            return agent_tool_calling.ToolTurn(
+                content=content, tool_calls=tool_calls, total_tokens=tokens
+            )
+        delay = _backoff_seconds(attempt)
+        logger.warning(
+            "AI 返回空响应，第 %d/%d 次退避重试，等待 %.2f 秒",
+            attempt + 1, AI_MAX_RETRIES, delay,
+        )
+        await asyncio.sleep(delay)
+    return agent_tool_calling.ToolTurn()
+
+
 async def _gentxt(
     system: str,
     user: str,
@@ -212,33 +252,43 @@ async def _gentxt(
     spec = _profile(profile)
     # 档位绑定的供应商排最前；降级家各自使用自己的模型，模型名不跨家发送。
     service = AIHubService(providers=providers_for(spec.get("provider") or None, spec.get("id")))
-    request = GenTxtRequest(
-        messages=[
-            ChatMessage(role="system", content=system),
-            ChatMessage(role="user", content=user),
-        ],
-        model=spec["id"],
-        max_completion_tokens=max_completion_tokens,
-        temperature=temperature,
-    )
+    messages = [
+        ChatMessage(role="system", content=system),
+        ChatMessage(role="user", content=user),
+    ]
     # 阶段级超时：artifact 默认 120s（上游实测 46–80s），plan/outline 维持 60s，
     # 避免所有阶段都长时间占用供应商并发槽位；可用 APP_AI_STAGE_<STAGE>_TIMEOUT 覆盖。
     request_timeout = stage_timeout(stage)
-    # 免费模型偶发返回空响应，视为瞬时失败并按指数退避重试。
-    for attempt in range(AI_MAX_RETRIES + 1):
-        response = await service.gentxt(request, timeout=request_timeout)
-        # 阶段级 token 用量：模拟提供者没有 usage 时不会累加，最终为 None。
-        ai_usage.record_usage(getattr(response, "usage", None))
-        content = (response.content or "").strip()
-        if content:
-            return content
-        delay = _backoff_seconds(attempt)
-        logger.warning(
-            "AI 返回空响应，第 %d/%d 次退避重试，等待 %.2f 秒",
-            attempt + 1, AI_MAX_RETRIES, delay,
+    runner = agent_tool_calling.current_runner()
+    if runner is not None and runner.active:
+        # 工具循环：请求参数增加 tools，结果回注后继续有限轮往返。
+        return await runner.run(
+            messages,
+            lambda turns, tools: _chat_turn(
+                service,
+                spec,
+                turns,
+                tools,
+                stage=stage,
+                max_completion_tokens=max_completion_tokens,
+                temperature=temperature,
+                request_timeout=request_timeout,
+            ),
+            stage=stage,
         )
-        await asyncio.sleep(delay)
-    return ""
+    # 开关关闭或无可用工具：请求体与旧版逐字一致（tools 为 None 时不写入请求）。
+    return (
+        await _chat_turn(
+            service,
+            spec,
+            messages,
+            None,
+            stage=stage,
+            max_completion_tokens=max_completion_tokens,
+            temperature=temperature,
+            request_timeout=request_timeout,
+        )
+    ).content
 
 
 async def _gentxt_json(

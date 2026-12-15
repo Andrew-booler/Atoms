@@ -82,6 +82,7 @@ from schemas.studio import (
 from services import (
     agent_handoffs,
     agent_orchestrator,
+    agent_tool_calling,
     ai_usage,
     ai_usage_store,
     artifact_patching,
@@ -404,6 +405,14 @@ def _agent_runner(
         if studio_checkpoints.is_checkpoint_enabled()
         else None
     )
+    # Phase 6 function-calling：独立于多 Agent 开关，仅由工具框架开关控制。
+    tool_loop = (
+        agent_tool_calling.ToolLoopRunner(
+            db, user_id=user_id, project_id=project_id, run_id=run_id
+        )
+        if tool_executor.is_tool_framework_enabled()
+        else None
+    )
     return agent_orchestrator.AgentOrchestrator(
         provider,
         enabled=enabled,
@@ -411,6 +420,7 @@ def _agent_runner(
         tool_context=tool_context,
         project_context=context_builder,
         checkpoints=checkpoint_store,
+        tool_loop=tool_loop,
     )
 
 
