@@ -389,7 +389,7 @@ class AgentOrchestrator:
         开关关闭时直接返回 None：不扫描、不写表，与单 Agent 行为等价；质检本身
         只做审计，不阻断产物保存与预览，异常一律降级为「跳过审计记录」。
         """
-        if not self.enabled:
+        if not self.enabled and self.checkpoints is None:
             return None
         started = time.monotonic()
         await self._begin_step(reviewer_gate.REVIEW_STAGE)

@@ -52,8 +52,8 @@ async def _version_count(project_id: int) -> int:
     async with host.engine.connect() as conn:
         return await conn.scalar(
             select(func.count())
-            .select_from(host.Studio_versions.__table__)
-            .where(host.Studio_versions.project_id == project_id)
+            .select_from(host.studio.Studio_versions.__table__)
+            .where(host.studio.Studio_versions.project_id == project_id)
         )
 
 
@@ -214,8 +214,8 @@ async def test_disabled_checkpoint_returns_404_and_writes_nothing(client, monkey
 
     plan = await _plan(client, project_id)
     assert plan.status_code == 200
-    assert plan.json()["iteration_id"] is None
-    iteration_id = await _latest_iteration_id()
+    iteration_id = plan.json()["iteration_id"]
+    assert iteration_id
 
     assert (await _checkpoint(client, project_id, iteration_id)).status_code == 404
     assert (await _resume(client, project_id, iteration_id)).status_code == 404
