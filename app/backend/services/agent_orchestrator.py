@@ -30,6 +30,7 @@ from services import (
     generation_tools,
     question_card,
     reviewer_gate,
+    studio_checkpoints,
 )
 from services.agent_roles import AgentRole
 
@@ -162,6 +163,7 @@ class AgentOrchestrator:
         handoffs: Optional[agent_handoffs.HandoffRecorder] = None,
         tool_context: Optional[generation_tools.GenerationToolContext] = None,
         project_context: Any = None,
+        checkpoints: Optional[studio_checkpoints.CheckpointStore] = None,
     ):
         self.provider = provider
         self.enabled = is_multi_agent_enabled() if enabled is None else enabled
@@ -171,6 +173,10 @@ class AgentOrchestrator:
         self.tool_context = tool_context if self.enabled else None
         # Phase 11 上下文由路由在开关打开时才创建；None 表示零额外查询。
         self.project_context = project_context
+        # Phase 5 checkpoint：独立开关，关闭时强制置 None，保证零读写。
+        self.checkpoints = (
+            checkpoints if studio_checkpoints.is_checkpoint_enabled() else None
+        )
         # Phase 18：最近一次 ChangeContext manifest，供路由在同一事务内落库。
         self.last_context_manifest: Optional[Dict[str, Any]] = None
 
@@ -195,8 +201,18 @@ class AgentOrchestrator:
         role = next(
             (item for item in mentions.roles if "plan" in item.stages), default_role
         )
-        raw = await provider_method(requirement, agent_role=role.key, **kwargs)
-        return question_card.normalize_questions(raw)
+        await self._begin_step("questions")
+        try:
+            raw = await provider_method(requirement, agent_role=role.key, **kwargs)
+        except Exception as exc:
+            await self._fail_step(
+                "questions",
+                error_code=getattr(exc, "code", None) or error_codes.AGENT_QUESTION_FAILED,
+            )
+            raise
+        questions = question_card.normalize_questions(raw)
+        await self._succeed_step("questions", {"count": len(questions)})
+        return questions
 
     def _previous_role(self, stage: str) -> Optional[AgentRole]:
         index = PIPELINE_STAGES.index(stage)
@@ -233,9 +249,20 @@ class AgentOrchestrator:
             extra["change_context"] = built.text
             self.last_context_manifest = built.manifest
 
+        await self._begin_step(stage)
         if not self.enabled:
             # 开关关闭时 extra 恒为空，参数与既有单 Agent 路径逐字一致。
-            return await factory(extra)
+            try:
+                result = await factory(extra)
+            except Exception as exc:
+                await self._fail_step(
+                    stage,
+                    error_code=getattr(exc, "code", None)
+                    or _STAGE_FAILURE_CODES.get(stage),
+                )
+                raise
+            await self._succeed_step(stage, summarize_payload(stage, result))
+            return result
 
         default_role = agent_roles.role_for_stage(stage)
         if default_role is None:
@@ -284,15 +311,17 @@ class AgentOrchestrator:
         try:
             result = await factory(params)
         except Exception as exc:
+            error_code = getattr(exc, "code", None) or _STAGE_FAILURE_CODES.get(stage)
             await self._record(
                 stage=stage,
                 from_role=previous.key if previous else None,
                 to_role=role.key,
                 status=agent_handoffs.STATUS_FAILED,
                 payload={"reason": type(exc).__name__, **assignment},
-                error_code=getattr(exc, "code", None) or _STAGE_FAILURE_CODES.get(stage),
+                error_code=error_code,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
+            await self._fail_step(stage, error_code=error_code)
             raise
         await self._record(
             stage=stage,
@@ -301,6 +330,9 @@ class AgentOrchestrator:
             status=agent_handoffs.STATUS_COMPLETED,
             payload={**summarize_payload(stage, result), **assignment},
             duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        await self._succeed_step(
+            stage, {**summarize_payload(stage, result), **assignment}
         )
         return result
 
@@ -312,6 +344,45 @@ class AgentOrchestrator:
         except Exception:  # noqa: BLE001 - 记录失败不影响业务结果
             logger.warning("写入多 Agent 交接记录失败：%s", fields.get("stage"), exc_info=True)
 
+    async def _begin_step(self, stage: str) -> None:
+        if self.checkpoints is None:
+            return
+        try:
+            await self.checkpoints.begin(stage)
+        except Exception:  # noqa: BLE001 - checkpoint 失败不影响生成
+            logger.warning("开始 checkpoint 步骤失败：%s", stage, exc_info=True)
+
+    async def _succeed_step(self, stage: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        if self.checkpoints is None:
+            return
+        try:
+            await self.checkpoints.succeed(stage, payload)
+        except Exception:  # noqa: BLE001
+            logger.warning("完成 checkpoint 步骤失败：%s", stage, exc_info=True)
+
+    async def _fail_step(self, stage: str, *, error_code: Optional[str] = None) -> None:
+        if self.checkpoints is None:
+            return
+        try:
+            await self.checkpoints.fail(stage, error_code=error_code)
+        except Exception:  # noqa: BLE001
+            logger.warning("失败 checkpoint 步骤记录失败：%s", stage, exc_info=True)
+
+    async def attach_version(self, version_id: int) -> None:
+        """artifact 步骤只引用版本号；路由在版本落库后回填。"""
+        store = self.checkpoints
+        attach = getattr(store, "attach_version", None)
+        if attach is None:
+            return
+        try:
+            await attach(version_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("回填 artifact 版本引用失败：version=%s", version_id, exc_info=True)
+
+    async def mark_failed(self, stage: str, error_code: Optional[str] = None) -> None:
+        """路由在编排器之外判定失败（如产物结构校验）时补写步骤状态。"""
+        await self._fail_step(stage, error_code=error_code)
+
     async def review(self, html: str, *, source: str = "") -> Optional[Dict[str, Any]]:
         """Reviewer 质检：本地结构校验 + 安全扫描，并写一条 ``review`` 交接记录。
 
@@ -321,10 +392,12 @@ class AgentOrchestrator:
         if not self.enabled:
             return None
         started = time.monotonic()
+        await self._begin_step(reviewer_gate.REVIEW_STAGE)
         try:
             report = reviewer_gate.review_artifact(html, source=source)
         except Exception:  # noqa: BLE001 - 质检属观测能力，不得影响生成结果
             logger.warning("Reviewer 质检执行失败，已跳过审计记录", exc_info=True)
+            await self._fail_step(reviewer_gate.REVIEW_STAGE)
             return None
         await self._record(
             stage=reviewer_gate.REVIEW_STAGE,
@@ -339,6 +412,14 @@ class AgentOrchestrator:
             error_code=report["error_code"],
             duration_ms=int((time.monotonic() - started) * 1000),
         )
+        if report["passed"]:
+            await self._succeed_step(
+                reviewer_gate.REVIEW_STAGE, reviewer_gate.summary_payload(report)
+            )
+        else:
+            await self._fail_step(
+                reviewer_gate.REVIEW_STAGE, error_code=report["error_code"]
+            )
         return report
 
     async def plan(

@@ -1,6 +1,6 @@
  # Atoms Studio 后续路线图
 
-> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排、@mention/角色、问题卡、Reviewer 质检与按角色提示词注入（计划卡/版本卡沿用现有交互，LangGraph 编排未做），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
+> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排、@mention/角色、问题卡、Reviewer 质检、按角色提示词注入与内部 checkpoint 恢复（计划卡/版本卡沿用现有交互，LangGraph 依赖未引入），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
 >
 > 参考来源：Atoms 官网 atomsai.com 与帮助中心 help.atoms.dev 的 Agent 协作、集成、代码编辑、发布等文档。
 
@@ -108,7 +108,7 @@
 | 6 | 认证与多用户数据隔离（登录/会话 + `user_id` 过滤） | Phase 17 | 已完成（仅本地验证） | 无（依赖 Phase 16 的错误契约） | 共享账号与数据串用属事故级风险 |
 | 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（仅本地验证） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁已落地 |
 | 8 | 多版本迭代稳定性（Iteration 语义层 + `/changes` 统一入口 + 上下文分层 + 功能契约 + 版本详情/回填） | Phase 18 | 已完成（范围 1–8） | Phase 2/3/4；可复用 Phase 11 的 BM25 检索 | 已落地范围 1–8：Iteration 与版本扩展、`/changes`、L0–L3 上下文预算、Outline 补丁/分节替换、功能契约、版本详情与历史回填；下一轮进入 Phase 5 |
-| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批 + @mention 指派） | Phase 5 | 首批与 @mention 增量已完成 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
+| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批 + @mention 指派 + checkpoint 恢复） | Phase 5 | 首批、@mention、问题卡、Reviewer、角色 prompt 与内部 checkpoint 已完成 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
 | 10 | 工具与集成框架（内置工具、MCP、外部连接器） | Phase 6 | Phase 5 之后（可提前做内置工具） | Phase 4（或 Phase 5） | 多 Agent 需要工具才能落地；先内置后扩展 |
 | 11 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期 | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
 | 12 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | 暂缓 | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
@@ -442,7 +442,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 已完成 ① 角色注册表（Team Leader → Architect → Engineer → Reviewer，`services/agent_roles.py`）；② 轻量编排器与 `APP_MULTI_AGENT_ENABLED` 开关（默认关闭）；③ 阶段交接记录 `agent_handoffs`（成功/失败都写，含错误码、产物摘要、耗时）与只读查询路由；④ 审批复用现有 plan 确认（`awaiting_approval` → `approved`，超时 `expired` 仅审计不阻断）；⑤ 构建终端角色可见性（仅开关打开时下发 `agent_role`/`agent_label`）。
   - 开关关闭时：provider 参数逐字直传、不读角色表、零 `agent_handoffs` 写入，与单 Agent 行为等价。
   - 审批超时默认 1440 分钟（`APP_AGENT_APPROVAL_TIMEOUT_MINUTES`）；超时记录标记 `expired` + `AGENT_APPROVAL_EXPIRED`，后续阶段照常执行。
-  - 后续增量：计划卡与版本卡的交互细节统一（已完成，沿用现有 `PlanCard` 与预览区版本卡，不另建范式）、Reviewer 质检节点的交接记录（已完成，见下条）、按角色的真实 prompt 注入（已完成，见下条）、LangGraph 或 checkpoint 编排。
+  - 后续增量：计划卡与版本卡的交互细节统一（已完成，沿用现有 `PlanCard` 与预览区版本卡，不另建范式）、Reviewer 质检节点的交接记录（已完成，见下条）、按角色的真实 prompt 注入（已完成，见下条）、内部 checkpoint 与恢复（已完成，见下条）、后续可将 `CheckpointStore` 替换为 LangGraph checkpointer（不引入依赖）。
   - **实现结果（问题卡 Question Card，2026-12-15）**：
     - 新增 `services/question_card.py`：问题与答案校验（最多 3 问、逐题必答、拒绝未知 id）、问答落库结构与需求拼装，全部纯函数。
     - provider 新增 `questions(requirement)` 契约：Mock 固定追问 2 问，Real 走 `studio_ai.generate_questions` 新增提示词；问题由计划阶段角色生成，`@mention` 校验与计划阶段一致。
@@ -469,6 +469,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
     - `RealOutputProvider` 读取编排器下发的 `agent_role`，换算为角色指令后仅在非空时向 `studio_ai` 追加该关键字；开关关闭时编排器不传 `agent_role`，provider 参数与提示词均与旧版一致。
     - `@mention` 指派因此真正改变模型行为：plan 由被指派角色（如 Product Manager / Data Analyst）执行对应指令，outline / artifact 仍按阶段绑定 Architect / Engineer；LangGraph 或 checkpoint 编排留待后续批次。
     - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
+  - **实现结果（内部 checkpoint 与恢复，2026-12-15）**：
+    - 新增 `studio_iteration_steps` 表、模型与迁移（`o5j6e7f8g9h0`，接在 `n4i5d6e7f8g9` 之后）：记录 `iteration_id`/`user_id`/`project_id`/`stage`/`status`/`payload_json`/`attempt`/`error_code`/时间戳，唯一约束 `(iteration_id, stage, attempt)`，联合索引覆盖 `user_id + project_id + iteration_id + stage`。
+    - 新增 `services/studio_checkpoints.py`：`CheckpointStore` 协议 + `DbCheckpointStore` 实现（begin / succeed / fail / latest / steps / attach_version / clear），编排器只依赖协议，后续可替换为 LangGraph checkpointer；写失败只记日志。
+    - 编排器在 plan / questions / outline / artifact / review 边界记录步骤；payload 只存恢复所需摘要，artifact 只存 `version_id` 引用，不落 HTML。
+    - plan / questions / outline / artifact 在开关打开时提前创建并绑定 Iteration；artifact 校验失败会把步骤置 `failed`，版本落库后回填 `version_id`。
+    - 新增 `GET /projects/{id}/checkpoints/{iteration_id}` 与 `POST .../resume`：按 plan→outline→artifact 续跑，复用已保存的 plan / outline；artifact 已完成且已有 `result_version_id` 时幂等短路，不重复调用 provider、不新建版本；开关关闭或越权统一 404。
+    - 新增 `APP_STUDIO_CHECKPOINT_ENABLED`，默认关闭；关闭时零读写、零查询。未引入 LangGraph 依赖。
+    - 未新增其它迁移，`alembic heads` 唯一为 `o5j6e7f8g9h0`。
 - **与 Phase 18 的关系（2026-12-08）**：Phase 18 先统一 Iteration / Version 语义；Phase 5 的版本卡、交接记录与审批应复用该语义，不再另建版本来源。
 
 ### Phase 6：工具与集成框架

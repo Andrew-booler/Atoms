@@ -139,6 +139,8 @@ class QuestionAskResponse(BaseModel):
     #: 未追问时为 None；追问时写入一条 kind=question 的助手消息。
     message: Optional[MessageOut] = None
     model: str = ""
+    #: Phase 5 checkpoint：问题步骤归属的变更单（开关关闭时为 None）。
+    iteration_id: Optional[int] = None
 
 
 class QuestionAnswerItem(BaseModel):
@@ -385,3 +387,32 @@ class TaskQueueOut(BaseModel):
 class TaskQueueListResponse(BaseModel):
     enabled: bool = False
     tasks: List[TaskQueueOut] = []
+
+
+class CheckpointStepOut(BaseModel):
+    """单个阶段步骤：只含状态与恢复摘要，不返回产物 HTML。"""
+
+    id: int
+    stage: str
+    status: str
+    attempt: int = 1
+    error_code: Optional[str] = None
+    payload: Optional[Dict[str, Any]] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class CheckpointOut(BaseModel):
+    iteration_id: int
+    #: 恢复起点：None 表示已全部完成；开关关闭时路由直接 404。
+    resume_stage: Optional[str] = None
+    steps: List[CheckpointStepOut] = []
+
+
+class CheckpointResumeResponse(BaseModel):
+    iteration_id: int
+    #: False 表示幂等短路（已完成，未重复执行阶段或创建版本）。
+    resumed: bool = False
+    stage: Optional[str] = None
+    status: Optional[str] = None
+    version_id: Optional[int] = None

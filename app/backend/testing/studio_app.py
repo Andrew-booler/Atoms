@@ -18,6 +18,7 @@ from models.auth import User
 from models.build_events import BuildEvent
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
+from models.studio_iteration_steps import StudioIterationStep
 from models.studio_iterations import StudioIteration
 from models.task_queue import TaskQueueItem
 from models.user_ai_config import UserAIConfig
@@ -129,6 +130,7 @@ TABLES = [
     ProjectKnowledge.__table__,
     TaskQueueItem.__table__,
     StudioIteration.__table__,
+    StudioIterationStep.__table__,
 ]
 
 
@@ -186,7 +188,7 @@ async def reset():
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 

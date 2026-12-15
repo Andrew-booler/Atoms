@@ -26,7 +26,7 @@ from core.exceptions import (
 from dependencies.auth import get_current_user, get_stream_user
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
-from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, dumps_json, loads_json
+from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, StudioIteration, dumps_json, loads_json
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
 from schemas.auth import UserResponse
@@ -40,6 +40,9 @@ from schemas.studio import (
     BuildResponse,
     BuildStartResponse,
     ChangeRequest,
+    CheckpointOut,
+    CheckpointResumeResponse,
+    CheckpointStepOut,
     EditArtifactRequest,
     ExecutionResponse,
     KnowledgeEntryCreate,
@@ -88,6 +91,7 @@ from services import (
     project_context,
     question_card,
     reviewer_gate,
+    studio_checkpoints,
     task_queue,
     tool_executor,
     user_ai_config,
@@ -361,7 +365,13 @@ def _run_id(build_id: Optional[str]) -> str:
 
 
 def _agent_runner(
-    db: AsyncSession, *, user_id: str, project_id: int, run_id: str, provider: Any
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    run_id: str,
+    provider: Any,
+    iteration_id: Optional[int] = None,
 ) -> agent_orchestrator.AgentOrchestrator:
     """开关打开时附带交接记录器；关闭时 recorder=None，保证零写入。"""
     enabled = agent_orchestrator.is_multi_agent_enabled()
@@ -387,13 +397,46 @@ def _agent_runner(
         if project_context.is_project_context_enabled()
         else None
     )
+    checkpoint_store = (
+        studio_checkpoints.DbCheckpointStore(
+            db, user_id=user_id, project_id=project_id, iteration_id=iteration_id
+        )
+        if studio_checkpoints.is_checkpoint_enabled()
+        else None
+    )
     return agent_orchestrator.AgentOrchestrator(
         provider,
         enabled=enabled,
         handoffs=recorder,
         tool_context=tool_context,
         project_context=context_builder,
+        checkpoints=checkpoint_store,
     )
+
+
+async def _ensure_checkpoint_iteration(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    requirement: str,
+    change_kind: str = "initial",
+    parent_version_id: Optional[int] = None,
+    summary: Optional[str] = None,
+) -> Optional[StudioIteration]:
+    """checkpoint 开启时尽早创建 Iteration，让失败步骤也归属到可恢复的变更单。"""
+    if not studio_checkpoints.is_checkpoint_enabled():
+        return None
+    iteration = await StudioIterationsService(db).create_iteration(
+        user_id=user_id,
+        project_id=project_id,
+        change_kind=change_kind,
+        requirement=requirement,
+        parent_version_id=parent_version_id,
+        summary=summary,
+    )
+    await _commit(db)
+    return iteration
 
 
 async def _emit_review(
@@ -1462,6 +1505,14 @@ async def ask_questions(
     if not agent_orchestrator.is_multi_agent_enabled():
         return QuestionAskResponse(questions=[], message=None, model=model)
 
+    checkpoint_iteration = await _ensure_checkpoint_iteration(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        requirement=data.requirement,
+    )
+    iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
+
     async with user_ai_config.activate_user_provider(
         db, current_user.id, _config_id(data.profile)
     ) as provider:
@@ -1471,6 +1522,7 @@ async def ask_questions(
             project_id=project_id,
             run_id=_run_id(None),
             provider=studio_ai.get_provider(),
+            iteration_id=iteration_id,
         )
         try:
             questions = await orchestrator.questions(
@@ -1489,7 +1541,9 @@ async def ask_questions(
         model = provider.model if provider is not None else model
 
     if not questions:
-        return QuestionAskResponse(questions=[], message=None, model=model)
+        return QuestionAskResponse(
+            questions=[], message=None, model=model, iteration_id=iteration_id
+        )
 
     message = await _append_message(
         db,
@@ -1510,6 +1564,7 @@ async def ask_questions(
         questions=[AgentQuestion(**item) for item in questions],
         message=_message_out(message),
         model=model,
+        iteration_id=iteration_id,
     )
 
 
@@ -1606,6 +1661,50 @@ async def plan(
     await _commit(db)
     run_id = _run_id(build_id)
 
+    # checkpoint 开启时尽早创建 Iteration；重放已有计划时复用原变更单，避免重复创建。
+    checkpoint_iteration: Optional[StudioIteration] = None
+    if studio_checkpoints.is_checkpoint_enabled():
+        latest_plan = (
+            await db.execute(
+                select(Studio_messages)
+                .where(
+                    Studio_messages.project_id == project_id,
+                    Studio_messages.user_id == current_user.id,
+                    Studio_messages.kind == "plan",
+                )
+                .order_by(Studio_messages.id.desc())
+            )
+        ).scalars().first()
+        latest_user = (
+            await db.execute(
+                select(Studio_messages)
+                .where(
+                    Studio_messages.project_id == project_id,
+                    Studio_messages.user_id == current_user.id,
+                    Studio_messages.role == "user",
+                )
+                .order_by(Studio_messages.id.desc())
+            )
+        ).scalars().first()
+        latest_meta = _parse_meta(latest_plan.meta) if latest_plan is not None else {}
+        replay_match = (
+            latest_plan is not None
+            and latest_meta.get("requirement_message_id")
+            == (latest_user.id if latest_user else None)
+            and latest_meta.get("requirement") == data.requirement
+        )
+        if not replay_match:
+            checkpoint_iteration = await _ensure_checkpoint_iteration(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                requirement=data.requirement,
+                change_kind=_resolve_change_kind(
+                    data, base_version_id=data.base_version_id
+                ),
+                parent_version_id=base_version.id if base_version else None,
+            )
+
     async with _BuildStage(
         ctx, "plan", *_STAGE_TEXT["plan"],
         usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
@@ -1620,6 +1719,7 @@ async def plan(
                 project_id=project_id,
                 run_id=run_id,
                 provider=studio_ai.get_provider(),
+                iteration_id=checkpoint_iteration.id if checkpoint_iteration else None,
             )
             try:
                 raw_plan = await orchestrator.plan(
@@ -1674,17 +1774,34 @@ async def plan(
             change_kind = _resolve_change_kind(
                 data, base_version_id=data.base_version_id
             )
-            iteration = await StudioIterationsService(db).create_iteration(
-                user_id=current_user.id,
-                project_id=project_id,
-                change_kind=change_kind,
-                requirement=data.requirement,
-                revision_note=data.requirement if change_kind == "revision" else None,
-                plan=payload.model_dump(),
-                parent_version_id=base_version.id if base_version else None,
-                summary=text,
-                context_manifest=context_manifest,
-            )
+            iteration_service = StudioIterationsService(db)
+            if checkpoint_iteration is not None:
+                iteration = await iteration_service.update_iteration(
+                    checkpoint_iteration.id,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    change_kind=change_kind,
+                    requirement=data.requirement,
+                    revision_note=data.requirement if change_kind == "revision" else None,
+                    plan=payload.model_dump(),
+                    parent_version_id=base_version.id if base_version else None,
+                    summary=text,
+                    context_manifest=context_manifest,
+                )
+            else:
+                iteration = await iteration_service.create_iteration(
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    change_kind=change_kind,
+                    requirement=data.requirement,
+                    revision_note=data.requirement if change_kind == "revision" else None,
+                    plan=payload.model_dump(),
+                    parent_version_id=base_version.id if base_version else None,
+                    summary=text,
+                    context_manifest=context_manifest,
+                )
+            if iteration is None:
+                raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
             assignment = agent_orchestrator.assignment_for_requirement(data.requirement)
             message = await _append_message(
                 db,
@@ -1750,12 +1867,27 @@ async def outline(
         ).scalar_one_or_none()
         if base_version is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    iteration_id = data.iteration_id
     if data.iteration_id is not None:
         iteration = await StudioIterationsService(db).get_iteration(
             data.iteration_id, user_id=current_user.id, project_id=project_id
         )
         if iteration is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    elif studio_checkpoints.is_checkpoint_enabled():
+        checkpoint_iteration = await _ensure_checkpoint_iteration(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            requirement=data.requirement,
+            change_kind=_resolve_change_kind(
+                data,
+                base_version_id=data.base_version_id,
+                revision_note=data.requirement,
+            ),
+            parent_version_id=base_version.id if base_version else None,
+        )
+        iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
     ctx = await _build_ctx(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
@@ -1776,6 +1908,7 @@ async def outline(
                 project_id=project_id,
                 run_id=run_id,
                 provider=studio_ai.get_provider(),
+                iteration_id=iteration_id,
             )
             # 用户已确认计划并进入下一阶段：结算等待审批的记录（超时仅审计，不阻断）。
             if orchestrator.handoffs is not None:
@@ -1871,18 +2004,19 @@ async def outline(
             if context_manifest is not None:
                 context_manifest["outline_generation_mode"] = outline_mode
                 context_manifest["fallback_reason"] = fallback_reason
-        if data.iteration_id is not None and context_manifest:
+        if iteration_id is not None:
             await StudioIterationsService(db).update_iteration(
-                data.iteration_id,
+                iteration_id,
                 user_id=current_user.id,
                 project_id=project_id,
+                outline=payload.model_dump(),
                 context_manifest=context_manifest,
             )
             await _commit(db)
         return OutlineResponse(
             outline=payload,
             model=provider.model if provider is not None else studio_ai.resolve_model(data.profile),
-            iteration_id=data.iteration_id,
+            iteration_id=iteration_id,
             generation_mode=outline_mode,
             outline_mode=outline_mode,
             fallback_reason=fallback_reason,
@@ -1941,6 +2075,18 @@ async def artifact(
         base_version_id=data.base_version_id,
         revision_note=data.revision_note,
     )
+    # checkpoint 开启时提前绑定 Iteration，产物/恢复步骤都归属同一个变更单。
+    iteration_id = data.iteration_id
+    if iteration_id is None and studio_checkpoints.is_checkpoint_enabled():
+        checkpoint_iteration = await _ensure_checkpoint_iteration(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            requirement=data.requirement,
+            change_kind=change_kind,
+            parent_version_id=base_version.id if base_version else None,
+        )
+        iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
     requested_mode = (
         data.generation_mode if data.generation_mode in GENERATION_MODES else None
     )
@@ -1969,6 +2115,7 @@ async def artifact(
                 project_id=project_id,
                 run_id=run_id,
                 provider=studio_ai.get_provider(),
+                iteration_id=iteration_id,
             )
             # 直接进入产物阶段时同样结算审批；已有 outline 结算过则此处为空操作。
             if orchestrator.handoffs is not None:
@@ -2007,6 +2154,9 @@ async def artifact(
         try:
             artifact_html = validate_artifact_html(artifact_html)
         except ValueError as exc:
+            await orchestrator.mark_failed(
+                "artifact", error_code=error_codes.STUDIO_ARTIFACT_INVALID
+            )
             raise ProviderError(
                 error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
             ) from exc
@@ -2036,6 +2186,7 @@ async def artifact(
                 db, saved.artifact_html, saved.id, current_user.id
             )
             version_no = saved.version_no
+            await orchestrator.attach_version(saved.id)
             replay_response = BuildResponse(
                 project=await _summary(db, project),
                 version=VersionSummary(id=saved.id, version_no=saved.version_no, label=saved.label, created_at=saved.created_at),
@@ -2079,9 +2230,9 @@ async def artifact(
                 if feature_coverage is not None:
                     manifest["feature_contract"] = feature_coverage
                 iteration_fields["context_manifest"] = manifest
-            if data.iteration_id is not None:
+            if iteration_id is not None:
                 iteration = await iterations.update_iteration(
-                    data.iteration_id,
+                    iteration_id,
                     user_id=current_user.id,
                     project_id=project_id,
                     **iteration_fields,
@@ -2110,6 +2261,7 @@ async def artifact(
             await iterations.set_result_version(
                 iteration.id, version.id, user_id=current_user.id, project_id=project_id
             )
+            await orchestrator.attach_version(version.id)
 
             message = await _append_message(
                 db,
@@ -2364,6 +2516,7 @@ async def change(
 
     generation_mode = "full"
     requested_mode: Optional[str] = None
+    iteration_id = data.iteration_id
     if is_manual:
         if data.change_kind not in (None, "manual_edit") or data.generation_mode not in (
             None,
@@ -2394,6 +2547,16 @@ async def change(
             data.generation_mode if data.generation_mode in GENERATION_MODES else None
         )
         generation_mode = requested_mode or "full"
+        if iteration_id is None and studio_checkpoints.is_checkpoint_enabled():
+            checkpoint_iteration = await _ensure_checkpoint_iteration(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                requirement=data.requirement,
+                change_kind=change_kind,
+                parent_version_id=base_version.id if base_version else None,
+            )
+            iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
@@ -2435,6 +2598,7 @@ async def change(
                     project_id=project_id,
                     run_id=run_id,
                     provider=studio_ai.get_provider(),
+                    iteration_id=iteration_id,
                 )
                 if orchestrator.handoffs is not None:
                     await orchestrator.handoffs.approve_pending()
@@ -2472,6 +2636,10 @@ async def change(
             try:
                 artifact_html = validate_artifact_html(artifact_html)
             except ValueError as exc:
+                if orchestrator is not None:
+                    await orchestrator.mark_failed(
+                        "artifact", error_code=error_codes.STUDIO_ARTIFACT_INVALID
+                    )
                 raise ProviderError(
                     error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
                 ) from exc
@@ -2532,9 +2700,9 @@ async def change(
         if feature_coverage is not None:
             manifest["feature_contract"] = feature_coverage
         iteration_fields["context_manifest"] = manifest
-        if data.iteration_id is not None:
+        if iteration_id is not None:
             iteration = await iterations.update_iteration(
-                data.iteration_id,
+                iteration_id,
                 user_id=current_user.id,
                 project_id=project_id,
                 **iteration_fields,
@@ -2562,6 +2730,8 @@ async def change(
         await iterations.set_result_version(
             iteration.id, version.id, user_id=current_user.id, project_id=project_id
         )
+        if orchestrator is not None:
+            await orchestrator.attach_version(version.id)
 
         message = await _append_message(
             db,
@@ -2945,3 +3115,352 @@ async def _execute_artifact_task(
 task_queue.register_executor("plan", _execute_plan_task)
 task_queue.register_executor("outline", _execute_outline_task)
 task_queue.register_executor("artifact", _execute_artifact_task)
+
+
+# ---------- Phase 5：内部 checkpoint 查询与恢复 ----------
+async def _load_checkpoint_iteration(
+    db: AsyncSession, *, user_id: str, project_id: int, iteration_id: int
+) -> StudioIteration:
+    """checkpoint 关闭时统一 404；开启时按 user_id + project_id 校验归属。"""
+    if not studio_checkpoints.is_checkpoint_enabled():
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    await _load_project(db, project_id, user_id)
+    iteration = await StudioIterationsService(db).get_iteration(
+        iteration_id, user_id=user_id, project_id=project_id
+    )
+    if iteration is None:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    return iteration
+
+
+def _checkpoint_store(
+    db: AsyncSession, *, user_id: str, project_id: int, iteration_id: int
+) -> studio_checkpoints.DbCheckpointStore:
+    return studio_checkpoints.DbCheckpointStore(
+        db, user_id=user_id, project_id=project_id, iteration_id=iteration_id
+    )
+
+
+async def _checkpoint_parent_version(
+    db: AsyncSession, *, user_id: str, iteration: StudioIteration
+) -> Optional[Studio_versions]:
+    if iteration.parent_version_id is None:
+        return None
+    return (
+        await db.execute(
+            select(Studio_versions).where(
+                Studio_versions.id == iteration.parent_version_id,
+                Studio_versions.project_id == iteration.project_id,
+                Studio_versions.user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _resume_plan(
+    db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
+) -> None:
+    parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
+    async with user_ai_config.activate_user_provider(
+        db, user.id, _config_id(None)
+    ):
+        orchestrator = _agent_runner(
+            db,
+            user_id=user.id,
+            project_id=project.id,
+            run_id=f"resume-{iteration.id}",
+            provider=studio_ai.get_provider(),
+            iteration_id=iteration.id,
+        )
+        try:
+            raw_plan = await orchestrator.plan(
+                iteration.requirement,
+                project_name=project.name,
+                change_inputs=_context_inputs(
+                    project_name=project.name,
+                    parent_html=parent.artifact_html if parent else None,
+                ),
+            )
+        except AppError:
+            raise
+        except AllProvidersFailedError as exc:
+            raise ProviderError(
+                error_codes.STUDIO_PLAN_FAILED, details=_provider_details(exc)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
+    try:
+        payload = validate_plan_payload(raw_plan)
+    except ValueError as exc:
+        raise ProviderError(
+            error_codes.STUDIO_PLAN_INVALID, details={"reason": str(exc)}
+        ) from exc
+    text = _plan_to_text(payload)
+    await StudioIterationsService(db).update_iteration(
+        iteration.id,
+        user_id=user.id,
+        project_id=project.id,
+        plan=payload.model_dump(),
+        summary=text,
+        context_manifest=orchestrator.last_context_manifest,
+    )
+    latest_user = (
+        await db.execute(
+            select(Studio_messages)
+            .where(
+                Studio_messages.project_id == project.id,
+                Studio_messages.user_id == user.id,
+                Studio_messages.role == "user",
+            )
+            .order_by(Studio_messages.id.desc())
+        )
+    ).scalars().first()
+    await _append_message(
+        db,
+        project_id=project.id,
+        user_id=user.id,
+        role="assistant",
+        kind="plan",
+        content=text,
+        meta={
+            "plan": payload.model_dump(),
+            "requirement": iteration.requirement,
+            "approved": False,
+            "requirement_message_id": latest_user.id if latest_user else None,
+            "iteration_id": iteration.id,
+            "change_kind": iteration.change_kind,
+            "resumed": True,
+        },
+    )
+    await _commit(db)
+
+
+async def _resume_outline(
+    db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
+) -> None:
+    plan = iteration.plan_payload() or {}
+    async with user_ai_config.activate_user_provider(
+        db, user.id, _config_id(None)
+    ):
+        orchestrator = _agent_runner(
+            db,
+            user_id=user.id,
+            project_id=project.id,
+            run_id=f"resume-{iteration.id}",
+            provider=studio_ai.get_provider(),
+            iteration_id=iteration.id,
+        )
+        try:
+            raw = await orchestrator.outline(
+                iteration.requirement,
+                plan,
+                change_inputs=_context_inputs(
+                    project_name=project.name,
+                    plan_summary=str(plan.get("summary") or ""),
+                ),
+            )
+        except AppError:
+            raise
+        except AllProvidersFailedError as exc:
+            raise ProviderError(
+                error_codes.STUDIO_OUTLINE_FAILED, details=_provider_details(exc)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
+    try:
+        payload = validate_outline_payload(raw)
+    except ValueError as exc:
+        raise ProviderError(
+            error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
+        ) from exc
+    await StudioIterationsService(db).update_iteration(
+        iteration.id,
+        user_id=user.id,
+        project_id=project.id,
+        outline=payload.model_dump(),
+        context_manifest=orchestrator.last_context_manifest,
+    )
+    await _commit(db)
+
+
+async def _resume_artifact(
+    db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
+) -> int:
+    if iteration.result_version_id is not None:
+        return iteration.result_version_id
+    plan = iteration.plan_payload() or {}
+    outline = iteration.outline_payload() or {}
+    parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
+    async with user_ai_config.activate_user_provider(
+        db, user.id, _config_id(None)
+    ):
+        orchestrator = _agent_runner(
+            db,
+            user_id=user.id,
+            project_id=project.id,
+            run_id=f"resume-{iteration.id}",
+            provider=studio_ai.get_provider(),
+            iteration_id=iteration.id,
+        )
+        try:
+            artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                orchestrator,
+                project_name=project.name,
+                requirement=iteration.requirement,
+                plan_summary=str(plan.get("summary") or iteration.summary or ""),
+                outline=outline,
+                profile=None,
+                base_version=parent,
+                change_kind=iteration.change_kind,
+                requested_mode=None,
+            )
+        except AppError:
+            raise
+        except AllProvidersFailedError as exc:
+            raise ProviderError(
+                error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+    try:
+        artifact_html = validate_artifact_html(artifact_html)
+    except ValueError as exc:
+        await orchestrator.mark_failed(
+            "artifact", error_code=error_codes.STUDIO_ARTIFACT_INVALID
+        )
+        raise ProviderError(
+            error_codes.STUDIO_ARTIFACT_INVALID, details={"reason": str(exc)}
+        ) from exc
+    await _emit_review(None, orchestrator, artifact_html, source="resume")
+
+    latest_no = await db.scalar(
+        select(func.max(Studio_versions.version_no)).where(
+            Studio_versions.project_id == project.id,
+            Studio_versions.user_id == user.id,
+        )
+    )
+    next_no = int(latest_no or 0) + 1
+    title = str(outline.get("title") or "原型")
+    label = f"v{next_no} · {title}"
+    version = Studio_versions(
+        user_id=user.id,
+        project_id=project.id,
+        version_no=next_no,
+        label=label,
+        plan_summary=str(plan.get("summary") or iteration.summary or ""),
+        artifact_html=artifact_html,
+        iteration_id=iteration.id,
+        parent_version_id=iteration.parent_version_id,
+        outline_json=dumps_json(outline),
+        change_kind=iteration.change_kind,
+        generation_mode=generation_mode,
+    )
+    db.add(version)
+    await db.flush()
+    await StudioIterationsService(db).set_result_version(
+        iteration.id, version.id, user_id=user.id, project_id=project.id
+    )
+    await orchestrator.attach_version(version.id)
+    await StudioIterationsService(db).update_iteration(
+        iteration.id,
+        user_id=user.id,
+        project_id=project.id,
+        summary=label,
+        context_manifest=_mark_generation(context_manifest, generation_mode, fallback_reason),
+    )
+    await _commit(db)
+    return version.id
+
+
+@router.get(
+    "/projects/{project_id}/checkpoints/{iteration_id}", response_model=CheckpointOut
+)
+async def get_checkpoint(
+    project_id: int,
+    iteration_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CheckpointOut:
+    """返回步骤状态与下一个恢复起点；开关关闭或越权统一 404。"""
+    iteration = await _load_checkpoint_iteration(
+        db, user_id=current_user.id, project_id=project_id, iteration_id=iteration_id
+    )
+    store = _checkpoint_store(
+        db, user_id=current_user.id, project_id=project_id, iteration_id=iteration_id
+    )
+    rows = await store.steps()
+    resume = studio_checkpoints.resume_stage(
+        rows,
+        has_plan=iteration.plan_payload() is not None,
+        has_outline=iteration.outline_payload() is not None,
+        has_version=iteration.result_version_id is not None,
+    )
+    return CheckpointOut(
+        iteration_id=iteration.id,
+        resume_stage=resume,
+        steps=[
+            CheckpointStepOut(
+                id=row.id,
+                stage=row.stage,
+                status=row.status,
+                attempt=row.attempt,
+                error_code=row.error_code,
+                payload=store.payload_of(row),
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        ],
+    )
+
+
+@router.post(
+    "/projects/{project_id}/checkpoints/{iteration_id}/resume",
+    response_model=CheckpointResumeResponse,
+)
+async def resume_checkpoint(
+    project_id: int,
+    iteration_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CheckpointResumeResponse:
+    """从最后一个成功阶段继续；重复恢复幂等，不重复创建版本。"""
+    iteration = await _load_checkpoint_iteration(
+        db, user_id=current_user.id, project_id=project_id, iteration_id=iteration_id
+    )
+    project = await _load_project(db, project_id, current_user.id)
+    store = _checkpoint_store(
+        db, user_id=current_user.id, project_id=project_id, iteration_id=iteration_id
+    )
+    rows = await store.steps()
+    stage = studio_checkpoints.resume_stage(
+        rows,
+        has_plan=iteration.plan_payload() is not None,
+        has_outline=iteration.outline_payload() is not None,
+        has_version=iteration.result_version_id is not None,
+    )
+    if stage is None:
+        return CheckpointResumeResponse(
+            iteration_id=iteration.id,
+            resumed=False,
+            stage="artifact",
+            status="completed",
+            version_id=iteration.result_version_id,
+        )
+
+    version_id: Optional[int] = None
+    if stage == "plan":
+        await _resume_plan(db, user=current_user, project=project, iteration=iteration)
+    elif stage == "outline":
+        await _resume_outline(db, user=current_user, project=project, iteration=iteration)
+    else:
+        version_id = await _resume_artifact(
+            db, user=current_user, project=project, iteration=iteration
+        )
+    return CheckpointResumeResponse(
+        iteration_id=iteration.id,
+        resumed=True,
+        stage=stage,
+        status="completed",
+        version_id=version_id,
+    )
