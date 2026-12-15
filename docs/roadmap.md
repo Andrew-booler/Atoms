@@ -568,6 +568,13 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 连接管理：单请求内每个 server 只建一个 client，`tools/list` 与多次 `tools/call` 复用同一连接，`ToolLoopRunner.run()` 结束时统一 `aclose()`；调用异常会关闭并丢弃该连接，下次调用按需重连，避免半开连接与子进程泄漏。
   - **生产启用前必须补齐**：MCP server 由后端进程直接拉起 stdio 子进程，与后端同权限、无沙箱隔离，且 server 的 stderr 直接进入后端日志；上线前需要容器隔离与出站网络限制。
   - 后续增量：远程 transport、外部连接器适配器、写工具确认卡。
+- **实现结果（第七块：MCP 容器隔离与出站限制）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 配置扩展：`sandbox.mode`（默认 `docker`；`host` 必须 `APP_MCP_ALLOW_UNSANDBOXED=true`）、`image`（docker 必填）、`network`（本批只允许 `none`）、`mounts`（只读，宿主路径必须在 `APP_MCP_MOUNT_ROOTS` 内，拒绝 Docker socket、`..`、相对容器路径）、`memory`/`cpus`/`pids_limit`/`user`；任一项非法整条 server 跳过并记 warning。
+  - 启动参数：`docker run --rm -i --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges` + 内存/CPU/pids/用户限制 + 只读 bind mount；不挂 Docker socket、不传 `-e` 宿主环境变量；Windows 路径先 `realpath + normcase`（统一盘符大小写与分隔符）再做根目录包含判断。
+  - 失败映射：docker 不存在、镜像启动失败、连接异常统一映射为 `TOOL_SOURCE_UNAVAILABLE`/`TOOL_TIMEOUT` 固定错误码，错误文案不透出内部细节。
+  - **安全边界（仍未覆盖）**：没有 egress allowlist——`--network none` 等于完全断网，需要访问外部 API 的场景本批不支持；挂载只靠根目录白名单，放行宿主目录需自行承担 Docker socket/敏感目录风险；生产建议 rootless Docker 或独立 VM，且保持 `APP_MCP_ENABLED` 默认关闭。
+  - 测试：`tests/unit/test_mcp_sandbox.py` 12 条（配置校验、host 拒绝、挂载越界/socket、network 拒绝、参数硬化、资源限制、缺镜像、启动失败、Windows 路径大小写），全部替身，零真实 Docker。
+  - 后续增量：egress allowlist/代理、真实容器端到端验证、远程 transport、外部连接器适配器、写工具确认卡。
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

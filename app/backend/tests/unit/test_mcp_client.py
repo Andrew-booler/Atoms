@@ -79,7 +79,7 @@ async def test_disabled_by_default_makes_zero_connections(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.setenv(
         SERVERS,
-        json.dumps([{"name": "demo", "command": "python", "allowed_tools": ["search"]}]),
+        json.dumps([{"name": "demo", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]}]),
     )
     calls = []
 
@@ -110,20 +110,20 @@ def test_parse_rejects_invalid_json_and_wrong_shape(caplog):
 def test_parse_skips_invalid_entries_and_duplicates():
     raw = json.dumps(
         [
-            {"name": "Bad Name", "command": "python"},
-            {"name": "remote", "transport": "sse", "command": "python"},
+            {"name": "Bad Name", "command": "python", "sandbox": {"image": "alpine:3.20"}},
+            {"name": "remote", "transport": "sse", "command": "python", "sandbox": {"image": "alpine:3.20"}},
             {"name": "nocmd"},
-            {"name": "badargs", "command": "python", "args": [1]},
+            {"name": "badargs", "command": "python", "sandbox": {"image": "alpine:3.20"}, "args": [1]},
             {
                 "name": "badtools",
-                "command": "python",
+                "command": "python", "sandbox": {"image": "alpine:3.20"},
                 "allowed_tools": ["has space"],
             },
-            {"name": "badschema", "command": "python", "timeout_seconds": 0},
-            {"name": "big", "command": "python", "max_result_chars": 10},
+            {"name": "badschema", "command": "python", "sandbox": {"image": "alpine:3.20"}, "timeout_seconds": 0},
+            {"name": "big", "command": "python", "sandbox": {"image": "alpine:3.20"}, "max_result_chars": 10},
             {
                 "name": "demo",
-                "command": "python",
+                "command": "python", "sandbox": {"image": "alpine:3.20"},
                 "args": ["-m", "demo_server"],
                 "allowed_tools": ["search"],
             },
@@ -144,7 +144,7 @@ async def test_only_allowed_tools_become_function_schema(monkeypatch):
     monkeypatch.setenv(FLAG, "true")
     monkeypatch.setenv(
         SERVERS,
-        json.dumps([{"name": "demo", "command": "python", "allowed_tools": ["search"]}]),
+        json.dumps([{"name": "demo", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]}]),
     )
     messy_description = "检索\n\x00资料 " + "x" * 400
     client = _FakeClient(
@@ -224,8 +224,8 @@ async def test_server_failure_is_isolated_and_logged(monkeypatch, caplog):
         SERVERS,
         json.dumps(
             [
-                {"name": "broken", "command": "python", "allowed_tools": ["search"]},
-                {"name": "healthy", "command": "python", "allowed_tools": ["search"]},
+                {"name": "broken", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]},
+                {"name": "healthy", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]},
             ]
         ),
     )
@@ -260,7 +260,7 @@ async def test_timeout_is_logged_and_skipped(monkeypatch, caplog):
             [
                 {
                     "name": "slow",
-                    "command": "python",
+                    "command": "python", "sandbox": {"image": "alpine:3.20"},
                     "allowed_tools": ["search"],
                     "timeout_seconds": 0.05,
                 }
@@ -536,7 +536,7 @@ async def test_load_catalog_builds_alias_catalog_and_respects_switch(monkeypatch
     monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.setenv(
         SERVERS,
-        json.dumps([{"name": "demo", "command": "python", "allowed_tools": ["search"]}]),
+        json.dumps([{"name": "demo", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]}]),
     )
     assert (await mcp_client.load_catalog(factory=factory)).tools == ()
     assert calls == []
@@ -559,8 +559,8 @@ async def test_load_catalog_reuses_one_client_per_server(monkeypatch):
         SERVERS,
         json.dumps(
             [
-                {"name": "demo", "command": "python", "allowed_tools": ["search"]},
-                {"name": "other", "command": "python", "allowed_tools": ["search"]},
+                {"name": "demo", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]},
+                {"name": "other", "command": "python", "sandbox": {"image": "alpine:3.20"}, "allowed_tools": ["search"]},
             ]
         ),
     )

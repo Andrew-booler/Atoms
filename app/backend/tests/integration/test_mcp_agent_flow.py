@@ -32,6 +32,7 @@ SERVERS_JSON = json.dumps(
             "name": SERVER_NAME,
             "command": "python",
             "args": ["-m", "demo_server"],
+            "sandbox": {"image": "alpine:3.20"},
             "allowed_tools": ["search"],
         }
     ]

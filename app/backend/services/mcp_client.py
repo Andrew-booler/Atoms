@@ -62,10 +62,30 @@ MAX_ALIAS_LEN = 64
 ALIAS_HASH_LEN = 8
 _CONFLICT_HASH_LEN = 6
 
+MCP_ALLOW_UNSANDBOXED_FLAG = "APP_MCP_ALLOW_UNSANDBOXED"
+MCP_MOUNT_ROOTS_FLAG = "APP_MCP_MOUNT_ROOTS"
+
+SANDBOX_DOCKER = "docker"
+SANDBOX_HOST = "host"
+_SANDBOX_MODES = (SANDBOX_DOCKER, SANDBOX_HOST)
+DEFAULT_SANDBOX_MEMORY = "512m"
+DEFAULT_SANDBOX_CPUS = 1.0
+DEFAULT_SANDBOX_PIDS = 128
+DEFAULT_SANDBOX_USER = "65534:65534"
+MAX_SANDBOX_CPUS = 64.0
+MAX_SANDBOX_PIDS = 100000
+#: 容器内挂载点必须是绝对 POSIX 路径；宿主路径必须落在允许根目录下。
+_DOCKER_SOCKET = "docker.sock"
+
 _SERVER_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ALIAS_INVALID = re.compile(r"[^A-Za-z0-9_-]")
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+#: 镜像名只允许仓库/标签/摘要字符，禁止空格、分号、$、引号与以 ``-`` 开头（防止参数注入）。
+_IMAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+_MEMORY = re.compile(r"^[1-9][0-9]{0,5}[bkmgBKMG]?$")
+_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}(:[a-z_][a-z0-9_-]{0,31})?$")
+_UID_GID = re.compile(r"^[0-9]{1,7}:[0-9]{1,7}$")
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
@@ -77,7 +97,11 @@ def _env_enabled(name: str, default: bool = False) -> bool:
 
 @dataclass(frozen=True)
 class MCPServerConfig:
-    """一个部署级 MCP server；``allowed_tools`` 为空表示不暴露任何工具。"""
+    """一个部署级 MCP server；``allowed_tools`` 为空表示不暴露任何工具。
+
+    默认在 Docker 沙箱内运行（``sandbox_mode=docker``，需要 ``image``）；
+    ``sandbox_mode=host`` 直接在本机起子进程，必须显式 ``APP_MCP_ALLOW_UNSANDBOXED=true``。
+    """
 
     name: str
     command: str
@@ -85,6 +109,15 @@ class MCPServerConfig:
     allowed_tools: Tuple[str, ...] = ()
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_result_chars: int = DEFAULT_MAX_RESULT_CHARS
+    sandbox_mode: str = SANDBOX_DOCKER
+    image: str = ""
+    network: str = "none"
+    #: (宿主路径, 容器内路径)，全部只读。
+    mounts: Tuple[Tuple[str, str], ...] = ()
+    memory: str = DEFAULT_SANDBOX_MEMORY
+    cpus: float = DEFAULT_SANDBOX_CPUS
+    pids_limit: int = DEFAULT_SANDBOX_PIDS
+    user: str = DEFAULT_SANDBOX_USER
 
     def tool_key(self, tool_name: str) -> str:
         return f"{TOOL_NAME_PREFIX}:{self.name}:{tool_name}"
@@ -216,6 +249,9 @@ def _parse_server(item: Any) -> Optional[MCPServerConfig]:
     ):
         logger.warning("MCP server %s 的 max_result_chars 非法，已跳过", name)
         return None
+    sandbox = _parse_sandbox(name, item)
+    if sandbox is None:
+        return None
     return MCPServerConfig(
         name=name,
         command=command.strip(),
@@ -223,7 +259,161 @@ def _parse_server(item: Any) -> Optional[MCPServerConfig]:
         allowed_tools=tuple(allowed),
         timeout_seconds=float(timeout),
         max_result_chars=max_chars,
+        **sandbox,
     )
+
+
+def _normalize_host_path(value: str) -> str:
+    """统一宿主路径：绝对化、解析符号链接、Windows 下统一盘符大小写与分隔符。"""
+    return os.path.normcase(os.path.realpath(os.path.abspath(value)))
+
+
+def _mount_roots() -> Tuple[str, ...]:
+    """允许挂载的宿主根目录（``APP_MCP_MOUNT_ROOTS``，``os.pathsep`` 分隔）。"""
+    raw = os.environ.get(MCP_MOUNT_ROOTS_FLAG, "")
+    roots: List[str] = []
+    for part in raw.replace(";", os.pathsep).split(os.pathsep):
+        candidate = part.strip().strip('"').strip("'")
+        if candidate:
+            roots.append(_normalize_host_path(candidate))
+    return tuple(roots)
+
+
+def _within_roots(path: str, roots: Tuple[str, ...]) -> bool:
+    for root in roots:
+        try:
+            if os.path.commonpath([root, path]) == root:
+                return True
+        except ValueError:  # 不同盘符等无法比较的情况
+            continue
+    return False
+
+
+def _parse_mounts(name: str, raw: Any) -> Optional[Tuple[Tuple[str, str], ...]]:
+    """校验只读挂载：宿主路径必须在允许根目录内，容器路径必须是绝对 POSIX 路径。"""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        logger.warning("MCP server %s 的 sandbox.mounts 必须是数组，已跳过", name)
+        return None
+    roots = _mount_roots()
+    mounts: List[Tuple[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            logger.warning("MCP server %s 的挂载项必须是对象，已跳过", name)
+            return None
+        source = entry.get("source")
+        target = entry.get("target")
+        if not isinstance(source, str) or not source.strip():
+            logger.warning("MCP server %s 的挂载缺少 source，已跳过", name)
+            return None
+        if not isinstance(target, str) or not target.startswith("/"):
+            logger.warning("MCP server %s 的挂载 target 必须是绝对容器路径，已跳过", name)
+            return None
+        if ".." in target.split("/"):
+            logger.warning("MCP server %s 的挂载 target 不允许包含 ..，已跳过", name)
+            return None
+        normalized = _normalize_host_path(source)
+        if _DOCKER_SOCKET in normalized:
+            logger.warning("MCP server %s 试图挂载 Docker socket，已跳过", name)
+            return None
+        if not roots or not _within_roots(normalized, roots):
+            logger.warning("MCP server %s 的挂载不在允许根目录内，已跳过：%s", name, source)
+            return None
+        mounts.append((normalized, target))
+    return tuple(dict.fromkeys(mounts))
+
+
+def _parse_sandbox(name: str, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """解析并校验 sandbox 配置；任何非法项都整条拒绝，不做静默降级。"""
+    raw = item.get("sandbox", {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        logger.warning("MCP server %s 的 sandbox 必须是对象，已跳过", name)
+        return None
+    mode = raw.get("mode", SANDBOX_DOCKER)
+    if mode not in _SANDBOX_MODES:
+        logger.warning("MCP server %s 的 sandbox.mode=%r 不支持，已跳过", name, mode)
+        return None
+    if mode == SANDBOX_HOST and not _env_enabled(MCP_ALLOW_UNSANDBOXED_FLAG, False):
+        logger.warning("MCP server %s 请求 host 模式但未开启 %s，已跳过", name, MCP_ALLOW_UNSANDBOXED_FLAG)
+        return None
+    network = raw.get("network", "none")
+    if network != "none":
+        logger.warning("MCP server %s 的 sandbox.network=%r 暂不支持，已跳过", name, network)
+        return None
+    memory = raw.get("memory", DEFAULT_SANDBOX_MEMORY)
+    if not isinstance(memory, str) or not _MEMORY.match(memory):
+        logger.warning("MCP server %s 的 sandbox.memory 非法，已跳过", name)
+        return None
+    cpus = raw.get("cpus", DEFAULT_SANDBOX_CPUS)
+    if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not (0 < float(cpus) <= MAX_SANDBOX_CPUS):
+        logger.warning("MCP server %s 的 sandbox.cpus 非法，已跳过", name)
+        return None
+    pids = raw.get("pids_limit", DEFAULT_SANDBOX_PIDS)
+    if isinstance(pids, bool) or not isinstance(pids, int) or not (0 < pids <= MAX_SANDBOX_PIDS):
+        logger.warning("MCP server %s 的 sandbox.pids_limit 非法，已跳过", name)
+        return None
+    user = raw.get("user", DEFAULT_SANDBOX_USER)
+    if not isinstance(user, str) or not (_UID_GID.match(user) or _USER.match(user)):
+        logger.warning("MCP server %s 的 sandbox.user 非法，已跳过", name)
+        return None
+    mounts = _parse_mounts(name, raw.get("mounts"))
+    if mounts is None:
+        return None
+    image = ""
+    if mode == SANDBOX_DOCKER:
+        image = raw.get("image")
+        if not isinstance(image, str) or not _IMAGE_NAME.match(image):
+            logger.warning("MCP server %s 的 sandbox.image 缺失或非法，已跳过", name)
+            return None
+    return {
+        "sandbox_mode": mode,
+        "image": image,
+        "network": network,
+        "mounts": mounts,
+        "memory": memory,
+        "cpus": float(cpus),
+        "pids_limit": pids,
+        "user": user,
+    }
+
+
+def launch_command(config: MCPServerConfig) -> Tuple[str, List[str]]:
+    """生成实际启动命令：docker 模式由容器隔离，host 模式直接执行。
+
+    Docker 参数固定为一次性、无网络、只读根文件系统、丢弃全部 capability、
+    禁止提权；不挂 Docker socket，也不注入宿主环境变量。
+    """
+    if config.sandbox_mode == SANDBOX_HOST:
+        return config.command, list(config.args)
+    args = [
+        "run",
+        "--rm",
+        "-i",
+        "--network",
+        "none",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--memory",
+        config.memory,
+        "--cpus",
+        f"{config.cpus:g}",
+        "--pids-limit",
+        str(config.pids_limit),
+        "--user",
+        config.user,
+    ]
+    for source, target in config.mounts:
+        args += ["--mount", f"type=bind,source={source},target={target},readonly"]
+    args += [config.image, config.command, *config.args]
+    return "docker", args
 
 
 def server_configs() -> List[MCPServerConfig]:
@@ -425,8 +615,9 @@ def _default_connector(config: MCPServerConfig) -> Any:
     from mcp import Client
     from mcp.client.stdio import StdioServerParameters
 
+    command, args = launch_command(config)
     return Client(
-        StdioServerParameters(command=config.command, args=list(config.args)),
+        StdioServerParameters(command=command, args=args),
         read_timeout_seconds=config.timeout_seconds,
     )
 
