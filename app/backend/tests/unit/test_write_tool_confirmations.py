@@ -274,3 +274,73 @@ async def test_execution_failure_is_recorded_without_details(db, monkeypatch):
     assert item["status"] == write_tool_confirmations.STATUS_FAILED
     assert item["error_code"] == error_codes.TOOL_EXECUTION_FAILED
     assert "Traceback" not in json.dumps(item)
+
+
+async def _load_row(db, confirmation_id: int) -> ToolConfirmation:
+    rows = await db.execute(select(ToolConfirmation).where(ToolConfirmation.id == confirmation_id))
+    return rows.scalars().one()
+
+
+async def test_claim_is_atomic_so_only_one_winner(db, monkeypatch):
+    """并发 approve 的胜负由条件更新决定：第二次占用命中 0 行必须 409。"""
+    _patch_servers(monkeypatch)
+    created = await write_tool_confirmations.create_pending(db, user_id="u1", tool=_tool(), arguments={"v": 7})
+    row = await _load_row(db, created["id"])
+
+    await write_tool_confirmations._claim(db, "u1", row)
+    with pytest.raises(AppError) as excinfo:
+        await write_tool_confirmations._claim(db, "u1", row)
+
+    assert excinfo.value.details.get("reason") == "executing_unknown"
+    await db.refresh(row)
+    assert row.status == write_tool_confirmations.STATUS_EXECUTING
+
+
+async def test_executing_retry_is_refused_without_execution(db, monkeypatch):
+    """停在 executing 的记录（可能已执行成功）必须人工核对，绝不重试执行。"""
+    _patch_servers(monkeypatch)
+    created = await write_tool_confirmations.create_pending(db, user_id="u1", tool=_tool(), arguments={"v": 8})
+    row = await _load_row(db, created["id"])
+    row.status = write_tool_confirmations.STATUS_EXECUTING
+    await db.commit()
+    client = _FakeClient()
+
+    with pytest.raises(AppError) as excinfo:
+        await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
+
+    assert excinfo.value.message == write_tool_confirmations.MESSAGE_EXECUTING_UNKNOWN
+    assert excinfo.value.details.get("reason") == "executing_unknown"
+    assert client.calls == 0
+
+
+async def test_commit_failure_after_execution_keeps_executing(db, monkeypatch):
+    """MCP 成功后最终状态写失败：记录保持 executing，重试被拒绝且不再执行。"""
+    _patch_servers(monkeypatch)
+    created = await write_tool_confirmations.create_pending(db, user_id="u1", tool=_tool(), arguments={"v": 9})
+    client = _FakeClient()
+    original = db.commit
+    state = {"n": 0}
+
+    async def flaky_commit():
+        state["n"] += 1
+        if state["n"] == 2:  # 第 1 次是 _claim 的提交，第 2 次是最终状态提交
+            raise RuntimeError("commit boom")
+        return await original()
+
+    monkeypatch.setattr(db, "commit", flaky_commit)
+    with pytest.raises(AppError) as excinfo:
+        await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
+    assert excinfo.value.details.get("reason") == "state_commit_failed"
+    assert client.calls == 1
+    monkeypatch.setattr(db, "commit", original)
+    db.expunge_all()
+
+    status = (
+        await db.execute(select(ToolConfirmation.status).where(ToolConfirmation.id == created["id"]))
+    ).scalar_one()
+    assert status == write_tool_confirmations.STATUS_EXECUTING
+
+    with pytest.raises(AppError) as retry:
+        await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
+    assert retry.value.details.get("reason") == "executing_unknown"
+    assert client.calls == 1

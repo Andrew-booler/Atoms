@@ -579,7 +579,8 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - `APP_WRITE_TOOLS_ENABLED` 默认关闭；MCP server 新增 `write_tools`，只有同时出现在 `allowed_tools` 与 `write_tools` 的才是写工具；开关关闭时写工具完全不进模型 schema，也不可执行。
   - 模型请求写工具时**绝不执行**：只落 `tool_confirmations` pending 记录（参数加密 + 参数哈希 + 脱敏摘要 + 过期时间），本轮立即停止；同请求同别名同参数幂等。
   - `approve` 才执行并落库结果，`reject` 只改状态；越权/不存在统一 404，过期/已决策/参数哈希不一致 409；执行失败记 `failed` 且只回固定错误码。
-  - 新增迁移 `q7l8m9n0a1b2`（已在本地 PostgreSQL 应用）；`tests/unit/test_write_tool_confirmations.py` 10 条全 mock 用例。
+  - 状态机加固（无新增迁移）：`pending → executing → succeeded/failed`；approve 以条件更新原子占用并独立提交，并发只有一个赢家（其余 409）；停在 `executing` 的记录视为“执行结果未知”，再次 approve 返回人工核对提示且绝不重试；执行起止时间与结果摘要写入密文列。
+  - 新增迁移 `q7l8m9n0a1b2`（已在本地 PostgreSQL 应用）；`tests/unit/test_write_tool_confirmations.py` 13 条全 mock 用例。
   - 待做：前端确认卡、模型侧 pending 恢复、真实写操作端到端验证、多实例并发确认。
 
 ### Phase 7：安全扫描与质量门禁

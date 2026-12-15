@@ -16,7 +16,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import error_codes
@@ -34,7 +34,11 @@ MAX_TTL_SECONDS = 86400
 LIST_LIMIT = 20
 
 STATUS_PENDING = "pending"
-STATUS_APPROVED = "approved"
+#: 执行中：已被原子占用、正在调用 MCP；进程崩溃后停留在此时必须人工核对，绝不自动重试。
+STATUS_EXECUTING = "executing"
+STATUS_SUCCEEDED = "succeeded"
+#: 兼容历史 ``approved`` 记录：本批无迁移，沿用同一状态语义。
+STATUS_APPROVED = STATUS_SUCCEEDED
 STATUS_REJECTED = "rejected"
 STATUS_FAILED = "failed"
 STATUS_EXPIRED = "expired"
@@ -44,6 +48,7 @@ MESSAGE_PENDING = "该操作需要你确认后才会执行，已提交确认请�
 MESSAGE_APPROVED = "已确认并执行。"
 MESSAGE_REJECTED = "已拒绝该操作，不会执行。"
 MESSAGE_FAILED = "确认后执行失败，请稍后重试。"
+MESSAGE_EXECUTING_UNKNOWN = "该操作已有执行记录，执行状态未知，需要人工核对后再处理，不会重复执行。"
 
 #: 摘要里需要打码的字段名（大小写不敏感）。
 _SECRET_KEY = re.compile(r"(token|secret|password|passwd|key|credential|auth|signature)", re.I)
@@ -194,10 +199,13 @@ async def list_payload(db: AsyncSession, user_id: str) -> Dict[str, Any]:
 async def _load(db: AsyncSession, user_id: str, confirmation_id: int) -> ToolConfirmation:
     """按用户 + 主键读取；越权与不存在都返回 404，避免泄露记录是否存在。"""
     rows = await db.execute(
-        select(ToolConfirmation).where(
+        select(ToolConfirmation)
+        .where(
             ToolConfirmation.id == confirmation_id,
             ToolConfirmation.user_id == user_id,
         )
+        # 强制回填：状态可能已被其他请求原子更新，不能复用身份映射里的旧对象。
+        .execution_options(populate_existing=True)
     )
     row = rows.scalars().first()
     if row is None:
@@ -206,7 +214,7 @@ async def _load(db: AsyncSession, user_id: str, confirmation_id: int) -> ToolCon
 
 
 async def _decidable(db: AsyncSession, row: ToolConfirmation) -> None:
-    """状态与过期校验：过期先落 ``expired``，其余非 pending 状态一律 409。"""
+    """状态与过期校验：过期落 ``expired``；执行中/已决策一律 409，绝不重复执行。"""
     if row.status == STATUS_PENDING:
         expires_at = _aware(row.expires_at)
         if expires_at is not None and expires_at <= _now():
@@ -219,6 +227,14 @@ async def _decidable(db: AsyncSession, row: ToolConfirmation) -> None:
                 details={"reason": "expired"},
             )
         return
+    if row.status == STATUS_EXECUTING:
+        # 进程可能在执行中崩溃：记录保持 executing，只能人工核对，不得自动重试。
+        raise AppError(
+            error_codes.TOOL_CONFIRMATION_REQUIRED,
+            message=MESSAGE_EXECUTING_UNKNOWN,
+            http_status=409,
+            details={"reason": "executing_unknown"},
+        )
     raise AppError(
         error_codes.TOOL_CONFIRMATION_REQUIRED,
         http_status=409,
@@ -226,12 +242,79 @@ async def _decidable(db: AsyncSession, row: ToolConfirmation) -> None:
     )
 
 
-async def _fail(db: AsyncSession, row: ToolConfirmation, code: str) -> Dict[str, Any]:
-    row.status = STATUS_FAILED
+async def _claim(db: AsyncSession, user_id: str, row: ToolConfirmation) -> None:
+    """原子占用：条件更新 ``pending → executing``，只有命中一行的请求能继续执行。
+
+    并发 approve 时其他请求命中 0 行，直接 409；占用状态先独立提交，
+    保证进程崩溃后仍能从库里看出“执行已开始、结果未知”。
+    """
+    started_at = _now().isoformat()
+    claimed = await db.execute(
+        update(ToolConfirmation)
+        .where(
+            ToolConfirmation.id == row.id,
+            ToolConfirmation.user_id == user_id,
+            ToolConfirmation.status == STATUS_PENDING,
+        )
+        .values(
+            status=STATUS_EXECUTING,
+            result_cipher=encrypt_api_key(json.dumps({"started_at": started_at})),
+        )
+    )
+    if claimed.rowcount != 1:
+        await db.rollback()
+        raise AppError(
+            error_codes.TOOL_CONFIRMATION_REQUIRED,
+            message=MESSAGE_EXECUTING_UNKNOWN,
+            http_status=409,
+            details={"reason": "executing_unknown"},
+        )
+    await db.commit()
+    # 提交后对象会过期，显式回填，避免后续属性访问触发同步 IO。
+    await db.refresh(row)
+    row.status = STATUS_EXECUTING
+
+
+def _result_summary(output: Any) -> Dict[str, Any]:
+    """结果摘要：只保留长度、条目数与截断预览，不落执行结果原文。"""
+    text = output.get("text") if isinstance(output, dict) else None
+    text = text if isinstance(text, str) else ""
+    return {
+        "text_length": len(text),
+        "preview": text[:200],
+        "truncated": bool(output.get("truncated")) if isinstance(output, dict) else False,
+        "content_items": output.get("content_items") if isinstance(output, dict) else None,
+    }
+
+
+async def _finish(
+    db: AsyncSession,
+    row: ToolConfirmation,
+    *,
+    status: str,
+    code: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """落最终状态与执行摘要；写失败只回滚并报错，记录留在 executing 等人工核对。"""
+    row_id = row.id
+    row.status = status
     row.error_code = code
     row.decided_at = _now()
-    await db.commit()
-    return summary_payload(row)
+    if payload is not None:
+        row.result_cipher = encrypt_api_key(json.dumps(payload, ensure_ascii=False))
+    # 提交前生成摘要：commit 之后 ORM 对象可能过期，属性访问会触发同步 IO。
+    snapshot = summary_payload(row)
+    try:
+        await db.commit()
+    except Exception:  # noqa: BLE001 - 最终状态写失败必须显式暴露，且绝不退回 pending
+        await db.rollback()
+        logger.exception("确认记录 %s 的最终状态写入失败，状态保持 executing", row_id)
+        raise AppError(
+            error_codes.TOOL_EXECUTION_FAILED,
+            http_status=500,
+            details={"id": row_id, "reason": "state_commit_failed"},
+        ) from None
+    return snapshot
 
 
 async def approve(
@@ -241,7 +324,11 @@ async def approve(
     *,
     factory: Optional[Callable[[mcp_client.MCPServerConfig], mcp_client.MCPClient]] = None,
 ) -> Dict[str, Any]:
-    """确认并执行一次；执行结果密文落库，失败只记固定错误码。"""
+    """确认并执行一次：``pending → executing → succeeded/failed``。
+
+    执行前的占用是条件更新 + 独立提交，保证并发只有一个赢家；执行开始后
+    无论成功、失败还是进程崩溃，都绝不回到 pending 自动重试。
+    """
     if not is_enabled():
         raise NotFoundError(error_codes.TOOL_NOT_FOUND)
 
@@ -252,7 +339,17 @@ async def approve(
         arguments = json.loads(decrypt_api_key(row.params_cipher))
     except Exception:  # noqa: BLE001 - 密文损坏等同于参数不可用
         logger.warning("确认记录 %s 的参数密文无法解密", row.id, exc_info=True)
-        return await _fail(db, row, error_codes.TOOL_INPUT_INVALID)
+        return await _finish(
+            db,
+            row,
+            status=STATUS_FAILED,
+            code=error_codes.TOOL_INPUT_INVALID,
+            payload={
+                "started_at": _now().isoformat(),
+                "finished_at": _now().isoformat(),
+                "error": error_codes.TOOL_INPUT_INVALID,
+            },
+        )
     if not isinstance(arguments, dict) or _digest(arguments) != row.params_hash:
         raise AppError(
             error_codes.TOOL_CONFIRMATION_REQUIRED,
@@ -260,30 +357,57 @@ async def approve(
             details={"reason": "params_changed"},
         )
 
+    await _claim(db, user_id, row)
+    started_at = _now()
+
+    def _failure(code: str) -> Dict[str, Any]:
+        return {
+            "started_at": started_at.isoformat(),
+            "finished_at": _now().isoformat(),
+            "error": code,
+        }
+
     config = next((item for item in mcp_client.server_configs() if item.name == row.server), None)
     if config is None:
-        return await _fail(db, row, error_codes.TOOL_SOURCE_UNAVAILABLE)
+        return await _finish(
+            db,
+            row,
+            status=STATUS_FAILED,
+            code=error_codes.TOOL_SOURCE_UNAVAILABLE,
+            payload=_failure(error_codes.TOOL_SOURCE_UNAVAILABLE),
+        )
 
     client = (factory or mcp_client.StdioMCPClient)(config)
     try:
         output = await client.call_tool(row.tool, arguments)
     except mcp_client.MCPCallError as exc:
-        return await _fail(db, row, exc.code)
+        return await _finish(db, row, status=STATUS_FAILED, code=exc.code, payload=_failure(exc.code))
     except Exception:  # noqa: BLE001 - 执行失败不泄露内部细节
         logger.exception("确认记录 %s 执行写工具失败", row.id)
-        return await _fail(db, row, error_codes.TOOL_EXECUTION_FAILED)
+        return await _finish(
+            db,
+            row,
+            status=STATUS_FAILED,
+            code=error_codes.TOOL_EXECUTION_FAILED,
+            payload=_failure(error_codes.TOOL_EXECUTION_FAILED),
+        )
     finally:
         try:
             await client.aclose()
         except Exception:  # noqa: BLE001 - 清理失败不影响结论
             logger.warning("关闭写工具连接失败", exc_info=True)
 
-    row.status = STATUS_APPROVED
-    row.result_cipher = encrypt_api_key(json.dumps(output, ensure_ascii=False))
-    row.decided_at = _now()
-    await db.commit()
     logger.info("用户 %s 确认并执行了写工具 %s", user_id, row.alias)
-    return summary_payload(row)
+    return await _finish(
+        db,
+        row,
+        status=STATUS_SUCCEEDED,
+        payload={
+            "started_at": started_at.isoformat(),
+            "finished_at": _now().isoformat(),
+            "summary": _result_summary(output),
+        },
+    )
 
 
 async def reject(db: AsyncSession, user_id: str, confirmation_id: int) -> Dict[str, Any]:
@@ -294,6 +418,7 @@ async def reject(db: AsyncSession, user_id: str, confirmation_id: int) -> Dict[s
     await _decidable(db, row)
     row.status = STATUS_REJECTED
     row.decided_at = _now()
+    snapshot = summary_payload(row)
     await db.commit()
     logger.info("用户 %s 拒绝了写工具 %s", user_id, row.alias)
-    return summary_payload(row)
+    return snapshot
