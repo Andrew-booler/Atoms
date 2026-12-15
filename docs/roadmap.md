@@ -1,6 +1,6 @@
  # Atoms Studio 后续路线图
 
-> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成首批编排、@mention/角色、问题卡、Reviewer 质检、按角色提示词注入与内部 checkpoint 恢复（计划卡/版本卡沿用现有交互，LangGraph 依赖未引入），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
+> 本路线图记录执行与隔离层（Phase 1）落地之后的分阶段方向。各阶段为用户认可的演进方向，未承诺排期；当前 Phase 1–4、10、13、16、17 已完成，Phase 6、7、11、12 完成首期，Phase 5 已完成（仅本地验证；真实模型端到端未验证，角色/多 Agent/checkpoint 开关默认关闭），Phase 8/9/14/15 未实施或暂缓，Phase 18 已完成（范围 1–8）。Phase 17 仅完成本地验证，未部署生产。实施过程、验证结果与遗留风险见 [2026 年第 51 周实施记录](实施记录/2026-W51.md)。
 >
 > 参考来源：Atoms 官网 atomsai.com 与帮助中心 help.atoms.dev 的 Agent 协作、集成、代码编辑、发布等文档。
 
@@ -15,7 +15,7 @@
 | 2 | 多轮迭代回路 | 让用户基于已有产物提修改意见，系统把当前 artifact_html 连同意见一起发给 Provider 生成新版本。建立"看产物→提意见→出新版本"的迭代闭环。 | 5 | 约 1 周 | Phase 1 | ✅ 已完成 |
 | 3 | 代码编辑器 | 前端嵌入 Monaco/CodeMirror，允许直接编辑 artifact 源码，保存后重跑预览。支持文件树、编辑会话、Diff 对比。 | 8 | 1-2 周 | Phase 1 | ✅ 已完成 |
 | 4 | 真实 AI Provider | 替换 MockOutputProvider，接入真实大模型生成 Plan/Outline/HTML。保持响应契约不变，确保上层流程不受影响。 | 8 | 1-2 周 | Phase 2 或 Phase 3 | ✅ 已完成 |
-| 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 方向已确认 |
+| 5 | 多 Agent 协作 | 引入角色体系（Team Leader/PM/Architect/Engineer 等）和 Team Mode，实现 Agent 间交接、提问卡、计划卡审批。把单轮生成升级为团队协作。 | 21 | 3-5 周 | Phase 4 | 已完成（仅本地验证；真实模型端到端未验证） |
 | 6 | 工具与集成框架 | 建立工具注册表，支持内置工具、MCP、外部连接器三种来源，Agent 可发现并调用工具。定义统一的执行与权限模型。 | 21 | 3-5 周 | Phase 4（或 Phase 5） | 进行中（首期已完成） |
 | 7 | 安全扫描与质量门禁 | 作为内置工具实现安全扫描，构建后/发布前自动检测密钥泄漏、XSS、权限风险，出报告并支持阻断或带风险发布。 | 8 | 1-2 周 | Phase 1, Phase 6 | 已完成首期 |
 | 8 | 生产预览通道 | 通过反向代理/子域名把沙箱端口安全暴露给远程用户，解决 127.0.0.1 仅本机可访问的问题。 | 8 | 1-2 周 | Phase 1 | 暂缓（跳过） |
@@ -108,7 +108,7 @@
 | 6 | 认证与多用户数据隔离（登录/会话 + `user_id` 过滤） | Phase 17 | 已完成（仅本地验证） | 无（依赖 Phase 16 的错误契约） | 共享账号与数据串用属事故级风险 |
 | 7 | P0 横切补强（限流、请求体上限、CORS 收紧、lint/覆盖率门禁） | 横切 NFR（非 Phase） | 已完成（仅本地验证） | Phase 16（共用异常与路由改造面） | 安全稳定底线，原定 Phase 1 同期、已逾期；429/413、CORS 白名单、安全响应头、ruff 与 75% 覆盖率门禁已落地 |
 | 8 | 多版本迭代稳定性（Iteration 语义层 + `/changes` 统一入口 + 上下文分层 + 功能契约 + 版本详情/回填） | Phase 18 | 已完成（范围 1–8） | Phase 2/3/4；可复用 Phase 11 的 BM25 检索 | 已落地范围 1–8：Iteration 与版本扩展、`/changes`、L0–L3 上下文预算、Outline 补丁/分节替换、功能契约、版本详情与历史回填；下一轮进入 Phase 5 |
-| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批 + @mention 指派 + checkpoint 恢复） | Phase 5 | 首批、@mention、问题卡、Reviewer、角色 prompt 与内部 checkpoint 已完成 | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
+| 9 | 多 Agent 协作（角色体系 + 编排器 + 交接/审批 + @mention 指派 + checkpoint 恢复） | Phase 5 | 已完成（仅本地验证；真实模型端到端未验证） | Phase 4 | 核心差异化能力，但先保证可安全对外与迭代语义稳定 |
 | 10 | 工具与集成框架（内置工具、MCP、外部连接器） | Phase 6 | Phase 5 之后（可提前做内置工具） | Phase 4（或 Phase 5） | 多 Agent 需要工具才能落地；先内置后扩展 |
 | 11 | 安全扫描与质量门禁（密钥泄漏、XSS、权限风险） | Phase 7 | 已完成首期 | Phase 1、Phase 6 | 扫描纯函数、`security_scan` 内置工具与仓库/沙箱门禁已落地；Phase 9 发布 UI 与阻断交互未接 |
 | 12 | 生产预览通道（子域名/反代暴露沙箱） | Phase 8 | 暂缓 | Phase 1 | 需域名 + DNS/反向代理等外部资源，当前不具备；见下方恢复条件 |
@@ -467,7 +467,7 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
     - 新增 `services/agent_prompts.py`：`ROLE_INSTRUCTIONS` 为每个角色的声明阶段提供中文指令（Team Leader / Product Manager / Data Analyst / Deep Researcher → plan，Architect → outline，Engineer → artifact；Reviewer 不参与生成，无指令），`instruction_for` 纯函数按 `角色 + 阶段` 取值，未知角色或未声明阶段返回空串。
     - `services/studio_ai.py` 的 plan / questions / outline / outline_patch / section_patch / artifact 六个入口新增可选 `role_instruction`，通过 `_with_role` 追加到系统提示词末尾；未提供时原样返回，旧提示词逐字不变（artifact 的修复重试同样携带角色指令）。
     - `RealOutputProvider` 读取编排器下发的 `agent_role`，换算为角色指令后仅在非空时向 `studio_ai` 追加该关键字；开关关闭时编排器不传 `agent_role`，provider 参数与提示词均与旧版一致。
-    - `@mention` 指派因此真正改变模型行为：plan 由被指派角色（如 Product Manager / Data Analyst）执行对应指令，outline / artifact 仍按阶段绑定 Architect / Engineer；LangGraph 或 checkpoint 编排留待后续批次。
+    - `@mention` 指派因此真正改变模型行为：plan 由被指派角色（如 Product Manager / Data Analyst）执行对应指令，outline / artifact 仍按阶段绑定 Architect / Engineer；LangGraph 编排属可选替换，未引入，内部 checkpoint 已完成（见下条）。
     - 未新增迁移，`alembic heads` 仍为 `n4i5d6e7f8g9`。
   - **实现结果（内部 checkpoint 与恢复，2026-12-15）**：
     - 新增 `studio_iteration_steps` 表、模型与迁移（`o5j6e7f8g9h0`，接在 `n4i5d6e7f8g9` 之后）：记录 `iteration_id`/`user_id`/`project_id`/`stage`/`status`/`payload_json`/`attempt`/`error_code`/时间戳，唯一约束 `(iteration_id, stage, attempt)`，联合索引覆盖 `user_id + project_id + iteration_id + stage`。
@@ -479,6 +479,17 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
     - **验收状态（2026-12-15）**：内部 checkpoint 已满足该增量验收点——步骤表与唯一约束、可替换 `CheckpointStore` 协议、plan/questions/outline/artifact/review 记录、失败后按阶段恢复、重复恢复幂等且不新建版本、开关关闭零读写、租户隔离、前端恢复入口与恢复用量均有通过证据。LangGraph 是可选的实现替换，不构成硬依赖，未引入不代表该项未完成；Phase 5 其余增量均已落地，但生产端仍默认关闭、未做真实模型端到端验证，父级 Phase 5 状态不因此单独升级。
     - **用户闭环增量（2026-12-15）**：前端新增 `CheckpointResume` 入口（`Index.tsx` 接线），checkpoint 开启且当前 iteration 有可恢复步骤时显示「继续生成」，点击后按阶段循环 `POST .../resume`，展示当前阶段与错误；接口 404（开关关闭/越权）时隐藏。后端恢复路径与正常生成共用 `ai_usage` 口径落库（`build_id=None`），重复恢复已完成阶段直接幂等短路、不重复计量。
     - 未新增其它迁移，`alembic heads` 唯一为 `o5j6e7f8g9h0`。
+  - **Phase 5 验收核对（2026-12-15，逐项对照本节范围）**：
+    - 角色体系：`services/agent_roles.py` 已注册 Team Leader、Product Manager、Architect、Engineer、Data Analyst、Deep Researcher、Reviewer 七个角色，含阶段能力与 `@` 别名；默认链路 Team Leader → Architect → Engineer → Reviewer。✅
+    - Team Mode 开关：`APP_MULTI_AGENT_ENABLED` 默认关闭；关闭时 provider 参数逐字直传、不读角色表、零交接写入，单测与集成均覆盖等价性。✅
+    - @mention 指派：纯函数解析、只接管角色声明的阶段、plan meta 记录指派来源、非法角色 422 且不调用 provider。✅
+    - Agent 间交接：`agent_handoffs` 记录成功/失败/审批状态并提供只读路由；构建终端按实际角色展示阶段。**范围说明**：Working Process 以「构建终端阶段 + 角色标签」呈现，没有独立的交接时间线页面；交接明细可经只读路由查询，不另建 UI 范式。✅
+    - 交互卡片：问题卡 `QuestionCard`；计划卡 `PlanCard`（确认执行 / 调整需求 / 复制计划）；版本卡由 `ArtifactPreview` + `VersionHistoryDialog` 提供预览、历史与回滚。✅
+    - Reviewer 交接：`services/reviewer_gate.py` 做本地结构与安全校验并写 `review` 交接，仅审计、不阻断。✅
+    - 内部 checkpoint 与可替换接口：步骤表/迁移、`CheckpointStore` 协议、五条路径记录、GET/resume、前端恢复入口与恢复用量均已落地并验证。✅
+    - 角色 prompt 注入：`services/agent_prompts.py` + `studio_ai` 六个入口，开关关闭时提示词逐字不变，`@mention` 真正改变模型指令。✅
+    - LangGraph：按本节「技术选型」为可选项，未引入不构成缺口；`CheckpointStore` 已预留替换点。✅
+    - **结论**：Phase 5 范围内无未完成项，父级状态更新为「已完成（仅本地验证；真实模型端到端未验证）」；角色/多 Agent/checkpoint 开关仍默认关闭，生产端未启用，验证证据见 [实施记录](实施记录/2026-W51.md)。
 - **与 Phase 18 的关系（2026-12-08）**：Phase 18 先统一 Iteration / Version 语义；Phase 5 的版本卡、交接记录与审批应复用该语义，不再另建版本来源。
 
 ### Phase 6：工具与集成框架
