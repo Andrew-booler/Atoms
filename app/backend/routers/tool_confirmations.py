@@ -3,9 +3,9 @@
 只返回摘要（工具名、脱敏参数、风险提示），不返回参数原文与执行结果。
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,11 +43,25 @@ class ConfirmationActionResponse(BaseModel):
 
 @router.get("", response_model=ConfirmationListResponse)
 async def list_confirmations(
+    project_id: Optional[int] = Query(default=None),
+    iteration_id: Optional[int] = Query(default=None),
+    status: Optional[str] = Query(default=None),
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ConfirmationListResponse:
-    """最近的确认记录摘要；写工具开关关闭时返回空列表。"""
-    return ConfirmationListResponse(**await write_tool_confirmations.list_payload(db, current_user.id))
+    """最近的确认记录摘要；写工具开关关闭时返回空列表。
+
+    project_id / iteration_id / status 都是可选过滤条件，不传时行为不变。
+    """
+    return ConfirmationListResponse(
+        **await write_tool_confirmations.list_payload(
+            db,
+            current_user.id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            status=status,
+        )
+    )
 
 
 @router.post("/{confirmation_id}/approve", response_model=ConfirmationActionResponse)

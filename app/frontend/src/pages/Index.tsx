@@ -8,6 +8,7 @@ import { CheckpointResume } from '@/components/studio/CheckpointResume';
 import { ConversationStream } from '@/components/studio/ConversationStream';
 import { ProjectRail } from '@/components/studio/ProjectRail';
 import { RequirementComposer } from '@/components/studio/RequirementComposer';
+import { ToolConfirmationCard } from '@/components/studio/ToolConfirmationCard';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
@@ -41,6 +42,8 @@ export default function StudioPage() {
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<'chat' | 'preview'>('chat');
   const [drawer, setDrawer] = useState(false);
+  // 写工具确认列表的刷新信号：项目详情刷新或决策后递增，重新拉取待确认记录。
+  const [confirmTick, setConfirmTick] = useState(0);
   const operation = useMemo(() => new StudioOperation(setBusy, setError, describeError), []);
   const terminal = useBuildTerminal();
   // 恢复入口以最近一条带 iteration_id 的消息为准；无迭代或接口 404 时组件自行隐藏。
@@ -66,6 +69,7 @@ export default function StudioPage() {
     setEditing(false);
     setVersionsOpen(false);
     setChangeIntent('auto');
+    setConfirmTick(tick => tick + 1);
   };
 
   useEffect(() => {
@@ -410,6 +414,12 @@ export default function StudioPage() {
           ) : (
             <ConversationStream messages={messages} planState={building ? 'running' : hasPendingPlan ? 'pending' : 'done'} runningPlanId={runningPlan} onApprove={approvePlan} onRevise={revisePlan} onRetry={operation.canRetry ? () => void operation.retry() : undefined} busy={busy} error={error} buildStage={stageLabel} onCopy={action => operation.run(action)} onAnswerQuestions={answerQuestions} />
           )}
+          <ToolConfirmationCard
+            projectId={activeProject?.id ?? null}
+            refreshKey={confirmTick}
+            disabled={busy}
+            onDecided={() => setConfirmTick(tick => tick + 1)}
+          />
           <BuildTerminal events={terminal.events} running={terminal.running} error={terminal.error} />
           {activeProject && latestIterationId != null && (
             <CheckpointResume

@@ -344,3 +344,43 @@ async def test_commit_failure_after_execution_keeps_executing(db, monkeypatch):
         await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
     assert retry.value.details.get("reason") == "executing_unknown"
     assert client.calls == 1
+
+
+async def test_list_payload_filters_by_project_iteration_and_status(db, monkeypatch):
+    """列表过滤是可选条件：不传保持原语义，传入后只能看到自己的匹配记录。"""
+    monkeypatch.setenv(FLAG, "1")
+    first = await write_tool_confirmations.create_pending(
+        db, user_id="u1", tool=_tool(), arguments={"v": 1},
+        project_id=7, iteration_id=31, run_id="r1",
+    )
+    second = await write_tool_confirmations.create_pending(
+        db, user_id="u1", tool=_tool(), arguments={"v": 2},
+        project_id=8, iteration_id=32, run_id="r2",
+    )
+    await write_tool_confirmations.create_pending(
+        db, user_id="u2", tool=_tool(), arguments={"v": 3},
+        project_id=7, iteration_id=31, run_id="r3",
+    )
+
+    default = await write_tool_confirmations.list_payload(db, "u1")
+    assert {item["id"] for item in default["items"]} == {first["id"], second["id"]}
+
+    by_project = await write_tool_confirmations.list_payload(db, "u1", project_id=7)
+    assert [item["id"] for item in by_project["items"]] == [first["id"]]
+
+    by_iteration = await write_tool_confirmations.list_payload(db, "u1", iteration_id=32)
+    assert [item["id"] for item in by_iteration["items"]] == [second["id"]]
+
+    pending_only = await write_tool_confirmations.list_payload(
+        db, "u1", status=write_tool_confirmations.STATUS_PENDING
+    )
+    assert {item["id"] for item in pending_only["items"]} == {first["id"], second["id"]}
+
+    rejected_only = await write_tool_confirmations.list_payload(
+        db, "u1", status=write_tool_confirmations.STATUS_REJECTED
+    )
+    assert rejected_only["items"] == []
+
+    monkeypatch.delenv(FLAG, raising=False)
+    disabled = await write_tool_confirmations.list_payload(db, "u1", project_id=7)
+    assert disabled == {"enabled": False, "items": []}

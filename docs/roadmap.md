@@ -581,7 +581,14 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - `approve` 才执行并落库结果，`reject` 只改状态；越权/不存在统一 404，过期/已决策/参数哈希不一致 409；执行失败记 `failed` 且只回固定错误码。
   - 状态机加固（无新增迁移）：`pending → executing → succeeded/failed`；approve 以条件更新原子占用并独立提交，并发只有一个赢家（其余 409）；停在 `executing` 的记录视为“执行结果未知”，再次 approve 返回人工核对提示且绝不重试；执行起止时间与结果摘要写入密文列。
   - 新增迁移 `q7l8m9n0a1b2`（已在本地 PostgreSQL 应用）；`tests/unit/test_write_tool_confirmations.py` 13 条全 mock 用例。
-  - 待做：前端确认卡、模型侧 pending 恢复、真实写操作端到端验证、多实例并发确认。
+  - 待做：模型侧 pending 恢复、真实写操作端到端验证、多实例并发确认。
+- **实现结果（第九块：写工具确认卡前端与列表过滤）**（验证摘要见 [实施记录](实施记录/2026-W51.md)）：
+  - 列表接口新增可选过滤 `project_id` / `iteration_id` / `status`（不传保持原「本人最近 20 条」语义）；`list_payload` 只在开关打开时查询，过滤条件只作为附加 `WHERE`，不改变状态机与执行语义。
+  - 新增 `lib/tool-confirmations.ts`：`list/approve/reject` 客户端与 `describeConfirmationError` 错误映射，其中 409 `reason=executing_unknown` 与 5xx 统一提示「执行状态未知，请人工核对，不会重复执行。」，不提供重试引导。
+  - 新增 `components/studio/ToolConfirmationCard.tsx`：只展示 pending 记录（工具别名、脱敏参数摘要、风险提示、过期时间、状态），逐条「确认执行 / 拒绝」，处理中有禁用态与 loading；无 pending 或开关关闭时整块隐藏；批准后逐条移除并展示后端结果摘要。
+  - 接入 `pages/Index.tsx` 会话区（构建终端上方）：按当前项目 + 状态过滤，项目详情刷新与决策后重新拉取；不做自动批准、不支持批量。
+  - 待做：真实模型触发后的端到端确认体验验证、pending 之后模型侧恢复、多实例并发确认。
+
 
 ### Phase 7：安全扫描与质量门禁
 参考 Atoms 发布面板的 Security scan：

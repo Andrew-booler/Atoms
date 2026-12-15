@@ -180,13 +180,30 @@ async def create_pending(
     return summary_payload(row)
 
 
-async def list_payload(db: AsyncSession, user_id: str) -> Dict[str, Any]:
-    """最近确认记录摘要；开关关闭时返回空列表（不做任何查询）。"""
+async def list_payload(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    project_id: Optional[int] = None,
+    iteration_id: Optional[int] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """最近确认记录摘要；开关关闭时返回空列表（不做任何查询）。
+
+    三个过滤条件都是可选的附加条件：不传时保持原有「该用户最近 N 条」语义。
+    """
     if not is_enabled():
         return {"enabled": False, "items": []}
+    conditions = [ToolConfirmation.user_id == user_id]
+    if project_id is not None:
+        conditions.append(ToolConfirmation.project_id == project_id)
+    if iteration_id is not None:
+        conditions.append(ToolConfirmation.iteration_id == iteration_id)
+    if status:
+        conditions.append(ToolConfirmation.status == status)
     rows = await db.execute(
         select(ToolConfirmation)
-        .where(ToolConfirmation.user_id == user_id)
+        .where(*conditions)
         .order_by(ToolConfirmation.id.desc())
         .limit(LIST_LIMIT)
     )
