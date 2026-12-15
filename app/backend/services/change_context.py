@@ -326,6 +326,7 @@ def build_change_context(
     requirement: str,
     project_context_text: str = "",
     tools_context_text: str = "",
+    tool_results_text: str = "",
     plan: Optional[Dict[str, Any]] = None,
     outline: Optional[Dict[str, Any]] = None,
     parent_html: Optional[str] = None,
@@ -344,7 +345,10 @@ def build_change_context(
     )
     l1 = _build_plain_layer(stage, "L1", project_context_text)
     l2 = _build_l2(stage, parent_html=parent_html, requirement=requirement, outline=outline)
-    l3 = _build_plain_layer(stage, "L3", tools_context_text)
+    # L3 合并工具上下文与“已执行的写工具结果”，保证恢复生成时结果必进提示词。
+    l3 = _build_plain_layer(
+        stage, "L3", "\n\n".join(text for text in (tools_context_text, tool_results_text) if text)
+    )
     layers = [l0, l1, l2, l3]
     stage_budget = STAGE_BUDGETS[stage]
     trimmed_layers = _fit_stage(layers, stage_budget)

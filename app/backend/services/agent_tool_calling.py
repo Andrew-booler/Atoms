@@ -214,6 +214,7 @@ class ToolLoopRunner:
         confirmations: Optional[Callable[[Any, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         mcp_loader: Optional[Callable[[], Awaitable[mcp_client.MCPToolCatalog]]] = None,
         mcp_factory: Optional[Callable[[mcp_client.MCPServerConfig], Any]] = None,
+        blocked_aliases: Optional[FrozenSet[str]] = None,
     ):
         self.db = db
         self.user_id = user_id
@@ -235,6 +236,8 @@ class ToolLoopRunner:
         self._mcp_factory = mcp_factory
         self._mcp: mcp_client.MCPToolCatalog = mcp_client.MCPToolCatalog()
         self._mcp_blocked: FrozenSet[str] = frozenset()
+        #: 恢复生成时已执行过的写工具别名：不暴露、不可执行，模型点名返回 TOOL_DISABLED。
+        self._resume_blocked: FrozenSet[str] = frozenset(blocked_aliases or ())
         self._mcp_loaded = False
         self._tools = tool_definitions(self._disabled)
         self._allowed = {spec.name for spec in exposed_tools(self._disabled)}
@@ -267,7 +270,7 @@ class ToolLoopRunner:
         except Exception:  # noqa: BLE001 - MCP 目录不可用不得中断生成
             logger.warning("MCP 工具目录加载失败，本次不暴露 MCP 工具", exc_info=True)
             return
-        blocked = self._disabled | tool_executor.disabled_tools()
+        blocked = self._disabled | tool_executor.disabled_tools() | self._resume_blocked
         self._mcp_blocked = catalog.aliases - catalog.excluding(blocked).aliases
         self._mcp = catalog.excluding(blocked)
         self._refresh_tools()

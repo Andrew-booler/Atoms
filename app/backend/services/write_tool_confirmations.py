@@ -14,7 +14,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,6 +118,8 @@ def summary_payload(row: ToolConfirmation) -> Dict[str, Any]:
         arguments = {}
     return {
         "id": row.id,
+        "project_id": row.project_id,
+        "iteration_id": row.iteration_id,
         "alias": row.alias,
         "server": row.server,
         "tool": row.tool,
@@ -439,3 +441,87 @@ async def reject(db: AsyncSession, user_id: str, confirmation_id: int) -> Dict[s
     await db.commit()
     logger.info("用户 %s 拒绝了写工具 %s", user_id, row.alias)
     return snapshot
+
+
+#: 恢复上下文注入上限：只放脱敏摘要，按字符截断。
+RESUME_MAX_CHARS = 1200
+RESUME_NOTICE = (
+    "以下写工具已由用户确认执行，结果已注入，不要重复调用同一别名；"
+    "其他写操作需要重新请求并由用户确认。"
+)
+#: 需要阻断别名的状态：已执行、执行中（结果未知，绝不能重复执行）。
+RESUME_BLOCKED_STATUSES = (STATUS_SUCCEEDED, STATUS_EXECUTING)
+#: 需要注入提示的状态：成功、执行中、失败。
+RESUME_NOTE_STATUSES = (STATUS_SUCCEEDED, STATUS_EXECUTING, STATUS_FAILED)
+
+
+def _decrypt_payload(cipher: Optional[str]) -> Dict[str, Any]:
+    """解密执行记录；密文损坏或格式异常时按空摘要处理，绝不抛给调用方。"""
+    if not cipher:
+        return {}
+    try:
+        value = json.loads(decrypt_api_key(cipher))
+    except Exception:  # noqa: BLE001 - 结果密文不可解密时只当作无摘要
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+async def resume_context(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    project_id: Optional[int],
+    iteration_id: Optional[int],
+) -> Dict[str, Any]:
+    """恢复生成所需的工具上下文：已执行写工具的脱敏摘要 + 需要阻断的别名。
+
+    只读取该用户在该项目/Iteration 下的已决策记录，不执行任何工具；
+    缺项目或 Iteration 归属时返回空上下文，恢复流程退化为普通重跑。
+    """
+    empty: Dict[str, Any] = {"text": "", "blocked_aliases": frozenset()}
+    if project_id is None or iteration_id is None:
+        return empty
+    rows = (
+        await db.execute(
+            select(ToolConfirmation)
+            .where(
+                ToolConfirmation.user_id == user_id,
+                ToolConfirmation.project_id == project_id,
+                ToolConfirmation.iteration_id == iteration_id,
+                ToolConfirmation.status.in_(RESUME_NOTE_STATUSES),
+            )
+            .order_by(ToolConfirmation.id)
+        )
+    ).scalars().all()
+    if not rows:
+        return empty
+
+    lines: List[str] = [RESUME_NOTICE]
+    blocked: set = set()
+    #: 同一别名可能有多条记录：成功/执行中优先于失败，避免提示“失败”却已写入。
+    seen: Dict[str, tuple] = {}
+    for row in rows:
+        payload = _decrypt_payload(row.result_cipher)
+        summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+        preview = str(summary.get("preview") or "").strip()
+        if row.status == STATUS_SUCCEEDED:
+            detail = preview or "执行成功（无文本结果）"
+            blocked.add(row.alias)
+        elif row.status == STATUS_EXECUTING:
+            detail = "执行状态未知，需要人工核对，禁止重试"
+            blocked.add(row.alias)
+        else:
+            detail = f"执行失败（{row.error_code or error_codes.TOOL_EXECUTION_FAILED}），未写入"
+        previous = seen.get(row.alias)
+        if previous is not None and (
+            previous[0] in RESUME_BLOCKED_STATUSES or row.status == STATUS_FAILED
+        ):
+            continue
+        seen[row.alias] = (row.status, detail)
+    for alias, (_, detail) in seen.items():
+        lines.append(f"- {alias}：{detail}")
+    text = "\n".join(lines)
+    if len(text) > RESUME_MAX_CHARS:
+        text = text[:RESUME_MAX_CHARS].rstrip() + "\n…（已裁剪）"
+    return {"text": text, "blocked_aliases": frozenset(blocked)}
+

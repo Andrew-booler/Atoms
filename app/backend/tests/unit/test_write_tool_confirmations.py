@@ -384,3 +384,98 @@ async def test_list_payload_filters_by_project_iteration_and_status(db, monkeypa
     monkeypatch.delenv(FLAG, raising=False)
     disabled = await write_tool_confirmations.list_payload(db, "u1", project_id=7)
     assert disabled == {"enabled": False, "items": []}
+
+
+async def test_resume_context_injects_executed_result_and_blocks_alias(db, monkeypatch):
+    """approve 之后：结果摘要注入恢复上下文，该别名进入阻断集合；作用域限定用户与迭代。"""
+    _patch_servers(monkeypatch)
+    created = await write_tool_confirmations.create_pending(
+        db, user_id="u1", tool=_tool(), arguments={"v": 1},
+        project_id=7, iteration_id=31, run_id="r1",
+    )
+    client = _FakeClient(output={"text": "row written 42"})
+    await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
+
+    context = await write_tool_confirmations.resume_context(
+        db, "u1", project_id=7, iteration_id=31
+    )
+    assert "mcp__demo__write_row" in context["text"]
+    assert "row written 42" in context["text"]
+    assert "不要重复调用" in context["text"]
+    assert context["blocked_aliases"] == frozenset({"mcp__demo__write_row"})
+    assert len(context["text"]) <= write_tool_confirmations.RESUME_MAX_CHARS + 20
+
+    empty = {"text": "", "blocked_aliases": frozenset()}
+    assert await write_tool_confirmations.resume_context(db, "u1", project_id=7, iteration_id=99) == empty
+    assert await write_tool_confirmations.resume_context(db, "u2", project_id=7, iteration_id=31) == empty
+    assert await write_tool_confirmations.resume_context(db, "u1", project_id=None, iteration_id=31) == empty
+
+
+async def test_resume_context_notes_failure_without_blocking(db, monkeypatch):
+    """执行失败没有写入外部系统：只提示失败，不阻断该别名（可重新请求并再次确认）。"""
+    _patch_servers(monkeypatch)
+    created = await write_tool_confirmations.create_pending(
+        db, user_id="u1", tool=_tool(), arguments={"v": 5},
+        project_id=7, iteration_id=31, run_id="r2",
+    )
+    client = _FakeClient(error=RuntimeError("boom"))
+    await write_tool_confirmations.approve(db, "u1", created["id"], factory=lambda _cfg: client)
+
+    context = await write_tool_confirmations.resume_context(db, "u1", project_id=7, iteration_id=31)
+    assert "执行失败" in context["text"]
+    assert error_codes.TOOL_EXECUTION_FAILED in context["text"]
+    assert context["blocked_aliases"] == frozenset()
+
+
+async def test_resume_runner_blocks_executed_alias_and_new_write_needs_confirmation(db, monkeypatch):
+    """恢复生成：已执行别名不暴露、点名返回 TOOL_DISABLED；其他写工具照常生成新 pending。"""
+    _patch_servers(monkeypatch)
+    connections = []
+
+    async def two_tools():
+        return mcp_client.build_catalog(
+            [_tool(), _tool(name="write_other")], mcp_client.server_configs()
+        )
+
+    turns = [
+        agent_tool_calling.ToolTurn(
+            content="",
+            tool_calls=(
+                agent_tool_calling.ToolCall(id="c1", name="mcp__demo__write_row", arguments='{"v": 1}'),
+            ),
+        ),
+        agent_tool_calling.ToolTurn(
+            content="",
+            tool_calls=(
+                agent_tool_calling.ToolCall(id="c2", name="mcp__demo__write_other", arguments='{"v": 2}'),
+            ),
+        ),
+    ]
+
+    async def complete(_messages, tools):
+        if tools:
+            return turns.pop(0)
+        return agent_tool_calling.ToolTurn(content="done")
+
+    runner = agent_tool_calling.ToolLoopRunner(
+        db,
+        user_id="u1",
+        project_id=7,
+        settings_loader=_none,
+        mcp_loader=two_tools,
+        mcp_factory=lambda _cfg: connections.append("client") or _UnexpectedClient(),
+        blocked_aliases=frozenset({"mcp__demo__write_row"}),
+    )
+    await runner._prepare()
+    exposed = [item["function"]["name"] for item in runner.tools]
+    assert "mcp__demo__write_row" not in exposed
+    assert "mcp__demo__write_other" in exposed
+
+    content = await runner.run([], complete)
+
+    assert content == write_tool_confirmations.MESSAGE_PENDING
+    assert connections == []  # 被阻断别名与 pending 写工具都不会执行
+    rows = (await db.execute(select(ToolConfirmation))).scalars().all()
+    assert [row.alias for row in rows] == ["mcp__demo__write_other"]
+    assert rows[0].status == write_tool_confirmations.STATUS_PENDING
+    assert error_codes.TOOL_DISABLED in runner.summary()["errors"]

@@ -98,6 +98,7 @@ from services import (
     tool_executor,
     user_ai_config,
     version_detail,
+    write_tool_confirmations,
 )
 from services import build_events as build_log
 from services import studio_output as studio_ai
@@ -374,6 +375,7 @@ def _agent_runner(
     run_id: str,
     provider: Any,
     iteration_id: Optional[int] = None,
+    resume_aliases: Optional[set] = None,
 ) -> agent_orchestrator.AgentOrchestrator:
     """开关打开时附带交接记录器；关闭时 recorder=None，保证零写入。"""
     enabled = agent_orchestrator.is_multi_agent_enabled()
@@ -409,7 +411,12 @@ def _agent_runner(
     # Phase 6 function-calling：独立于多 Agent 开关，仅由工具框架开关控制。
     tool_loop = (
         agent_tool_calling.ToolLoopRunner(
-            db, user_id=user_id, project_id=project_id, run_id=run_id
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            run_id=run_id,
+            iteration_id=iteration_id,
+            blocked_aliases=frozenset(resume_aliases or ()),
         )
         if tool_executor.is_tool_framework_enabled()
         else None
@@ -477,6 +484,7 @@ def _context_inputs(
     plan_summary: str = "",
     outline: Optional[Dict[str, Any]] = None,
     parent_html: Optional[str] = None,
+    tool_results: str = "",
 ) -> Dict[str, Any]:
     """把阶段输入收敛成 ChangeContext 可消费的单一结构。"""
     return {
@@ -484,7 +492,22 @@ def _context_inputs(
         "plan": {"summary": plan_summary, "steps": []} if plan_summary else None,
         "outline": outline,
         "parent_html": parent_html,
+        # 恢复生成：已执行写工具的结果摘要进入 L3，避免模型重复调用。
+        "tool_results_text": tool_results,
     }
+
+
+async def _resume_tool_context(
+    db: AsyncSession, *, user_id: str, project_id: int, iteration_id: int
+) -> Dict[str, Any]:
+    """恢复生成的工具上下文：已执行写工具摘要 + 需要阻断的别名。"""
+    try:
+        return await write_tool_confirmations.resume_context(
+            db, user_id, project_id=project_id, iteration_id=iteration_id
+        )
+    except Exception:  # noqa: BLE001 - 上下文不可用不得阻断恢复
+        logger.warning("读取写工具恢复上下文失败，按空上下文继续", exc_info=True)
+        return {"text": "", "blocked_aliases": frozenset()}
 
 
 def _mark_generation(
@@ -552,6 +575,7 @@ async def _generate_artifact(
     base_version: Optional[Studio_versions],
     change_kind: str,
     requested_mode: Optional[str] = None,
+    tool_results: str = "",
 ) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
     """revision 时优先分节替换，失败回退整份生成；返回 HTML 与生成轨迹。"""
     plan = {"summary": plan_summary, "steps": []}
@@ -560,6 +584,7 @@ async def _generate_artifact(
         plan_summary=plan_summary,
         outline=outline,
         parent_html=base_version.artifact_html if base_version else None,
+        tool_results=tool_results,
     )
 
     async def full(reason: Optional[str]) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
@@ -3190,6 +3215,9 @@ async def _resume_plan(
     db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
 ) -> None:
     parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
+    tool_context = await _resume_tool_context(
+        db, user_id=user.id, project_id=project.id, iteration_id=iteration.id
+    )
     usage_token = ai_usage.begin_stage("plan")
     try:
         async with user_ai_config.activate_user_provider(
@@ -3202,6 +3230,7 @@ async def _resume_plan(
                 run_id=f"resume-{iteration.id}",
                 provider=studio_ai.get_provider(),
                 iteration_id=iteration.id,
+                resume_aliases=tool_context["blocked_aliases"],
             )
             try:
                 raw_plan = await orchestrator.plan(
@@ -3210,6 +3239,7 @@ async def _resume_plan(
                     change_inputs=_context_inputs(
                         project_name=project.name,
                         parent_html=parent.artifact_html if parent else None,
+                        tool_results=tool_context["text"],
                     ),
                 )
             except AppError:
@@ -3272,6 +3302,9 @@ async def _resume_outline(
     db: AsyncSession, *, user: UserResponse, project: Projects, iteration: StudioIteration
 ) -> None:
     plan = iteration.plan_payload() or {}
+    tool_context = await _resume_tool_context(
+        db, user_id=user.id, project_id=project.id, iteration_id=iteration.id
+    )
     usage_token = ai_usage.begin_stage("outline")
     try:
         async with user_ai_config.activate_user_provider(
@@ -3284,6 +3317,7 @@ async def _resume_outline(
                 run_id=f"resume-{iteration.id}",
                 provider=studio_ai.get_provider(),
                 iteration_id=iteration.id,
+                resume_aliases=tool_context["blocked_aliases"],
             )
             try:
                 raw = await orchestrator.outline(
@@ -3292,6 +3326,7 @@ async def _resume_outline(
                     change_inputs=_context_inputs(
                         project_name=project.name,
                         plan_summary=str(plan.get("summary") or ""),
+                        tool_results=tool_context["text"],
                     ),
                 )
             except AppError:
@@ -3328,6 +3363,9 @@ async def _resume_artifact(
     plan = iteration.plan_payload() or {}
     outline = iteration.outline_payload() or {}
     parent = await _checkpoint_parent_version(db, user_id=user.id, iteration=iteration)
+    tool_context = await _resume_tool_context(
+        db, user_id=user.id, project_id=project.id, iteration_id=iteration.id
+    )
     usage_token = ai_usage.begin_stage("artifact")
     try:
         async with user_ai_config.activate_user_provider(
@@ -3340,6 +3378,7 @@ async def _resume_artifact(
                 run_id=f"resume-{iteration.id}",
                 provider=studio_ai.get_provider(),
                 iteration_id=iteration.id,
+                resume_aliases=tool_context["blocked_aliases"],
             )
             try:
                 artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
@@ -3352,6 +3391,7 @@ async def _resume_artifact(
                     base_version=parent,
                     change_kind=iteration.change_kind,
                     requested_mode=None,
+                    tool_results=tool_context["text"],
                 )
             except AppError:
                 raise
