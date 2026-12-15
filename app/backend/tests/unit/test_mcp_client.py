@@ -56,11 +56,15 @@ class _FakeClient:
     def __init__(self, tools=(), error: Exception | None = None):
         self._tools = list(tools)
         self._error = error
+        self.closed = 0
 
     async def list_tools(self):
         if self._error is not None:
             raise self._error
         return list(self._tools)
+
+    async def aclose(self):
+        self.closed += 1
 
 
 def _factory(mapping):
@@ -344,6 +348,7 @@ class _CallClient:
         self._result = result if result is not None else _CallResult([_TextItem("ok")])
         self._error = error
         self._delay = delay
+        self.closed = 0
 
     async def call_tool(self, name, arguments):
         self.calls.append((name, arguments))
@@ -352,6 +357,9 @@ class _CallClient:
         if self._error is not None:
             raise self._error
         return self._result
+
+    async def aclose(self):
+        self.closed += 1
 
 
 def _connector_for(client):
@@ -540,3 +548,93 @@ async def test_load_catalog_builds_alias_catalog_and_respects_switch(monkeypatch
     assert [tool.alias for tool in catalog.tools] == ["mcp__demo__search"]
     assert catalog.configs["demo"].command == "python"
     assert catalog.definitions()[0]["function"]["name"] == "mcp__demo__search"
+    # 目录持有连接，关闭后 client 被释放一次。
+    await catalog.aclose()
+    assert client.closed == 1
+
+
+async def test_load_catalog_reuses_one_client_per_server(monkeypatch):
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.setenv(
+        SERVERS,
+        json.dumps(
+            [
+                {"name": "demo", "command": "python", "allowed_tools": ["search"]},
+                {"name": "other", "command": "python", "allowed_tools": ["search"]},
+            ]
+        ),
+    )
+    built = []
+    clients = {}
+
+    def factory(config):
+        client = _FakeClient(tools=[_remote("search")])
+        clients[config.name] = client
+        built.append(config.name)
+        return client
+
+    catalog = await mcp_client.load_catalog(factory=factory)
+
+    assert built == ["demo", "other"]
+    assert catalog.clients["demo"] is clients["demo"]
+    assert catalog.clients["other"] is clients["other"]
+    # 剔除禁用别名时仍保留连接，保证请求结束时能统一关闭。
+    assert catalog.excluding({"mcp__demo__search"}).clients["demo"] is clients["demo"]
+
+    await catalog.aclose()
+    assert clients["demo"].closed == 1
+    assert clients["other"].closed == 1
+
+
+async def test_stdio_client_reuses_connection_until_closed():
+    events = []
+
+    class _FullClient(_CallClient):
+        async def list_tools(self, **_kwargs):
+            return type("_R", (), {"tools": []})()
+
+    transport = _FullClient()
+
+    @asynccontextmanager
+    async def connector(_config):
+        events.append("enter")
+        try:
+            yield transport
+        finally:
+            events.append("exit")
+
+    stdio = StdioMCPClient(_config(), connector=connector)
+    await stdio.list_tools()
+    await stdio.call_tool("search", {"query": "x"})
+    await stdio.call_tool("search", {"query": "y"})
+
+    assert events == ["enter"]
+    assert transport.calls == [("search", {"query": "x"}), ("search", {"query": "y"})]
+
+    await stdio.aclose()
+    assert events == ["enter", "exit"]
+
+    # 关闭后按需重连，不会复用已关闭的连接。
+    await stdio.list_tools()
+    assert events == ["enter", "exit", "enter"]
+    await stdio.aclose()
+
+
+async def test_per_server_result_budget_is_applied_independently():
+    text = "z" * 500
+
+    def build(limit: int) -> StdioMCPClient:
+        transport = _CallClient(result=_CallResult([_TextItem(text)]))
+        return StdioMCPClient(_config(max_result_chars=limit), connector=_connector_for(transport))
+
+    small, large = build(200), build(4000)
+    truncated = await small.call_tool("search", {"query": "x"})
+    full = await large.call_tool("search", {"query": "x"})
+
+    assert truncated["truncated"] is True
+    assert len(truncated["text"]) == 201
+    assert full["truncated"] is False
+    assert len(full["text"]) == 500
+
+    await small.aclose()
+    await large.aclose()

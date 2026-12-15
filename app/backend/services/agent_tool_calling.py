@@ -260,6 +260,16 @@ class ToolLoopRunner:
         allowed = {spec.name for spec in exposed_tools(self._disabled)}
         self._allowed = allowed | set(self._mcp.aliases)
 
+    async def aclose(self) -> None:
+        """关闭本次请求持有的 MCP 连接；幂等，可在未加载 MCP 时调用。"""
+        catalog, self._mcp = self._mcp, mcp_client.MCPToolCatalog()
+        self._mcp_blocked = frozenset()
+        self._mcp_loaded = True
+        try:
+            await catalog.aclose()
+        except Exception:  # noqa: BLE001 - 清理失败不得覆盖业务结果
+            logger.warning("关闭 MCP 连接失败", exc_info=True)
+
     @property
     def active(self) -> bool:
         return bool(self._tools)
@@ -381,7 +391,22 @@ class ToolLoopRunner:
         ``complete`` 为单次模型往返：入参为消息与（或为 None 的）工具定义，
         返回 ``ToolTurn``。轮数用尽后再问一次且不提供工具，强制模型给出结论；
         仍未产出正文则按明确错误返回，避免静默空响应。
+
+        结束时必定关闭 MCP 连接（幂等）：同一 runner 的 ``tools/list`` 与多轮
+        ``tools/call`` 复用每个 server 的一个 client，避免每次调用重起子进程。
         """
+        try:
+            return await self._run_loop(messages, complete, stage=stage)
+        finally:
+            await self.aclose()
+
+    async def _run_loop(
+        self,
+        messages: Sequence[ChatMessage],
+        complete: Callable[[Sequence[ChatMessage], Optional[List[Dict[str, Any]]]], Awaitable[ToolTurn]],
+        *,
+        stage: str = "",
+    ) -> str:
         await self._prepare()
         working: List[ChatMessage] = list(messages)
         if not self._tools:

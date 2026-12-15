@@ -564,7 +564,8 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - `tools/call`：`StdioMCPClient.call_tool` 复用同一 stdio 连接器，整次调用受 `timeout_seconds` 约束；只接受对象参数、只取 text content，按 `max_result_chars` 截断并标记 `truncated`；`isError`、无文本结果、超时、子进程/协议崩溃分别映射为 `TOOL_EXECUTION_FAILED`/`TOOL_TIMEOUT`/`TOOL_SOURCE_UNAVAILABLE` 固定错误码，错误文案不透出内部细节。
   - function-calling：`agent_tool_calling` 在内置只读工具之外追加 MCP 白名单工具；`ToolLoopRunner` 首次执行前加载目录并剔除部署级/用户级禁用别名，模型调用别名时经 `MCPToolCatalog.call` 执行，结果复用 `sanitize_details` 与既有 token 预算裁剪后回注，失败以错误结果回注让模型自纠。
   - 开关等价：`APP_MCP_ENABLED` 或 `APP_TOOL_FRAMEWORK_ENABLED` 关闭时不加载目录、不创建 client、不暴露任何 MCP 工具；目录加载失败只记日志并降级为无 MCP 工具，不阻断生成；MCP 工具统一按只读处理，不开放写工具。
-  - 测试：`tests/unit/test_mcp_client.py` 22 条 + `tests/unit/test_agent_tool_calling.py` 新增 MCP 循环用例，全部使用替身（假 transport / 假 catalog），零真实子进程、零网络、零真实 AI。
+  - 测试：`tests/unit/test_mcp_client.py` 22 条 + `tests/unit/test_agent_tool_calling.py` 新增 MCP 循环用例，全部使用替身（假 transport / 假 catalog），零真实子进程、零网络、零真实 AI；并新增 `tests/integration/test_mcp_agent_flow.py` 5 条接口集成用例（真实 PostgreSQL 测试 schema + 假 MCP client）覆盖进入 function-calling、循环调用与回注、client 复用与关闭、用户禁用别名、开关关闭零连接、server 失败降级。
+  - 连接管理：单请求内每个 server 只建一个 client，`tools/list` 与多次 `tools/call` 复用同一连接，`ToolLoopRunner.run()` 结束时统一 `aclose()`；调用异常会关闭并丢弃该连接，下次调用按需重连，避免半开连接与子进程泄漏。
   - **生产启用前必须补齐**：MCP server 由后端进程直接拉起 stdio 子进程，与后端同权限、无沙箱隔离，且 server 的 stderr 直接进入后端日志；上线前需要容器隔离与出站网络限制。
   - 后续增量：远程 transport、外部连接器适配器、写工具确认卡。
 

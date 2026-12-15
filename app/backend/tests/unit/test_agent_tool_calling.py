@@ -303,6 +303,7 @@ class _FakeMCPClient:
 
     def __init__(self, output=None, error: Exception | None = None):
         self.calls = []
+        self.closed = False
         self._output = output if output is not None else {"text": "命中"}
         self._error = error
 
@@ -311,6 +312,9 @@ class _FakeMCPClient:
         if self._error is not None:
             raise self._error
         return self._output
+
+    async def aclose(self):
+        self.closed = True
 
 
 def _mcp_runner(catalog, client, **kwargs):
@@ -421,6 +425,33 @@ async def test_mcp_disabled_makes_zero_connections(monkeypatch):
 
     assert await runner.run([ChatMessage(role="user", content="hi")], complete) == "ok"
     assert not any(tool["function"]["name"].startswith("mcp__") for tool in (calls[0] or []))
+    assert runner._mcp.tools == ()
+
+
+async def test_runner_closes_mcp_clients_after_run(monkeypatch):
+    """一次 run 内复用目录中的 client，结束后统一关闭并清空目录。"""
+    monkeypatch.setenv(FLAG, "true")
+    base = _mcp_catalog()
+    client = _FakeMCPClient()
+    catalog = mcp_client.MCPToolCatalog(tools=base.tools, configs=base.configs, clients={"demo": client})
+    runner = agent_tool_calling.ToolLoopRunner(
+        user_id="u1",
+        project_id=7,
+        settings_loader=_no_disabled,
+        mcp_loader=_catalog_loader(catalog),
+    )
+
+    async def complete(messages, tools):
+        if runner._rounds == 0 and tools:
+            return agent_tool_calling.ToolTurn(
+                tool_calls=(ToolCall(id="c1", name="mcp__demo__search", arguments="{}"),),
+                total_tokens=1,
+            )
+        return agent_tool_calling.ToolTurn(content="完成", total_tokens=1)
+
+    assert await runner.run([ChatMessage(role="user", content="hi")], complete) == "完成"
+    assert client.calls == [("search", {})]
+    assert client.closed is True
     assert runner._mcp.tools == ()
 
 

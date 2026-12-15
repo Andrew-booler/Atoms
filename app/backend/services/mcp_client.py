@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
 from typing import (
     AbstractSet,
@@ -137,11 +138,13 @@ class MCPCallError(Exception):
 
 
 class MCPClient(Protocol):
-    """MCP 客户端适配器：列出白名单工具并执行调用。"""
+    """MCP 客户端适配器：列出白名单工具、执行调用，并在请求结束时关闭连接。"""
 
     async def list_tools(self) -> Sequence[MCPRemoteTool]: ...
 
     async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]: ...
+
+    async def aclose(self) -> None: ...
 
 
 def is_mcp_enabled() -> bool:
@@ -305,6 +308,8 @@ class MCPToolCatalog:
 
     tools: Tuple[MCPTool, ...] = ()
     configs: Mapping[str, MCPServerConfig] = field(default_factory=dict)
+    #: 每个 server 一个长连接 client：单请求内 tools/list 与多次 tools/call 复用。
+    clients: Mapping[str, "MCPClient"] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.tools)
@@ -333,7 +338,17 @@ class MCPToolCatalog:
         return MCPToolCatalog(
             tools=tools,
             configs={name: cfg for name, cfg in self.configs.items() if name in servers},
+            # 保留全部连接：即使工具被禁用，也要在请求结束时统一关闭。
+            clients=self.clients,
         )
+
+    async def aclose(self) -> None:
+        """关闭全部 server 连接；幂等，单个关闭失败不影响其余连接。"""
+        for name, client in list(self.clients.items()):
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001 - 清理失败只记日志
+                logger.warning("关闭 MCP server %s 连接失败", name, exc_info=True)
 
     async def call(
         self,
@@ -342,19 +357,28 @@ class MCPToolCatalog:
         *,
         factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None,
     ) -> Dict[str, Any]:
-        """按别名调用一次工具；未授权/未知别名与配置缺失都转固定错误码。"""
+        """按别名调用一次工具；优先复用目录内连接，未授权/未知别名转固定错误码。"""
         tool = self.get(alias)
         if tool is None:
             raise MCPCallError(error_codes.TOOL_NOT_FOUND)
         config = self.configs.get(tool.server)
         if config is None:
             raise MCPCallError(error_codes.TOOL_SOURCE_UNAVAILABLE)
-        build = factory or StdioMCPClient
-        return await build(config).call_tool(tool.name, arguments)
+        client = self.clients.get(tool.server)
+        if client is None:
+            if factory is None:
+                raise MCPCallError(error_codes.TOOL_SOURCE_UNAVAILABLE)
+            client = factory(config)
+        return await client.call_tool(tool.name, arguments)
 
 
-def build_catalog(tools: Sequence[MCPTool], configs: Sequence[MCPServerConfig]) -> MCPToolCatalog:
-    """为工具分配稳定别名并绑定 server 配置；别名二次冲突的工具直接丢弃。"""
+def build_catalog(
+    tools: Sequence[MCPTool],
+    configs: Sequence[MCPServerConfig],
+    *,
+    clients: Optional[Mapping[str, "MCPClient"]] = None,
+) -> MCPToolCatalog:
+    """为工具分配稳定别名并绑定 server 配置/连接；别名二次冲突的工具直接丢弃。"""
     by_server = {config.name: config for config in configs}
     used: Dict[str, str] = {}
     entries: List[MCPTool] = []
@@ -371,6 +395,7 @@ def build_catalog(tools: Sequence[MCPTool], configs: Sequence[MCPServerConfig]) 
     return MCPToolCatalog(
         tools=tuple(entries),
         configs={name: cfg for name, cfg in by_server.items() if name in servers},
+        clients=dict(clients or {}),
     )
 
 
@@ -421,11 +446,36 @@ class StdioMCPClient:
     ):
         self._config = config
         self._connector = connector or _default_connector
+        #: 单请求内复用：首次使用时建立连接，`aclose()` 或连接异常时重建。
+        self._client: Any = None
+        self._stack: Optional[AsyncExitStack] = None
+
+    async def _connection(self) -> Any:
+        if self._client is None:
+            stack = AsyncExitStack()
+            client = await stack.enter_async_context(self._connector(self._config))
+            self._stack = stack
+            self._client = client
+        return self._client
+
+    async def aclose(self) -> None:
+        """关闭连接（幂等）；清理失败只记日志，不向调用方抛错。"""
+        stack, self._stack = self._stack, None
+        self._client = None
+        if stack is None:
+            return
+        with suppress(Exception):
+            await stack.aclose()
 
     async def list_tools(self) -> List[MCPRemoteTool]:
-        async with asyncio.timeout(self._config.timeout_seconds):
-            async with self._connector(self._config) as client:
+        try:
+            async with asyncio.timeout(self._config.timeout_seconds):
+                client = await self._connection()
                 result = await client.list_tools(cache_mode="bypass")
+        except Exception:
+            # 连接可能已损坏：关闭后由下一次调用重建，避免半开连接被复用。
+            await self.aclose()
+            raise
         items = getattr(result, "tools", None) or []
         return [tool for tool in (_remote_tool(item) for item in items) if tool is not None]
 
@@ -437,14 +487,16 @@ class StdioMCPClient:
             raise MCPCallError(error_codes.TOOL_NOT_FOUND)
         try:
             async with asyncio.timeout(self._config.timeout_seconds):
-                async with self._connector(self._config) as client:
-                    result = await client.call_tool(name, arguments)
+                client = await self._connection()
+                result = await client.call_tool(name, arguments)
         except MCPCallError:
             raise
         except TimeoutError as exc:
+            await self.aclose()
             logger.warning("MCP server %s 调用工具 %s 超时", self._config.name, name)
             raise MCPCallError(error_codes.TOOL_TIMEOUT) from exc
         except Exception as exc:  # noqa: BLE001 - 连接/协议/子进程崩溃统一按来源不可用
+            await self.aclose()
             logger.warning("MCP server %s 调用工具 %s 失败", self._config.name, name, exc_info=True)
             raise MCPCallError(error_codes.TOOL_SOURCE_UNAVAILABLE) from exc
         return self._render_result(name, result)
@@ -482,30 +534,64 @@ async def collect_tools(
     configs: Sequence[MCPServerConfig],
     *,
     factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None,
+    clients: Optional[Mapping[str, MCPClient]] = None,
 ) -> List[MCPTool]:
-    """逐个 server 列工具；单个失败只记日志并继续，绝不影响主流程。"""
+    """逐个 server 列工具；单个失败只记日志并继续，绝不影响主流程。
+
+    ``clients`` 由调用方持有（请求级复用），此时不在本函数关闭；
+    否则临时创建的 client 在列完工具后立即关闭，避免泄漏子进程。
+    """
     build = factory or StdioMCPClient
     tools: List[MCPTool] = []
     for config in configs:
-        try:
+        client = clients.get(config.name) if clients else None
+        owned = client is None
+        if client is None:
             client = build(config)
+        try:
             remote_tools = await client.list_tools()
         except Exception:  # noqa: BLE001 - 连接/初始化/超时/崩溃只记日志
             logger.warning("MCP server %s 工具列表获取失败，已跳过", config.name, exc_info=True)
+            if owned:
+                await _close_quietly(client)
             continue
         for item in remote_tools:
             tool = describe_tool(config, item)
             if tool is not None:
                 tools.append(tool)
+        if owned:
+            await _close_quietly(client)
     return tools
 
 
+async def _close_quietly(client: MCPClient) -> None:
+    with suppress(Exception):
+        await client.aclose()
+
+
 async def load_catalog(*, factory: Optional[Callable[[MCPServerConfig], MCPClient]] = None) -> MCPToolCatalog:
-    """加载当前部署的 MCP 工具目录；开关关闭或配置为空时不创建任何 client。"""
+    """加载当前部署的 MCP 工具目录；开关关闭或配置为空时不创建任何 client。
+
+    每个 server 只创建一个 client，``tools/list`` 与后续多次 ``tools/call`` 复用；
+    调用方必须在请求结束时 ``aclose()`` 目录。
+    """
     configs = server_configs()
     if not configs:
         return MCPToolCatalog()
-    return build_catalog(await collect_tools(configs, factory=factory), configs)
+    build = factory or StdioMCPClient
+    clients: Dict[str, MCPClient] = {}
+    active: List[MCPServerConfig] = []
+    for config in configs:
+        try:
+            clients[config.name] = build(config)
+        except Exception:  # noqa: BLE001 - 单个 server 构造失败不影响其余
+            logger.warning("MCP server %s 客户端创建失败，已跳过", config.name, exc_info=True)
+            continue
+        active.append(config)
+    if not active:
+        return MCPToolCatalog()
+    tools = await collect_tools(active, clients=clients)
+    return build_catalog(tools, active, clients=clients)
 
 
 async def list_mcp_tool_definitions(
