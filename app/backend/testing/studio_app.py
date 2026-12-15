@@ -21,9 +21,10 @@ from models.project_context import ProjectContext, ProjectKnowledge
 from models.studio_iteration_steps import StudioIterationStep
 from models.studio_iterations import StudioIteration
 from models.task_queue import TaskQueueItem
+from models.tool_confirmation import ToolConfirmation
 from models.user_ai_config import UserAIConfig
 from models.user_tool_setting import UserToolSetting
-from routers import studio, user_ai, user_tools, user_usage
+from routers import studio, tool_confirmations, user_ai, user_tools, user_usage
 from services import studio_output
 from services.execution import ExecutionService
 
@@ -133,6 +134,7 @@ TABLES = [
     TaskQueueItem.__table__,
     StudioIteration.__table__,
     StudioIterationStep.__table__,
+    ToolConfirmation.__table__,
 ]
 
 
@@ -177,6 +179,7 @@ app = FastAPI(lifespan=lifespan)
 configure_app_middlewares(app)
 app.dependency_overrides[get_db] = database
 app.include_router(studio.router)
+app.include_router(tool_confirmations.router)
 app.include_router(user_ai.router)
 app.include_router(user_tools.router)
 app.include_router(user_usage.router)
