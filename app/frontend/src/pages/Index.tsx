@@ -419,6 +419,13 @@ export default function StudioPage() {
             refreshKey={confirmTick}
             disabled={busy}
             onDecided={() => setConfirmTick(tick => tick + 1)}
+            onResumed={() => operation.run(async () => {
+              if (!activeProject) return;
+              setStageLabel('正在刷新继续生成的结果…');
+              try {
+                applyDetail(await studioApi.getProject(activeProject.id));
+              } finally { setStageLabel(''); }
+            })}
           />
           <BuildTerminal events={terminal.events} running={terminal.running} error={terminal.error} />
           {activeProject && latestIterationId != null && (

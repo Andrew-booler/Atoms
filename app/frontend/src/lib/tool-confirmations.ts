@@ -12,6 +12,9 @@ export type ConfirmationStatus =
 /** 单条确认摘要：参数已脱敏，不含参数原文与执行结果。 */
 export interface ToolConfirmationItem {
   id: number;
+  /** 归属上下文：approve 后据此继续生成。 */
+  project_id?: number | null;
+  iteration_id?: number | null;
   alias: string;
   server: string;
   tool: string;
@@ -33,6 +36,10 @@ export interface ToolConfirmationList {
 export interface ToolConfirmationAction {
   item: ToolConfirmationItem;
   message?: string | null;
+  /** approve 后是否可继续生成；checkpoint 关闭或缺失上下文时为 false。 */
+  resume_available?: boolean;
+  /** 可继续的阶段：plan / outline / artifact。 */
+  stage?: string | null;
 }
 
 export interface ToolConfirmationQuery {

@@ -5,6 +5,7 @@ import {
   toolConfirmationsApi,
   type ToolConfirmationItem,
 } from '@/lib/tool-confirmations';
+import { describeError, studioApi } from '@/lib/studio';
 
 const STATUS_LABELS: Record<string, string> = {
   pending: '待确认',
@@ -14,6 +15,18 @@ const STATUS_LABELS: Record<string, string> = {
   failed: '执行失败',
   expired: '已过期',
 };
+
+const STAGE_LABELS: Record<string, string> = {
+  plan: '计划',
+  outline: '页面结构',
+  artifact: '产物',
+};
+
+/** 单次 resume 只推进一个阶段，最多循环这么多轮，避免无限请求。 */
+const MAX_RESUME_ROUNDS = 5;
+
+const stageLabel = (stage?: string | null) =>
+  stage ? STAGE_LABELS[stage] ?? stage : '未完成步骤';
 
 const formatValue = (value: unknown): string => {
   if (value == null) return 'null';
@@ -47,6 +60,8 @@ interface ToolConfirmationCardProps {
   refreshKey?: number;
   disabled?: boolean;
   onDecided?: (item: ToolConfirmationItem) => void | Promise<void>;
+  /** 继续生成完成后回调（通常用于刷新项目详情）。 */
+  onResumed?: () => void | Promise<void>;
 }
 
 /**
@@ -61,6 +76,7 @@ export function ToolConfirmationCard({
   refreshKey = 0,
   disabled = false,
   onDecided,
+  onResumed,
 }: ToolConfirmationCardProps) {
   const [items, setItems] = useState<ToolConfirmationItem[]>([]);
   const [enabled, setEnabled] = useState(false);
@@ -68,6 +84,21 @@ export function ToolConfirmationCard({
   const [busyId, setBusyId] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  //: approve 后如需继续生成，记录目标 Iteration 与阶段；用户点击才真正恢复。
+  const [resume, setResume] = useState<{
+    projectId: number;
+    iterationId: number;
+    stage: string | null;
+  } | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const [resumeStage, setResumeStage] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState('');
+
+  useEffect(() => {
+    setResume(null);
+    setResumeError('');
+    setResumeStage(null);
+  }, [projectId]);
 
   useEffect(() => {
     let alive = true;
@@ -116,6 +147,20 @@ export function ToolConfirmationCard({
         result.message ||
           (action === 'approve' ? '已确认并执行。' : '已拒绝该操作，不会执行。')
       );
+      if (
+        action === 'approve' &&
+        result.resume_available &&
+        result.item.project_id != null &&
+        result.item.iteration_id != null
+      ) {
+        setResumeError('');
+        setResumeStage(null);
+        setResume({
+          projectId: result.item.project_id,
+          iterationId: result.item.iteration_id,
+          stage: result.stage ?? null,
+        });
+      }
       await onDecided?.(result.item);
     } catch (err) {
       // 失败时保留该条记录：执行状态未知的条目需要用户自己核对，不能隐藏。
@@ -125,8 +170,37 @@ export function ToolConfirmationCard({
     }
   }
 
+  async function startResume() {
+    if (!resume || resuming) return;
+    setResuming(true);
+    setResumeError('');
+    try {
+      for (let round = 0; round < MAX_RESUME_ROUNDS; round += 1) {
+        const result = await studioApi.resumeCheckpoint(resume.projectId, resume.iterationId);
+        if (result.resumed) {
+          if (result.stage) setResumeStage(result.stage);
+          if (round === MAX_RESUME_ROUNDS - 1) {
+            throw new Error('恢复未在预期轮次内完成，请稍后重试。');
+          }
+          continue;
+        }
+        setNotice('已继续生成，项目内容已刷新。');
+        setResume(null);
+        setResumeStage(null);
+        await onResumed?.();
+        return;
+      }
+    } catch (err) {
+      setResumeError(describeError(err));
+    } finally {
+      setResuming(false);
+    }
+  }
+
   if (projectId == null) return null;
-  if (!enabled || (items.length === 0 && !notice && !error)) return null;
+  if (!enabled || (items.length === 0 && !notice && !error && !resume && !resumeError)) {
+    return null;
+  }
 
   return (
     <section
@@ -197,6 +271,34 @@ export function ToolConfirmationCard({
               })}
             </ul>
           </>
+        )}
+
+        {resume && (
+          <div
+            data-testid="tool-confirmation-resume"
+            className="rounded-md border border-line bg-paper px-3 py-2"
+          >
+            <p className="text-[12px] leading-[1.6] text-ink-soft">
+              {resuming
+                ? `正在从「${stageLabel(resumeStage ?? resume.stage)}」继续生成…`
+                : `写工具已执行完成，可从「${stageLabel(resume.stage)}」继续生成。`}
+            </p>
+            <div className="mt-2">
+              <button
+                type="button"
+                onClick={() => void startResume()}
+                disabled={resuming || disabled}
+                className="inline-flex h-8 items-center rounded-md bg-brand px-3 text-[12px] font-medium text-white transition-colors hover:bg-[#A93A0A] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {resuming ? '继续生成中…' : '继续生成'}
+              </button>
+            </div>
+            {resumeError && (
+              <p role="alert" className="mt-2 text-[12px] text-err">
+                {resumeError}
+              </p>
+            )}
+          </div>
         )}
 
         {notice && (

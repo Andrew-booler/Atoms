@@ -587,7 +587,8 @@ Phase 18 ── 常驻上下文 + 上下文分层预算 + token 增长控制 + �
   - 新增 `lib/tool-confirmations.ts`：`list/approve/reject` 客户端与 `describeConfirmationError` 错误映射，其中 409 `reason=executing_unknown` 与 5xx 统一提示「执行状态未知，请人工核对，不会重复执行。」，不提供重试引导。
   - 新增 `components/studio/ToolConfirmationCard.tsx`：只展示 pending 记录（工具别名、脱敏参数摘要、风险提示、过期时间、状态），逐条「确认执行 / 拒绝」，处理中有禁用态与 loading；无 pending 或开关关闭时整块隐藏；批准后逐条移除并展示后端结果摘要。
   - 接入 `pages/Index.tsx` 会话区（构建终端上方）：按当前项目 + 状态过滤，项目详情刷新与决策后重新拉取；不做自动批准、不支持批量。
-  - 待做：真实模型触发后的端到端确认体验验证、pending 之后模型侧恢复、多实例并发确认。
+  - 继续生成（2026-12-15）：approve 响应带 `resume_available`/`stage` 时，确认卡显示「继续生成」与阶段，点击复用 checkpoint resume 按阶段循环推进；完成后刷新项目，不自动触发。
+  - 待做：approve→resume 接口集成测试、真实模型触发后的端到端确认体验验证、多实例并发确认。
 
 
 ### Phase 7：安全扫描与质量门禁

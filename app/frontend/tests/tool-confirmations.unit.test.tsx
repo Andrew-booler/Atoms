@@ -1,17 +1,29 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToolConfirmationCard } from '../src/components/studio/ToolConfirmationCard';
-import { describeConfirmationError } from '../src/lib/tool-confirmations';
 
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, resumeCheckpoint } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  resumeCheckpoint: vi.fn(),
+}));
 
 vi.mock('../src/lib/api', () => ({
   client: { apiCall: { invoke } },
 }));
 
+vi.mock('../src/lib/studio', () => ({
+  describeError: (error: unknown) =>
+    error instanceof Error ? error.message : '请求失败，请重试',
+  studioApi: { resumeCheckpoint },
+}));
+
+import { ToolConfirmationCard } from '../src/components/studio/ToolConfirmationCard';
+import { describeConfirmationError } from '../src/lib/tool-confirmations';
+
 const pendingItem = {
   id: 11,
+  project_id: 7,
+  iteration_id: 31,
   alias: 'mcp__demo__write_row',
   server: 'demo',
   tool: 'write_row',
@@ -26,9 +38,25 @@ const pendingItem = {
 
 const listResponse = { data: { enabled: true, items: [pendingItem] } };
 
+const approvedWithResume = {
+  data: {
+    item: { ...pendingItem, status: 'succeeded' },
+    message: '已确认并执行。',
+    resume_available: true,
+    stage: 'outline',
+  },
+};
+
+/** 加载出待确认记录并点击确认执行，返回后卡片应已进入“已执行”状态。 */
+async function approveAndWait() {
+  await screen.findByText('mcp__demo__write_row');
+  await userEvent.click(screen.getByRole('button', { name: '确认执行' }));
+}
+
 describe('ToolConfirmationCard', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resumeCheckpoint.mockReset();
     invoke.mockResolvedValue(listResponse);
   });
 
@@ -56,8 +84,7 @@ describe('ToolConfirmationCard', () => {
       });
 
     render(<ToolConfirmationCard projectId={7} />);
-    await screen.findByText('mcp__demo__write_row');
-    await userEvent.click(screen.getByRole('button', { name: '确认执行' }));
+    await approveAndWait();
 
     await waitFor(() =>
       expect(invoke).toHaveBeenLastCalledWith(
@@ -69,6 +96,7 @@ describe('ToolConfirmationCard', () => {
     );
     expect(await screen.findByText('已确认并执行。')).toBeInTheDocument();
     expect(screen.queryByText('mcp__demo__write_row')).toBeNull();
+    expect(screen.queryByRole('button', { name: '继续生成' })).toBeNull();
   });
 
   it('拒绝只调用拒绝接口且不执行', async () => {
@@ -92,6 +120,58 @@ describe('ToolConfirmationCard', () => {
     );
     expect(await screen.findByText('已拒绝该操作，不会执行。')).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledTimes(2);
+    expect(resumeCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it('approve 返回可恢复阶段时显示继续生成，且不自动触发', async () => {
+    invoke.mockResolvedValueOnce(listResponse).mockResolvedValueOnce(approvedWithResume);
+
+    render(<ToolConfirmationCard projectId={7} />);
+    expect(screen.queryByRole('button', { name: '继续生成' })).toBeNull();
+
+    await approveAndWait();
+
+    const button = await screen.findByRole('button', { name: '继续生成' });
+    expect(screen.getByTestId('tool-confirmation-resume').textContent).toContain('页面结构');
+    expect(button).toBeEnabled();
+    expect(resumeCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it('点击继续生成后按阶段循环恢复，完成后隐藏按钮并刷新项目', async () => {
+    resumeCheckpoint
+      .mockResolvedValueOnce({ iteration_id: 31, resumed: true, stage: 'outline', status: 'completed' })
+      .mockResolvedValueOnce({ iteration_id: 31, resumed: true, stage: 'artifact', status: 'completed' })
+      .mockResolvedValueOnce({
+        iteration_id: 31,
+        resumed: false,
+        stage: 'artifact',
+        status: 'completed',
+        version_id: 12,
+      });
+    invoke.mockResolvedValueOnce(listResponse).mockResolvedValueOnce(approvedWithResume);
+    const onResumed = vi.fn();
+
+    render(<ToolConfirmationCard projectId={7} onResumed={onResumed} />);
+    await approveAndWait();
+    await userEvent.click(await screen.findByRole('button', { name: '继续生成' }));
+
+    await waitFor(() => expect(onResumed).toHaveBeenCalledTimes(1));
+    expect(resumeCheckpoint).toHaveBeenCalledTimes(3);
+    expect(resumeCheckpoint).toHaveBeenNthCalledWith(1, 7, 31);
+    await waitFor(() => expect(screen.queryByTestId('tool-confirmation-resume')).toBeNull());
+    expect(await screen.findByText('已继续生成，项目内容已刷新。')).toBeInTheDocument();
+  });
+
+  it('继续生成失败时展示原因并允许重试', async () => {
+    resumeCheckpoint.mockRejectedValue(new Error('生成失败，请稍后重试'));
+    invoke.mockResolvedValueOnce(listResponse).mockResolvedValueOnce(approvedWithResume);
+
+    render(<ToolConfirmationCard projectId={7} />);
+    await approveAndWait();
+    await userEvent.click(await screen.findByRole('button', { name: '继续生成' }));
+
+    expect(await screen.findByText('生成失败，请稍后重试')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '继续生成' })).toBeEnabled();
   });
 
   it('没有待确认记录时整块隐藏', async () => {
@@ -123,8 +203,7 @@ describe('ToolConfirmationCard', () => {
     });
 
     render(<ToolConfirmationCard projectId={7} />);
-    await screen.findByText('mcp__demo__write_row');
-    await userEvent.click(screen.getByRole('button', { name: '确认执行' }));
+    await approveAndWait();
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
       '执行状态未知，请人工核对，不会重复执行。'
