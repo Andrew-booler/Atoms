@@ -67,6 +67,7 @@ from schemas.studio import (
     ToolRunRequest,
     ToolRunResponse,
     ToolsResponse,
+    VersionBackfillResponse,
     VersionDetail,
     VersionSummary,
 )
@@ -83,11 +84,13 @@ from services import (
     task_queue,
     tool_executor,
     user_ai_config,
+    version_detail,
 )
 from services import build_events as build_log
 from services import studio_output as studio_ai
 from services.aihub import AllProvidersFailedError
 from services.execution import ExecutionService
+from services.studio_backfill import StudioBackfillService
 from services.studio_iterations import (
     StudioIterationsService,
     classify_change_kind,
@@ -213,6 +216,36 @@ async def _load_version(db: AsyncSession, version_id: int, user_id: str) -> Stud
         # 越权与不存在统一返回 404，避免泄露版本是否存在。
         raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     return row
+
+
+async def _load_previous_version(
+    db: AsyncSession, version: Studio_versions, user_id: str
+) -> Optional[Studio_versions]:
+    """按父版本或版本号取上一版；父版本越权/跨项目时退回同项目上一版。"""
+    if version.parent_version_id is not None:
+        parent = (
+            await db.execute(
+                select(Studio_versions).where(
+                    Studio_versions.id == version.parent_version_id,
+                    Studio_versions.user_id == user_id,
+                    Studio_versions.project_id == version.project_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if parent is not None and parent.version_no < version.version_no:
+            return parent
+    return (
+        await db.execute(
+            select(Studio_versions)
+            .where(
+                Studio_versions.user_id == user_id,
+                Studio_versions.project_id == version.project_id,
+                Studio_versions.version_no < version.version_no,
+            )
+            .order_by(Studio_versions.version_no.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
 
 async def _summary(db: AsyncSession, project: Projects) -> ProjectSummary:
@@ -2567,21 +2600,45 @@ async def stream_build(
     )
 
 
+@router.post(
+    "/projects/{project_id}/versions/backfill",
+    response_model=VersionBackfillResponse,
+)
+async def backfill_versions(
+    project_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> VersionBackfillResponse:
+    """为历史版本补建 Iteration 与扩展字段；只处理缺失 iteration_id 的版本。"""
+    project = await _load_project(db, project_id, current_user.id)
+    result = await StudioBackfillService(db).backfill_project(
+        user_id=current_user.id,
+        project_id=project.id,
+    )
+    await db.commit()
+    return VersionBackfillResponse(project_id=project.id, **result)
+
+
 @router.get("/versions/{version_id}", response_model=VersionDetail)
 async def get_version(
     version_id: int,
+    project_id: Optional[int] = Query(default=None, description="可选的所属项目，用于双重隔离校验"),
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> VersionDetail:
     version = await _load_version(db, version_id, current_user.id)
+    if project_id is not None and version.project_id != project_id:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    iteration = None
+    if version.iteration_id is not None:
+        iteration = await StudioIterationsService(db).get_iteration(
+            version.iteration_id,
+            user_id=current_user.id,
+            project_id=version.project_id,
+        )
+    previous = await _load_previous_version(db, version, current_user.id)
     return VersionDetail(
-        id=version.id,
-        project_id=version.project_id,
-        version_no=version.version_no,
-        label=version.label,
-        plan_summary=version.plan_summary,
-        artifact_html=version.artifact_html,
-        created_at=version.created_at,
+        **version_detail.build_version_detail(version, iteration, previous)
     )
 
 

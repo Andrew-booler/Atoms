@@ -1,4 +1,4 @@
-import { ExternalLink, Loader2, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
+import { ExternalLink, History, Loader2, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import type { VersionSummary } from '@/lib/studio';
@@ -15,6 +15,7 @@ interface ArtifactPreviewProps {
   restoring: boolean;
   onAction: (action: () => Promise<void>) => Promise<void>;
   onEdit: () => void;
+  onShowVersions?: () => void;
 }
 
 type Viewport = 'desktop' | 'mobile';
@@ -31,6 +32,7 @@ export function ArtifactPreview({
   restoring,
   onAction,
   onEdit,
+  onShowVersions,
 }: ArtifactPreviewProps) {
   const [viewport, setViewport] = useState<Viewport>('desktop');
   const [reloadKey, setReloadKey] = useState(0);
@@ -65,6 +67,17 @@ export function ArtifactPreview({
         </span>
 
         <div className="ml-auto flex items-center gap-1">
+          {versions.length > 0 && onShowVersions && (
+            <button
+              type="button"
+              aria-label="版本详情"
+              onClick={() => { if (!busy) onShowVersions(); }}
+              disabled={restoring || busy}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-paper hover:text-ink disabled:opacity-50"
+            >
+              <History className="h-3.5 w-3.5" strokeWidth={1.9} />
+            </button>
+          )}
           {versions.length > 0 && (
             <select
               aria-label="选择版本"

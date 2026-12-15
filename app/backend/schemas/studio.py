@@ -64,6 +64,27 @@ class VersionDetail(VersionSummary):
     project_id: int
     plan_summary: Optional[str] = None
     artifact_html: str
+    # Phase 18 范围 7：版本详情只读字段；旧版本没有对应记录时显式为空。
+    change_kind: Optional[str] = None
+    generation_mode: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    requirement: Optional[str] = None
+    revision_note: Optional[str] = None
+    outline: Optional[Dict[str, Any]] = None
+    feature_snapshot: Optional[Dict[str, Any]] = None
+    #: stored=有落库快照；missing=历史版本没有快照，不临时推导或调用模型。
+    feature_snapshot_status: str = "missing"
+    previous_version: Optional[VersionSummary] = None
+    feature_diff: Optional[Dict[str, Any]] = None
+    #: no_previous_version / current_snapshot_missing / previous_snapshot_missing。
+    feature_diff_reason: Optional[str] = None
+
+
+class VersionBackfillResponse(BaseModel):
+    project_id: int
+    scanned: int
+    created: int
+    skipped: int
 
 
 class ProjectDetail(BaseModel):

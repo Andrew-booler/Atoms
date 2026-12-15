@@ -7,6 +7,7 @@ import { BuildTerminal } from '@/components/studio/BuildTerminal';
 import { ConversationStream } from '@/components/studio/ConversationStream';
 import { ProjectRail } from '@/components/studio/ProjectRail';
 import { RequirementComposer } from '@/components/studio/RequirementComposer';
+import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
 import { describeError, studioApi, type BuildResponse, type GenerationMode, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type StudioMessage, type VersionSummary } from '@/lib/studio';
@@ -35,6 +36,7 @@ export default function StudioPage() {
   const [building, setBuilding] = useState(false);
   const [runningPlan, setRunningPlan] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<'chat' | 'preview'>('chat');
   const [drawer, setDrawer] = useState(false);
   const operation = useMemo(() => new StudioOperation(setBusy, setError, describeError), []);
@@ -52,6 +54,7 @@ export default function StudioPage() {
     setPreviewUrl(null);
     setActiveVersion(detail.project.current_version ?? null);
     setEditing(false);
+    setVersionsOpen(false);
     setChangeIntent('auto');
   };
 
@@ -401,10 +404,19 @@ export default function StudioPage() {
           {editing && artifactHtml ? (
             <ArtifactEditor initialHtml={artifactHtml} busy={busy} onSave={submitEdit} onCancel={() => setEditing(false)} />
           ) : (
-            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} activeVersion={activeVersion} onRestore={restoreVersion} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} />
+            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} activeVersion={activeVersion} onRestore={restoreVersion} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} onShowVersions={() => setVersionsOpen(true)} />
           )}
         </div>
       </div>
+      <VersionHistoryDialog
+        open={versionsOpen}
+        projectId={activeProject?.id ?? 0}
+        versions={versions}
+        activeVersion={activeVersion}
+        busy={busy}
+        onClose={() => setVersionsOpen(false)}
+        onRestore={version => { setVersionsOpen(false); restoreVersion(version); }}
+      />
     </main>
   </div>;
 }

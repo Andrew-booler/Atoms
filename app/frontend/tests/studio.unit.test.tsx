@@ -10,12 +10,14 @@ import { PlanCard } from '../src/components/studio/PlanCard';
 import { PlaceholderPanel } from '../src/components/studio/PlaceholderPanel';
 import { ProjectRail } from '../src/components/studio/ProjectRail';
 import { RequirementComposer } from '../src/components/studio/RequirementComposer';
+import { VersionHistoryDialog } from '../src/components/studio/VersionHistoryDialog';
 import { StudioOperation } from '../src/lib/studio-operation';
 import type {
   ModelOption,
   PlanPayload,
   ProjectSummary,
   StudioMessage,
+  VersionDetail,
   VersionSummary,
 } from '../src/lib/studio';
 
@@ -617,6 +619,39 @@ describe('版本', () => {
     { id: 202, version_no: 2 },
     { id: 201, version_no: 1 },
   ];
+  const detail: VersionDetail = {
+    id: 202,
+    project_id: 101,
+    version_no: 2,
+    label: '加夜间模式',
+    artifact_html: html,
+    change_kind: 'feature',
+    generation_mode: 'full',
+    fallback_reason: null,
+    requirement: '新增夜间模式',
+    revision_note: null,
+    plan_summary: '做一个饮水追踪器',
+    outline: { title: '饮水', sections: [{ name: '首页', blocks: [] }], interactions: [], seed_data: [] },
+    feature_snapshot: {
+      version: 1,
+      source: 'outline.features',
+      features: [
+        { key: 'drink', label: '记录饮水量' },
+        { key: 'night', label: '夜间模式' },
+      ],
+    },
+    feature_snapshot_status: 'stored',
+    previous_version: { id: 201, version_no: 1, label: '第一版' },
+    feature_diff: {
+      previous_version_id: 201,
+      previous_version_no: 1,
+      added: [{ key: 'night', label: '夜间模式' }],
+      removed: [{ key: 'export', label: '导出报表' }],
+      kept_count: 1,
+      renamed: [],
+    },
+    feature_diff_reason: null,
+  };
 
   it('版本-单元-01：序号与记录id分离', () => {
     render(<ArtifactPreview {...previewProps({ html, activeVersion: 1, versions })} />);
@@ -667,5 +702,90 @@ describe('版本', () => {
 
     expect(writes).toBe(1);
     expect(reads).toBe(2);
+  });
+
+  it('版本-单元-04：详情展示功能快照与相对上一版的差异', async () => {
+    const loadDetail = vi.fn().mockResolvedValue(detail);
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={loadDetail}
+      />
+    );
+
+    expect(await screen.findByText('新增功能')).toBeInTheDocument();
+    expect(loadDetail).toHaveBeenCalledWith(202, 101);
+    expect(screen.getAllByText('夜间模式').length).toBeGreaterThan(0);
+    expect(screen.getByText('导出报表')).toBeInTheDocument();
+    expect(screen.getByText('保留 1 项；对比基准 v1。')).toBeInTheDocument();
+  });
+
+  it('版本-单元-05：无快照和无 Outline 时显式说明原因', async () => {
+    const missing: VersionDetail = {
+      ...detail,
+      feature_snapshot: null,
+      feature_snapshot_status: 'missing',
+      feature_diff: null,
+      feature_diff_reason: 'current_snapshot_missing',
+      outline: null,
+      requirement: null,
+    };
+    const loadDetail = vi.fn().mockResolvedValue(missing);
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={loadDetail}
+      />
+    );
+
+    expect(await screen.findByText('该版本没有已保存的功能快照；不做补算。')).toBeInTheDocument();
+    expect(screen.getByText('该版本未关联变更单，未保存需求原文。')).toBeInTheDocument();
+    expect(screen.getByText('该版本未保存 Outline。')).toBeInTheDocument();
+    expect(screen.getByText('当前版本没有已保存的功能快照，无法对比。')).toBeInTheDocument();
+  });
+
+  it('版本-单元-06：详情内可恢复非当前版本', async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn();
+    const loadDetail = vi.fn().mockResolvedValue(detail);
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={null}
+        onClose={vi.fn()}
+        onRestore={onRestore}
+        loadDetail={loadDetail}
+      />
+    );
+
+    await screen.findAllByText(/加夜间模式/);
+    await user.click(screen.getByRole('button', { name: '恢复此版本' }));
+    expect(onRestore).toHaveBeenCalledWith({
+      id: 202,
+      version_no: 2,
+      label: '加夜间模式',
+      created_at: undefined,
+    });
+  });
+
+  it('版本-单元-07：预览区提供版本详情入口', async () => {
+    const user = userEvent.setup();
+    const onShowVersions = vi.fn();
+    render(<ArtifactPreview {...previewProps({ html, versions, onShowVersions })} />);
+
+    await user.click(screen.getByLabelText('版本详情'));
+    expect(onShowVersions).toHaveBeenCalledTimes(1);
   });
 });

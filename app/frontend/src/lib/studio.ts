@@ -93,10 +93,43 @@ export interface VersionSummary {
   created_at?: string | null;
 }
 
+export interface FeatureEntry {
+  key?: string;
+  label?: string;
+  source?: string;
+}
+
+export interface FeatureDiff {
+  previous_version_id: number;
+  previous_version_no: number;
+  added: FeatureEntry[];
+  removed: FeatureEntry[];
+  kept_count: number;
+  renamed: { key?: string; from?: string; to?: string }[];
+}
+
+export interface FeatureSnapshot {
+  version?: number;
+  source?: string;
+  title?: string;
+  features?: FeatureEntry[];
+}
+
 export interface VersionDetail extends VersionSummary {
   project_id: number;
   plan_summary?: string | null;
   artifact_html: string;
+  change_kind?: GenerationMode | null;
+  generation_mode?: 'full' | 'outline_patch' | 'section_patch' | 'fallback' | null;
+  fallback_reason?: string | null;
+  requirement?: string | null;
+  revision_note?: string | null;
+  outline?: OutlinePayload | null;
+  feature_snapshot?: FeatureSnapshot | null;
+  feature_snapshot_status?: 'stored' | 'missing';
+  previous_version?: VersionSummary | null;
+  feature_diff?: FeatureDiff | null;
+  feature_diff_reason?: string | null;
 }
 
 export interface ProjectDetail {
@@ -364,9 +397,10 @@ export const studioApi = {
     return res.data as BuildEventsResponse;
   },
 
-  async getVersion(versionId: number): Promise<VersionDetail> {
+  async getVersion(versionId: number, projectId?: number): Promise<VersionDetail> {
+    const suffix = projectId != null ? `?project_id=${encodeURIComponent(String(projectId))}` : '';
     const res = await client.apiCall.invoke({
-      url: `/api/v1/studio/versions/${versionId}`,
+      url: `/api/v1/studio/versions/${versionId}${suffix}`,
       method: 'GET',
       data: {},
     });
