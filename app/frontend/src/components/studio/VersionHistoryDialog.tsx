@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import {
   describeError,
   studioApi,
+  type AcceptanceRepair,
   type AcceptanceReport,
   type AcceptanceResultRecord,
   type FeatureEntry,
@@ -22,6 +23,32 @@ const acceptanceTone = (status?: string | null) => {
   if (status === 'passed') return 'border-emerald-200 bg-emerald-50 text-emerald-700';
   if (status === 'failed') return 'border-red-200 bg-red-50 text-red-600';
   return 'border-amber-200 bg-amber-50 text-amber-700';
+};
+
+const REPAIR_TARGET_LABELS: Record<string, string> = {
+  style: '样式块',
+  script: '脚本块',
+  section: 'HTML 区块',
+  page: '整页',
+};
+
+const REPAIR_STATUS_LABELS: Record<string, string> = {
+  planned: '已计划',
+  applied: '已应用',
+  generation_failed: '补丁生成失败',
+  invalid_patch: '补丁非法',
+  apply_failed: '应用失败',
+  no_preview: '预览不可用',
+  passed: '复验通过',
+  failed: '复验失败',
+  unverified: '复验未执行',
+  skipped: '未定向',
+};
+
+const repairTone = (status: string) => {
+  if (status === 'passed') return 'text-emerald-600';
+  if (status === 'failed') return 'text-red-600';
+  return 'text-amber-700';
 };
 
 const evidenceText = (value: unknown): string => {
@@ -121,6 +148,8 @@ interface VersionHistoryDialogProps {
   loadDetail?: (versionId: number, projectId: number) => Promise<VersionDetail>;
   /** 测试或复用场景可注入验收报告读取器。 */
   loadAcceptance?: (versionId: number, projectId: number) => Promise<AcceptanceReport[]>;
+  /** Phase 20：测试或复用场景可注入定向修复审计读取器。 */
+  loadRepairs?: (versionId: number, projectId: number) => Promise<AcceptanceRepair[]>;
 }
 
 export function VersionHistoryDialog({
@@ -135,6 +164,7 @@ export function VersionHistoryDialog({
   onManualFix,
   loadDetail,
   loadAcceptance,
+  loadRepairs,
 }: VersionHistoryDialogProps) {
   const activeId = useMemo(
     () => versions.find((item) => item.version_no === activeVersion)?.id ?? versions[0]?.id ?? null,
@@ -145,7 +175,9 @@ export function VersionHistoryDialog({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reports, setReports] = useState<AcceptanceReport[]>([]);
+  const [repairs, setRepairs] = useState<AcceptanceRepair[]>([]);
   const [reportsError, setReportsError] = useState<string | null>(null);
+  const [repairsError, setRepairsError] = useState<string | null>(null);
   const [decisionBusy, setDecisionBusy] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
 
@@ -173,18 +205,38 @@ export function VersionHistoryDialog({
   useEffect(() => {
     if (!open || selectedId == null) return;
     let cancelled = false;
-    const load =
-      loadAcceptance ??
-      ((id: number, pid: number) =>
-        studioApi.getAcceptanceReports(pid, id).then((value) => value.reports));
     setReports([]);
+    setRepairs([]);
     setReportsError(null);
+    setRepairsError(null);
     setDecisionError(null);
-    void load(selectedId, projectId)
-      .then((value) => { if (!cancelled) setReports(value); })
-      .catch((failure) => { if (!cancelled) setReportsError(describeError(failure)); });
+
+    // 生产环境一次读取报告与定向修复审计；测试可分别注入读取器。
+    if (!loadAcceptance && !loadRepairs) {
+      void studioApi
+        .getAcceptanceReports(projectId, selectedId)
+        .then((value) => {
+          if (cancelled) return;
+          setReports(value.reports);
+          setRepairs(value.repairs ?? []);
+        })
+        .catch((failure) => {
+          if (!cancelled) setReportsError(describeError(failure));
+        });
+      return () => { cancelled = true; };
+    }
+    if (loadAcceptance) {
+      void loadAcceptance(selectedId, projectId)
+        .then((value) => { if (!cancelled) setReports(value); })
+        .catch((failure) => { if (!cancelled) setReportsError(describeError(failure)); });
+    }
+    if (loadRepairs) {
+      void loadRepairs(selectedId, projectId)
+        .then((value) => { if (!cancelled) setRepairs(value); })
+        .catch((failure) => { if (!cancelled) setRepairsError(describeError(failure)); });
+    }
     return () => { cancelled = true; };
-  }, [open, selectedId, projectId, loadAcceptance]);
+  }, [open, selectedId, projectId, loadAcceptance, loadRepairs]);
 
   useEffect(() => {
     if (!open) return;
@@ -437,6 +489,42 @@ export function VersionHistoryDialog({
                         <p className="text-[11px] text-ink-faint">
                           共 {reports.length} 份报告，上面展示最近一次。
                         </p>
+                      ) : null}
+                      {repairsError ? (
+                        <p className="text-[11px] text-red-600">修复记录读取失败：{repairsError}</p>
+                      ) : null}
+                      {repairs.length ? (
+                        <div className="space-y-1 pt-1">
+                          <p className="text-[11px] font-medium text-ink-faint">定向修复尝试</p>
+                          <ul className="space-y-1">
+                            {repairs.map((item) => (
+                              <li
+                                key={item.id}
+                                className="rounded border border-line bg-paper px-2 py-1 text-[11px]"
+                              >
+                                <span className="mono text-ink">
+                                  第 {item.round} 轮 · {REPAIR_TARGET_LABELS[item.target] ?? item.target}
+                                </span>
+                                <span className={`ml-1.5 font-medium ${repairTone(item.status)}`}>
+                                  {REPAIR_STATUS_LABELS[item.status] ?? item.status}
+                                </span>
+                                {item.reason ? (
+                                  <span className="ml-1.5 text-ink-faint">原因 {item.reason}</span>
+                                ) : null}
+                                {item.result_report_id ? (
+                                  <span className="ml-1.5 text-ink-faint">
+                                    报告 #{item.result_report_id}
+                                  </span>
+                                ) : null}
+                                {item.plan?.failed_assertion_ids?.length ? (
+                                  <span className="ml-1.5 text-ink-faint">
+                                    失败断言 {item.plan.failed_assertion_ids.join('、')}
+                                  </span>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
                       ) : null}
                       {latestReport.status === 'failed' ? (
                         <div className="flex flex-wrap items-center gap-2 pt-1">

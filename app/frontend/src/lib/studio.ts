@@ -140,7 +140,7 @@ export interface AcceptanceReport {
   version_id?: number | null;
   iteration_id?: number | null;
   status: AcceptanceStatus;
-  /** 1 为首轮，2 为回注失败证据后的自动重试。 */
+  /** 1 为首轮，2 为失败证据重试；Phase 20 定向修复会继续递增。 */
   attempt: number;
   retry_of_report_id?: number | null;
   assertions: AcceptanceAssertionRecord[];
@@ -151,8 +151,32 @@ export interface AcceptanceReport {
   created_at?: string | null;
 }
 
+/** Phase 20：一次定向修复尝试的审计记录；不含 HTML。 */
+export interface AcceptanceRepair {
+  id: number;
+  project_id: number;
+  version_id?: number | null;
+  iteration_id?: number | null;
+  base_report_id?: number | null;
+  round: number;
+  target: 'style' | 'script' | 'section' | 'page' | string;
+  status: string;
+  plan: {
+    target?: string;
+    reason?: string;
+    allowed_scope?: string;
+    failed_assertion_ids?: string[];
+    selectors?: string[];
+    section_key?: string;
+  };
+  result_report_id?: number | null;
+  reason?: string | null;
+  created_at?: string | null;
+}
+
 export interface AcceptanceReportList {
   reports: AcceptanceReport[];
+  repairs?: AcceptanceRepair[];
 }
 
 export type AcceptanceDecisionAction = 'keep' | 'manual_fix' | 'risk_publish';

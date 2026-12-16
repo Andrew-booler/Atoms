@@ -14,6 +14,7 @@ from core.database import get_db
 from core.exception_handlers import register_exception_handlers
 from core.middleware import configure_app_middlewares
 from models.acceptance_decision import AcceptanceDecision
+from models.acceptance_repair import AcceptanceRepair
 from models.acceptance_report import AcceptanceReport
 from models.agent_handoffs import AgentHandoff
 from models.ai_usage import AiUsageRecord
@@ -60,6 +61,10 @@ state = {
     "calls": [],
     "patch_mode": "",
     "assertions_response": None,
+    "artifact_html": None,
+    "repair_mode": "",
+    "repair_response": None,
+    "repair_responses": None,
 }
 
 
@@ -109,6 +114,9 @@ class ControlledProvider(studio_output.MockOutputProvider):
         state["calls"].append({"stage": "artifact", "kwargs": dict(kwargs)})
         if await self.control("artifact"):
             return ""
+        override = state.get("artifact_html")
+        if override:
+            return override
         return await super().artifact(requirement, plan, outline, **kwargs)
 
     async def outline_patch(self, requirement, parent_outline, **kwargs):
@@ -146,6 +154,23 @@ class ControlledProvider(studio_output.MockOutputProvider):
             return []
         response = state.get("assertions_response")
         return deepcopy(response) if response else []
+
+    async def repair_patch(self, requirement, **kwargs):
+        state["calls"].append({"stage": "repair_patch", "kwargs": dict(kwargs)})
+        mode = state.get("repair_mode")
+        target = kwargs.get("target") or "style"
+        if mode == "invalid":
+            return {"target": target, "content": ""}
+        if mode == "breakout":
+            closing = "</script>" if target == "script" else "</style>"
+            return {"target": target, "content": f"{closing}<div>breakout</div>"}
+        if mode == "unchanged":
+            return {"target": target, "content": kwargs.get("parent_block") or ""}
+        responses = state.get("repair_responses")
+        if responses:
+            return deepcopy(responses.pop(0))
+        response = state.get("repair_response")
+        return deepcopy(response) if response else {}
 
     async def section_patch(
         self, requirement, plan, outline, operations, affected_html, design_tokens, **kwargs
@@ -188,6 +213,7 @@ TABLES = [
     ToolConfirmation.__table__,
     AcceptanceReport.__table__,
     AcceptanceDecision.__table__,
+    AcceptanceRepair.__table__,
 ]
 
 
@@ -239,6 +265,10 @@ async def lifespan(app):
         state["calls"].clear()
         state["patch_mode"] = ""
         state["assertions_response"] = None
+        state["artifact_html"] = None
+        state["repair_mode"] = ""
+        state["repair_response"] = None
+        state["repair_responses"] = None
         yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()
@@ -257,13 +287,22 @@ register_exception_handlers(app)
 
 @app.post('/__test/reset')
 async def reset():
-    state.update(stage="", mode="", remaining=0, assertions_response=None)
+    state.update(
+        stage="",
+        mode="",
+        remaining=0,
+        assertions_response=None,
+        artifact_html=None,
+        repair_mode="",
+        repair_response=None,
+        repair_responses=None,
+    )
     # 每例开始时回收沙箱容器与临时工作区：数据库执行记录会被 TRUNCATE，若外部资源
     # 不同步清理，总量上限（SANDBOX_MAX_CONTAINERS）会持续累计并在第 N 个预览起拒绝启动。
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 

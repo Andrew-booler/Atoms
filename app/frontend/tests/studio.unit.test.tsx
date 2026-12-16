@@ -23,6 +23,7 @@ import {
   VersionDetail,
   VersionSummary,
   type AcceptanceReport,
+  type AcceptanceRepair,
 } from '../src/lib/studio';
 
 // jsdom 没有 CodeMirror 需要的布局能力；单元测试只验证受控属性与回调，不渲染真实编辑器
@@ -1030,6 +1031,60 @@ describe('版本', () => {
 
     await user.click(screen.getByLabelText('版本详情'));
     expect(onShowVersions).toHaveBeenCalledTimes(1);
+  });
+
+  it('版本-单元-12：展示定向修复尝试与失败原因', async () => {
+    const report: AcceptanceReport = {
+      id: 8,
+      project_id: 101,
+      version_id: 202,
+      status: 'failed',
+      attempt: 1,
+      retry_of_report_id: null,
+      assertions: [],
+      results: [],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 20,
+      created_at: null,
+    };
+    const repair: AcceptanceRepair = {
+      id: 21,
+      project_id: 101,
+      version_id: 202,
+      iteration_id: 7,
+      base_report_id: 8,
+      round: 1,
+      target: 'script',
+      status: 'invalid_patch',
+      plan: {
+        target: 'script',
+        reason: 'behavior_failed',
+        failed_assertion_ids: ['counter_after_click'],
+      },
+      result_report_id: null,
+      reason: 'patch_invalid',
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+        loadRepairs={vi.fn().mockResolvedValue([repair])}
+      />
+    );
+
+    expect(await screen.findByText('定向修复尝试')).toBeInTheDocument();
+    expect(screen.getByText(/第 1 轮 · 脚本块/)).toBeInTheDocument();
+    expect(screen.getByText('补丁非法')).toBeInTheDocument();
+    expect(screen.getByText(/原因 patch_invalid/)).toBeInTheDocument();
+    expect(screen.getByText(/失败断言 counter_after_click/)).toBeInTheDocument();
   });
 });
 

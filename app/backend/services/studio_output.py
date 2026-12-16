@@ -38,6 +38,7 @@ class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行�
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str: ...  # pragma: no cover
     async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict: ...  # pragma: no cover
     async def assertions(self, requirement: str, **kwargs) -> list: ...  # pragma: no cover
+    async def repair_patch(self, requirement: str, **kwargs) -> dict: ...  # pragma: no cover
     async def section_patch(self, requirement: str, plan: dict, outline: dict, operations: list, affected_html: str, design_tokens: str, **kwargs) -> str: ...  # pragma: no cover
     async def confirm_feature_removal(self, requirement: str, removed: list, retained: list, **kwargs) -> dict: ...  # pragma: no cover
 
@@ -101,6 +102,11 @@ class MockOutputProvider:
         """模拟 provider 不伪造断言：返回空列表，由确定性规则决定是否可验收。"""
         self._record_call()
         return []
+
+    async def repair_patch(self, requirement: str, **kwargs) -> dict:
+        """模拟 provider 不伪造补丁：返回空对象，由调用方回退整页重做。"""
+        self._record_call()
+        return {}
 
     async def section_patch(
         self,
@@ -276,6 +282,22 @@ class RealOutputProvider:
             parent_features=kwargs.get("parent_features") or [],
             outline=kwargs.get("outline"),
             profile=kwargs.get("profile"),
+        )
+
+    async def repair_patch(self, requirement: str, **kwargs) -> dict:
+        role_instruction = _role_instruction(kwargs, "repair")
+        extra = {}
+        if role_instruction:
+            extra["role_instruction"] = role_instruction
+        return await studio_ai.generate_repair_patch(
+            requirement,
+            target=kwargs.get("target") or "style",
+            failed=kwargs.get("failed") or [],
+            parent_block=kwargs.get("parent_block") or "",
+            revision_note=kwargs.get("revision_note") or "",
+            allowed_scope=kwargs.get("allowed_scope") or "",
+            profile=kwargs.get("profile"),
+            **extra,
         )
 
 

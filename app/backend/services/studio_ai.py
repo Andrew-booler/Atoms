@@ -35,6 +35,10 @@ _STAGE_ERROR_CODES: Dict[str, tuple[str, str]] = {
         error_codes.STUDIO_ACCEPTANCE_ASSERTION_FAILED,
         error_codes.STUDIO_ACCEPTANCE_ASSERTION_INVALID,
     ),
+    "repair": (
+        error_codes.STUDIO_ACCEPTANCE_REPAIR_FAILED,
+        error_codes.STUDIO_ACCEPTANCE_REPAIR_INVALID,
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -102,10 +106,22 @@ SECTION_PATCH_SYSTEM = """你是前端增量修改助手。只输出本次真正
 5. 未在本次需求中要求删除的旧功能必须原样保留；父页面只读参考，不要整页重写。
 """
 
+REPAIR_SYSTEM = """你是验收失败后的定向修复助手。只输出 JSON，不要输出完整 HTML、解释或 Markdown 代码块。
+
+硬性规则：
+1. 只允许修改指定的 <style> 或 <script> 块内部内容；不得改动 HTML 结构、区块标记与其他块。
+2. 只输出一个 JSON 对象，字段为 target（必须是 style 或 script）与 content（替换后的块内部文本）。
+3. content 不能包含 </style> 或 </script>，不能引入外部资源。
+4. 修复必须针对失败断言描述的行为，不要顺便重写无关逻辑或样式。
+5. 保持父产物已有的设计语言、变量与未受影响的功能。
+"""
+
 #: 回退整份生成时父页面进入提示词的上限；超出只送前缀并显式标注已截断。
 ARTIFACT_PARENT_MAX_CHARS = 8000
 #: 分节替换重试时“完整父页面”的上限，避免把父页面挤满上下文预算。
 SECTION_PARENT_MAX_CHARS = 4000
+#: 定向修复时当前样式/脚本块进入提示词的上限。
+REPAIR_BLOCK_MAX_CHARS = 6000
 
 
 def _clip(text: Optional[str], limit: int, note: str) -> str:
@@ -136,6 +152,7 @@ STAGE_MAX_TOKENS_DEFAULTS: Dict[str, int] = {
     "outline": 2200,
     "artifact": 6144,
     "assertions": 1200,
+    "repair": 3072,
 }
 
 
@@ -706,6 +723,73 @@ async def generate_section_patch(
         max_completion_tokens=_stage_request_tokens("artifact"),
         temperature=0.3,
     )
+
+
+async def generate_repair_patch(
+    requirement: str,
+    *,
+    target: str,
+    failed: List[Dict[str, Any]],
+    parent_block: str,
+    revision_note: str = "",
+    allowed_scope: str = "",
+    profile: Optional[str] = None,
+    role_instruction: Optional[str] = None,
+) -> Dict[str, Any]:
+    """验收失败后的定向修复：只根据失败证据与目标块生成替换内容。
+
+    不注入完整 HTML 或截图；返回原始 JSON，由
+    ``services.acceptance_repair.parse_patch`` 做目标、长度与逃逸校验。
+    """
+    failed_lines = []
+    for item in failed or []:
+        if not isinstance(item, dict):
+            continue
+        failed_lines.append(
+            "- [{}] 选择器 {}：期望 {}，实际 {}，错误 {}".format(
+                item.get("id") or "未记录",
+                item.get("selector") or "未记录",
+                _repair_value(item.get("expected")),
+                _repair_value(item.get("actual")),
+                item.get("error") or "未记录",
+            )
+        )
+        if len(failed_lines) >= 5:
+            break
+    block_name = "<style>" if target == "style" else "<script>"
+    user = f"""本次改动没有通过行为验收。请只修复下面目标块的内容。
+
+原始需求：{requirement}
+修改意见：{revision_note or requirement}
+允许修改范围：{allowed_scope or f"只允许修改 {block_name} 块内部内容"}
+失败断言证据：
+{chr(10).join(failed_lines) or "（未记录失败断言）"}
+
+当前目标块内容（只读参考，输出时替换它）：
+```{target}
+{_clip(parent_block, REPAIR_BLOCK_MAX_CHARS, "目标块")}
+```
+
+返回 JSON：{{"target": "{target}", "content": "替换后的块内部内容"}}。
+只输出这个 JSON 对象。"""
+    payload = await _gentxt_json(
+        _with_role(REPAIR_SYSTEM, role_instruction),
+        user,
+        stage="repair",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("repair"),
+        required=["target", "content"],
+        temperature=0.2,
+    )
+    return payload
+
+
+def _repair_value(value: Any) -> str:
+    if value is None:
+        return "未记录"
+    if isinstance(value, str):
+        return value[:160]
+    return json.dumps(value, ensure_ascii=False)[:160]
 
 
 async def generate_artifact(

@@ -173,8 +173,36 @@ class AcceptanceReportOut(BaseModel):
     created_at: Optional[datetime] = None
 
 
+class AcceptanceRepairPatch(BaseModel):
+    """Phase 20：定向样式/脚本补丁；只允许替换目标块内部内容。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: Literal["style", "script"]
+    content: str = Field(min_length=1, max_length=20000)
+
+
+class AcceptanceRepairOut(BaseModel):
+    """一次定向修复尝试的审计记录；不保存父/子 HTML 正文。"""
+
+    id: int
+    project_id: int
+    version_id: Optional[int] = None
+    iteration_id: Optional[int] = None
+    base_report_id: Optional[int] = None
+    round: int = 1
+    target: str
+    status: str
+    plan: Dict[str, Any] = Field(default_factory=dict)
+    result_report_id: Optional[int] = None
+    reason: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
 class AcceptanceReportListOut(BaseModel):
     reports: List[AcceptanceReportOut] = Field(default_factory=list)
+    #: Phase 20：该版本的定向修复尝试（含补丁非法/应用失败等未产生报告的轮次）。
+    repairs: List[AcceptanceRepairOut] = Field(default_factory=list)
 
 
 class AcceptanceDecisionRequest(BaseModel):

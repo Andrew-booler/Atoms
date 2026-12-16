@@ -27,6 +27,7 @@ from core.exceptions import (
 from dependencies.auth import get_current_user, get_stream_user
 from dependencies.tools import scope_user_tool_settings
 from models.acceptance_decision import AcceptanceDecision
+from models.acceptance_repair import AcceptanceRepair
 from models.acceptance_report import AcceptanceReport
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
@@ -37,6 +38,7 @@ from models.studio_versions import Studio_versions
 from schemas.acceptance import (
     AcceptanceDecisionOut,
     AcceptanceDecisionRequest,
+    AcceptanceRepairOut,
     AcceptanceReportListOut,
     AcceptanceReportOut,
 )
@@ -92,6 +94,7 @@ from schemas.studio import (
 )
 from services import (
     acceptance,
+    acceptance_repair,
     acceptance_runner,
     agent_handoffs,
     agent_orchestrator,
@@ -2511,7 +2514,7 @@ async def _retry_acceptance_with_evidence(
         preview_url=preview_url,
         confirm=False,
         outline=outline,
-        attempt=2,
+        attempt=outcome.attempts + 1,
         retry_of_report_id=outcome.report_id,
         remove_assertion_ids=remove_assertion_ids,
         confirm_assertion_removal=confirm_assertion_removal,
@@ -2526,6 +2529,189 @@ async def _retry_acceptance_with_evidence(
     if retried.status == acceptance.STATUS_PASSED:
         retried.summary = f"{retried.summary}（失败证据重试后）"
     return retried
+
+
+async def _record_repair_attempt(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version_id: Optional[int],
+    base_report_id: Optional[int],
+    round_no: int,
+    plan: acceptance_repair.RepairPlan,
+    status: str,
+    result_report_id: Optional[int] = None,
+    reason: Optional[str] = None,
+) -> AcceptanceRepair:
+    """落一条定向修复尝试审计；plan 只含定位结论与最小证据，不含 HTML。"""
+    row = AcceptanceRepair(
+        user_id=user_id,
+        project_id=project_id,
+        iteration_id=iteration_id,
+        version_id=version_id,
+        base_report_id=base_report_id,
+        round=max(1, int(round_no)),
+        target=plan.target,
+        status=status,
+        plan_json=json.dumps(plan.to_dict(), ensure_ascii=False),
+        result_report_id=result_report_id,
+        reason=(reason or "")[:200] or None,
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+def _repair_reason(exc: Exception) -> str:
+    text = str(exc).strip()
+    return (text or type(exc).__name__)[:200]
+
+
+async def _repair_acceptance_with_directed_patches(
+    db: AsyncSession,
+    *,
+    ctx: Optional[Dict[str, Any]],
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version: Studio_versions,
+    base_version: Optional[Studio_versions],
+    requirement: str,
+    revision_note: Optional[str],
+    outline: Optional[Dict[str, Any]],
+    outcome: acceptance.GateOutcome,
+    patch_generator: Callable[[acceptance_repair.RepairPlan], Awaitable[Any]],
+    remove_assertion_ids: Optional[List[str]] = None,
+    confirm_assertion_removal: bool = False,
+    assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
+) -> acceptance.GateOutcome:
+    """Phase 20：失败后先做有限轮定向样式/脚本修复，每轮重跑 Phase 19 验收。
+
+    只替换唯一的 ``<style>`` / ``<script>`` 块内容；无法定位、补丁非法或应用
+    失败时立即停止，把首轮失败结论交给既有整页重试，不产生“假成功”版本。
+    定向轮次由 ``STUDIO_ACCEPTANCE_REPAIR_ROUNDS`` 控制，默认且最多 2 轮。
+    """
+    if outcome.status != acceptance.STATUS_FAILED:
+        return outcome
+    rounds = acceptance_repair.repair_rounds()
+    if rounds < 1:
+        return outcome
+
+    current = outcome
+    current_html = version.artifact_html
+    for round_no in range(1, rounds + 1):
+        plan = acceptance_repair.plan_repair(current_html, current.results)
+        if not plan.directed:
+            # 无法定向（或仅区块级，本批不执行）：记录计划后交给既有整页重试。
+            await _record_repair_attempt(
+                db,
+                user_id=user_id,
+                project_id=project_id,
+                iteration_id=iteration_id,
+                version_id=version.id,
+                base_report_id=current.report_id,
+                round_no=round_no,
+                plan=plan,
+                status=acceptance_repair.STATUS_SKIPPED,
+                reason=plan.reason,
+            )
+            break
+
+        row = await _record_repair_attempt(
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            version_id=version.id,
+            base_report_id=current.report_id,
+            round_no=round_no,
+            plan=plan,
+            status=acceptance_repair.STATUS_PLANNED,
+        )
+        await _emit_event(
+            ctx,
+            build_log.LOG,
+            message=(
+                f"行为验收未通过，正在按修复计划定向修改 {plan.target} 块"
+                f"（第 {round_no}/{rounds} 轮）"
+            ),
+            data={
+                "acceptance_status": acceptance.STATUS_FAILED,
+                "repair_target": plan.target,
+                "repair_round": round_no,
+                "repair_reason": plan.reason,
+                "report_id": current.report_id,
+            },
+        )
+        try:
+            raw_patch = await patch_generator(plan)
+        except Exception as exc:  # noqa: BLE001 - 补丁生成失败必须回退整页重做
+            row.status = acceptance_repair.STATUS_GENERATION_FAILED
+            row.reason = _repair_reason(exc)
+            logger.warning("定向修复补丁生成失败，回退整页重做：%s", exc)
+            break
+        try:
+            patch = acceptance_repair.parse_patch(raw_patch, plan.target)
+        except acceptance_repair.RepairPatchError as exc:
+            row.status = acceptance_repair.STATUS_INVALID_PATCH
+            row.reason = _repair_reason(exc)
+            logger.warning("定向修复补丁不可用，回退整页重做：%s", exc)
+            break
+        try:
+            repaired_html = acceptance_repair.apply_patch(current_html, patch)
+        except acceptance_repair.RepairApplyError as exc:
+            row.status = acceptance_repair.STATUS_APPLY_FAILED
+            row.reason = _repair_reason(exc)
+            logger.warning("定向修复补丁应用失败，回退整页重做：%s", exc)
+            break
+
+        row.status = acceptance_repair.STATUS_APPLIED
+        preview_url, _ = await _try_run_preview(db, repaired_html, version.id, user_id)
+        if not acceptance_runner.is_local_url(preview_url):
+            row.status = acceptance_repair.STATUS_NO_PREVIEW
+            row.reason = "preview_unavailable"
+            logger.warning("定向修复后的预览不可用，保留上一轮结论")
+            break
+
+        previous_html = version.artifact_html
+        version.artifact_html = repaired_html
+        repaired_outcome = await _run_acceptance_gate(
+            db,
+            ctx=ctx,
+            user_id=user_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            version=version,
+            base_version=base_version,
+            requirement=requirement,
+            revision_note=revision_note,
+            preview_url=preview_url,
+            confirm=False,
+            outline=outline,
+            attempt=current.attempts + 1,
+            retry_of_report_id=current.report_id,
+            remove_assertion_ids=remove_assertion_ids,
+            confirm_assertion_removal=confirm_assertion_removal,
+            assertion_completer=assertion_completer,
+        )
+        row.result_report_id = repaired_outcome.report_id
+        if repaired_outcome.status == acceptance.STATUS_UNVERIFIED:
+            # 定向修改后的复验未能执行：不把“已判定失败”降级为可确认，
+            # 也不保留一份没有任何报告覆盖的 HTML。
+            version.artifact_html = previous_html
+            version.acceptance_status = acceptance.STATUS_FAILED
+            row.status = acceptance_repair.STATUS_UNVERIFIED
+            row.reason = repaired_outcome.reason
+            break
+        row.status = repaired_outcome.status
+        row.reason = repaired_outcome.reason
+        current = repaired_outcome
+        current_html = version.artifact_html
+        if repaired_outcome.status != acceptance.STATUS_FAILED:
+            break
+    return current
 
 
 @router.post("/projects/{project_id}/artifact", response_model=BuildResponse)
@@ -2885,6 +3071,21 @@ async def artifact(
                         profile=data.profile,
                     )
 
+            async def repair_patch(plan: acceptance_repair.RepairPlan) -> Any:
+                """Phase 20：只把失败证据与目标块送给 provider，不注入整页 HTML。"""
+                async with user_ai_config.activate_user_provider(
+                    db, current_user.id, _config_id(data.profile)
+                ):
+                    return await studio_ai.get_provider().repair_patch(
+                        data.requirement,
+                        target=plan.target,
+                        failed=plan.failed_evidence,
+                        parent_block=plan.parent_block,
+                        allowed_scope=plan.allowed_scope,
+                        revision_note=data.revision_note or "",
+                        profile=data.profile,
+                    )
+
             if acceptance.enabled():
                 preview_url, preview_details = await _try_run_preview(
                     db, artifact_html, version.id, current_user.id
@@ -2902,6 +3103,23 @@ async def artifact(
                     preview_url=preview_url,
                     confirm=data.confirm_acceptance,
                     outline=data.outline.model_dump(),
+                    remove_assertion_ids=data.remove_assertion_ids,
+                    confirm_assertion_removal=data.confirm_assertion_removal,
+                    assertion_completer=complete_assertions,
+                )
+                gate_outcome = await _repair_acceptance_with_directed_patches(
+                    db,
+                    ctx=ctx,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    iteration_id=iteration.id,
+                    version=version,
+                    base_version=base_version,
+                    requirement=data.requirement,
+                    revision_note=data.revision_note,
+                    outline=data.outline.model_dump(),
+                    outcome=gate_outcome,
+                    patch_generator=repair_patch,
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
                     assertion_completer=complete_assertions,
@@ -3540,6 +3758,23 @@ async def change(
                     profile=data.profile,
                 )
 
+        async def repair_patch(plan: acceptance_repair.RepairPlan) -> Any:
+            """Phase 20：只把失败证据与目标块送给 provider，不注入整页 HTML。"""
+            if is_manual or data.outline is None:
+                return {}
+            async with user_ai_config.activate_user_provider(
+                db, current_user.id, _config_id(data.profile)
+            ):
+                return await studio_ai.get_provider().repair_patch(
+                    requirement,
+                    target=plan.target,
+                    failed=plan.failed_evidence,
+                    parent_block=plan.parent_block,
+                    allowed_scope=plan.allowed_scope,
+                    revision_note=revision_note or "",
+                    profile=data.profile,
+                )
+
         if acceptance.enabled():
             preview_url, preview_details = await _try_run_preview(
                 db, artifact_html, version.id, current_user.id
@@ -3561,6 +3796,25 @@ async def change(
                 confirm_assertion_removal=data.confirm_assertion_removal,
                 assertion_completer=complete_assertions,
             )
+            # 手动编辑不自动改用户源码；生成路径才尝试定向修复。
+            if not is_manual:
+                gate_outcome = await _repair_acceptance_with_directed_patches(
+                    db,
+                    ctx=ctx,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    iteration_id=iteration.id,
+                    version=version,
+                    base_version=base_version,
+                    requirement=requirement,
+                    revision_note=revision_note,
+                    outline=data.outline.model_dump() if data.outline else None,
+                    outcome=gate_outcome,
+                    patch_generator=repair_patch,
+                    remove_assertion_ids=data.remove_assertion_ids,
+                    confirm_assertion_removal=data.confirm_assertion_removal,
+                    assertion_completer=complete_assertions,
+                )
             gate_outcome = await _retry_acceptance_with_evidence(
                 db,
                 ctx=ctx,
@@ -3839,7 +4093,22 @@ async def list_version_acceptance_reports(
             .limit(limit)
         )
     ).scalars().all()
-    return AcceptanceReportListOut(reports=[_acceptance_report_out(row) for row in rows])
+    repair_rows = (
+        await db.execute(
+            select(AcceptanceRepair)
+            .where(
+                AcceptanceRepair.user_id == current_user.id,
+                AcceptanceRepair.project_id == project_id,
+                AcceptanceRepair.version_id == version_id,
+            )
+            .order_by(AcceptanceRepair.round.asc(), AcceptanceRepair.id.asc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return AcceptanceReportListOut(
+        reports=[_acceptance_report_out(row) for row in rows],
+        repairs=[_acceptance_repair_out(row) for row in repair_rows],
+    )
 
 
 @router.post(
@@ -3941,6 +4210,24 @@ def _acceptance_report_out(row: AcceptanceReport) -> AcceptanceReportOut:
         deleted_assertions=_json_list(row.deleted_assertions_json),
         runner=row.runner,
         duration_ms=row.duration_ms,
+        created_at=row.created_at,
+    )
+
+
+def _acceptance_repair_out(row: AcceptanceRepair) -> AcceptanceRepairOut:
+    plan = loads_json(row.plan_json)
+    return AcceptanceRepairOut(
+        id=row.id,
+        project_id=row.project_id,
+        version_id=row.version_id,
+        iteration_id=row.iteration_id,
+        base_report_id=row.base_report_id,
+        round=row.round,
+        target=row.target,
+        status=row.status,
+        plan=plan if isinstance(plan, dict) else {},
+        result_report_id=row.result_report_id,
+        reason=row.reason,
         created_at=row.created_at,
     )
 
