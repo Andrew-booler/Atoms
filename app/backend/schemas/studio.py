@@ -60,6 +60,8 @@ class VersionSummary(BaseModel):
     version_no: int
     label: Optional[str] = None
     created_at: Optional[datetime] = None
+    #: Phase 19：最近一次行为验收结论；为空表示验收未启用或尚未验收。
+    acceptance_status: Optional[str] = None
 
 
 class VersionDetail(VersionSummary):
@@ -209,11 +211,15 @@ class ArtifactRequest(BaseModel):
     outline_mode: Optional[str] = None
     #: 用户已确认本次移除未在需求中说明的旧功能，允许发布新版本。
     confirm_feature_removal: bool = False
+    #: Phase 19：验收未执行或无可执行断言时，用户显式确认后允许发布（仍不记为通过）。
+    confirm_acceptance: bool = False
 
 
 class EditArtifactRequest(BaseModel):
     html: str = Field(min_length=1)
     note: str = Field(default="", max_length=200)
+    #: Phase 19：同上，验收未执行时的显式确认。
+    confirm_acceptance: bool = False
 
 
 class ChangeRequest(BaseModel):
@@ -238,6 +244,8 @@ class ChangeRequest(BaseModel):
     outline_mode: Optional[str] = None
     #: 用户已确认本次移除未在需求中说明的旧功能，允许发布新版本。
     confirm_feature_removal: bool = False
+    #: Phase 19：验收未执行或无可执行断言时，用户显式确认后允许发布（仍不记为通过）。
+    confirm_acceptance: bool = False
 
 
 class BuildResponse(BaseModel):

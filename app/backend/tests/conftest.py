@@ -12,3 +12,5 @@ os.environ.setdefault(
 )
 # 认证测试统一注入固定密钥；生产环境缺失该变量会在启动阶段直接报错。
 os.environ.setdefault("APP_AUTH_SECRET", "test-auth-secret")
+# Phase 19：常规测试不启动真实浏览器；验收门禁专项用例显式开启并注入 fake runner。
+os.environ.setdefault("STUDIO_ACCEPTANCE_MODE", "off")

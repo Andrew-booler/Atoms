@@ -27,5 +27,8 @@ class Studio_versions(Base):
     # Phase 18：变更类型（initial/revision/feature/manual_edit）与生成方式（full/...）。
     change_kind: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     generation_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    #: Phase 19：最近一次行为验收结论（passed/failed/unverified/not_applicable）。
+    #: 为空表示该版本产生时验收未启用或尚未验收。
+    acceptance_status: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     created_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now)
     updated_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now, onupdate=PyDateTime.now)

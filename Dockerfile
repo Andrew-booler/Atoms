@@ -42,7 +42,11 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY app/backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Phase 19：安装 Playwright 与 Chromium（含系统依赖）。安装后浏览器目录约
+# 1 GB（Chromium + headless shell + ffmpeg），下载包约 440 MB；每次验收在
+# 独立子进程中启动一个无头浏览器，默认并发上限 1。
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m playwright install --with-deps chromium
 
 # 后端源码（含 main.py、alembic/、alembic.ini、core/、routers/ 等）
 COPY app/backend/ ./

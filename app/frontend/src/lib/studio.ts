@@ -99,7 +99,11 @@ export interface VersionSummary {
   version_no: number;
   label?: string | null;
   created_at?: string | null;
+  /** Phase 19：最近一次行为验收结论；为空表示未验收或验收未启用。 */
+  acceptance_status?: AcceptanceStatus | null;
 }
+
+export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_applicable';
 
 export interface FeatureEntry {
   key?: string;
@@ -249,6 +253,8 @@ export interface ChangePayload {
   outline_mode?: 'full' | 'outline_patch' | 'fallback';
   /** 用户已确认移除未在需求中说明的旧功能，允许发布。 */
   confirm_feature_removal?: boolean;
+  /** Phase 19：验收未执行或无可执行断言时，用户确认后允许发布（仍不记为通过）。 */
+  confirm_acceptance?: boolean;
 }
 
 export interface ApiErrorBody {
@@ -295,6 +301,23 @@ export const readPendingConfirmation = (error: unknown): PendingConfirmation | u
   if (describeErrorCode(error) !== 'STUDIO_CHANGE_NEEDS_CONFIRMATION') return undefined;
   const pending = describeErrorDetails(error)?.pending as PendingConfirmation | undefined;
   return pending?.type ? pending : undefined;
+};
+
+/** Phase 19：验收被阻断时的最小信息；failed 不可确认，unverified/not_applicable 可确认。 */
+export interface AcceptanceFailure {
+  status: AcceptanceStatus;
+  failedIds: string[];
+}
+
+export const readAcceptanceFailure = (error: unknown): AcceptanceFailure | undefined => {
+  const details = describeErrorDetails(error);
+  const acceptance = details?.acceptance as { status?: string; failed?: { id?: string }[] } | undefined;
+  const status = acceptance?.status;
+  if (status !== 'failed' && status !== 'unverified' && status !== 'not_applicable') return undefined;
+  const failedIds = (acceptance?.failed ?? [])
+    .map(item => (typeof item?.id === 'string' ? item.id : ''))
+    .filter(Boolean);
+  return { status, failedIds };
 };
 
 export const studioApi = {

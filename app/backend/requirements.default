@@ -33,5 +33,8 @@ openai==2.16.0
 sse-starlette>=1.6.0
 PyMuPDF
 
+# Phase 19 行为验收：后端内嵌 Playwright（Chromium 由镜像构建时安装）
+playwright>=1.49,<2.0
+
 # payment module dependencies
 stripe>=12.0.0

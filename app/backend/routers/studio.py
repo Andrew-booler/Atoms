@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
@@ -25,6 +26,7 @@ from core.exceptions import (
 )
 from dependencies.auth import get_current_user, get_stream_user
 from dependencies.tools import scope_user_tool_settings
+from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
 from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, StudioIteration, dumps_json, loads_json
@@ -81,6 +83,7 @@ from schemas.studio import (
     VersionSummary,
 )
 from services import (
+    acceptance,
     agent_handoffs,
     agent_orchestrator,
     agent_tool_calling,
@@ -1266,6 +1269,7 @@ async def get_project(
                 version_no=row.version_no,
                 label=row.label,
                 created_at=row.created_at,
+                acceptance_status=row.acceptance_status,
             )
             for row in versions
         ],
@@ -2340,6 +2344,79 @@ async def _try_run_preview(
         return None, {"reason": type(exc).__name__}
 
 
+async def _version_preview_url(
+    db: AsyncSession, version: Studio_versions, user_id: str
+) -> Optional[str]:
+    """优先复用该版本正在运行的沙箱；没有时启动一次新的预览。"""
+    running = await db.scalar(
+        select(Execution)
+        .where(
+            Execution.user_id == user_id,
+            Execution.version_id == version.id,
+            Execution.status == "running",
+            Execution.expires_at > datetime.now(timezone.utc),
+        )
+        .order_by(Execution.id.desc())
+        .limit(1)
+    )
+    if running is not None and running.preview_url:
+        return running.preview_url
+    preview_url, _ = await _try_run_preview(db, version.artifact_html, version.id, user_id)
+    return preview_url
+
+
+async def _run_acceptance_gate(
+    db: AsyncSession,
+    *,
+    ctx: Optional[Dict[str, Any]],
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version: Studio_versions,
+    base_version: Optional[Studio_versions],
+    requirement: str,
+    revision_note: Optional[str],
+    preview_url: Optional[str],
+    confirm: bool,
+    outline: Optional[Dict[str, Any]] = None,
+) -> acceptance.GateOutcome:
+    """执行行为验收；状态写回版本，SSE 只追加一行 log 摘要。"""
+
+    async def parent_loader(parent: Studio_versions) -> Optional[str]:
+        return await _version_preview_url(db, parent, user_id)
+
+    outcome = await acceptance.evaluate(
+        db,
+        user_id=user_id,
+        project_id=project_id,
+        iteration_id=iteration_id,
+        version=version,
+        base_version=base_version,
+        requirement=requirement,
+        revision_note=revision_note or "",
+        preview_url=preview_url,
+        parent_preview_loader=parent_loader,
+        confirm=confirm,
+        outline=outline,
+    )
+    if outcome.status != acceptance.STATUS_SKIPPED:
+        version.acceptance_status = outcome.status
+        passed = sum(1 for item in outcome.results if item.passed)
+        await _emit_event(
+            ctx,
+            build_log.LOG,
+            message=outcome.summary,
+            data={
+                "acceptance_status": outcome.status,
+                "passed": passed,
+                "total": len(outcome.results),
+                "report_id": outcome.report_id,
+                "reason": outcome.reason,
+            },
+        )
+    return outcome
+
+
 @router.post("/projects/{project_id}/artifact", response_model=BuildResponse)
 @_generation_task("artifact", _artifact_task_payload, _artifact_task_summary)
 async def artifact(
@@ -2653,6 +2730,28 @@ async def artifact(
                 },
             )
 
+            if acceptance.enabled():
+                preview_url, preview_details = await _try_run_preview(
+                    db, artifact_html, version.id, current_user.id
+                )
+                gate_outcome = await _run_acceptance_gate(
+                    db,
+                    ctx=ctx,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    iteration_id=iteration.id,
+                    version=version,
+                    base_version=base_version,
+                    requirement=data.requirement,
+                    revision_note=data.revision_note,
+                    preview_url=preview_url,
+                    confirm=data.confirm_acceptance,
+                    outline=data.outline.model_dump(),
+                )
+                if gate_outcome.blocked:
+                    await _commit(db)
+                    raise acceptance.gate_error(gate_outcome)
+
             if plan_message:
                 meta = _parse_meta(plan_message.meta)
                 meta.update(approved=True, version_id=version.id)
@@ -2661,9 +2760,10 @@ async def artifact(
             project.preview_ready = True
             await _commit(db)
 
-            preview_url, preview_details = await _try_run_preview(
-                db, artifact_html, version.id, current_user.id
-            )
+            if not acceptance.enabled():
+                preview_url, preview_details = await _try_run_preview(
+                    db, artifact_html, version.id, current_user.id
+                )
             version_no = version.version_no
             response = BuildResponse(
                 project=await _summary(db, project),
@@ -2672,6 +2772,7 @@ async def artifact(
                     version_no=version.version_no,
                     label=version.label,
                     created_at=version.created_at,
+                    acceptance_status=version.acceptance_status,
                 ),
                 message=_message_out(message),
                 outline_title=title,
@@ -2799,13 +2900,35 @@ async def edit_artifact(
             },
         )
 
+        if acceptance.enabled():
+            preview_url, preview_details = await _try_run_preview(
+                db, html, version.id, current_user.id
+            )
+            gate_outcome = await _run_acceptance_gate(
+                db,
+                ctx=ctx,
+                user_id=current_user.id,
+                project_id=project_id,
+                iteration_id=iteration.id,
+                version=version,
+                base_version=base_version,
+                requirement=note or "手动编辑源码",
+                revision_note=note or None,
+                preview_url=preview_url,
+                confirm=data.confirm_acceptance,
+            )
+            if gate_outcome.blocked:
+                await _commit(db)
+                raise acceptance.gate_error(gate_outcome)
+
         project.current_version = next_no
         project.preview_ready = True
         await _commit(db)
 
-        preview_url, preview_details = await _try_run_preview(
-            db, html, version.id, current_user.id
-        )
+        if not acceptance.enabled():
+            preview_url, preview_details = await _try_run_preview(
+                db, html, version.id, current_user.id
+            )
         version_no = version.version_no
         response = BuildResponse(
             project=await _summary(db, project),
@@ -2814,6 +2937,7 @@ async def edit_artifact(
                 version_no=version.version_no,
                 label=version.label,
                 created_at=version.created_at,
+                acceptance_status=version.acceptance_status,
             ),
             message=_message_out(message),
             outline_title=current_title,
@@ -3192,6 +3316,28 @@ async def change(
             },
         )
 
+        if acceptance.enabled():
+            preview_url, preview_details = await _try_run_preview(
+                db, artifact_html, version.id, current_user.id
+            )
+            gate_outcome = await _run_acceptance_gate(
+                db,
+                ctx=ctx,
+                user_id=current_user.id,
+                project_id=project_id,
+                iteration_id=iteration.id,
+                version=version,
+                base_version=base_version,
+                requirement=requirement,
+                revision_note=revision_note,
+                preview_url=preview_url,
+                confirm=data.confirm_acceptance,
+                outline=data.outline.model_dump() if data.outline else None,
+            )
+            if gate_outcome.blocked:
+                await _commit(db)
+                raise acceptance.gate_error(gate_outcome)
+
         project.current_version = next_no
         project.preview_ready = True
 
@@ -3223,9 +3369,10 @@ async def change(
 
         await _commit(db)
 
-        preview_url, preview_details = await _try_run_preview(
-            db, artifact_html, version.id, current_user.id
-        )
+        if not acceptance.enabled():
+            preview_url, preview_details = await _try_run_preview(
+                db, artifact_html, version.id, current_user.id
+            )
         version_no = version.version_no
         response = BuildResponse(
             project=await _summary(db, project),
@@ -3234,6 +3381,7 @@ async def change(
                 version_no=version.version_no,
                 label=version.label,
                 created_at=version.created_at,
+                acceptance_status=version.acceptance_status,
             ),
             message=_message_out(message),
             outline_title=current_title,

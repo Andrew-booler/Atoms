@@ -12,7 +12,7 @@ import { ToolConfirmationCard } from '@/components/studio/ToolConfirmationCard';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeError, readAcceptanceFailure, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
@@ -31,6 +31,16 @@ const confirmPendingChange = (pending: PendingConfirmation): boolean => {
   }
   const labels = (pending.removed ?? []).filter(Boolean).join('、') || '未说明的功能';
   return window.confirm(`本次变更会移除未在需求中明确说明的功能：${labels}。确认继续发布新版本？`);
+};
+
+/** Phase 19：验收未执行或无可执行断言时，必须由用户显式确认，且不记为“验收通过”。 */
+const confirmAcceptance = (status: 'unverified' | 'not_applicable'): boolean => {
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') return false;
+  const reason =
+    status === 'not_applicable'
+      ? '本次改动没有可执行的行为可以验收。'
+      : '行为验收未能执行（预览或验收环境不可用）。';
+  return window.confirm(`${reason}新版本将标记为「未验收」并设为当前版本，是否继续？`);
 };
 
 export default function StudioPage() {
@@ -255,6 +265,18 @@ export default function StudioPage() {
       try {
         return await studioApi.change(params.projectId, payload, buildId);
       } catch (failure) {
+        const acceptance = readAcceptanceFailure(failure);
+        // 失败断言不可确认；只有“未执行/无可执行断言”允许用户确认后带风险发布。
+        if (
+          acceptance &&
+          (acceptance.status === 'unverified' || acceptance.status === 'not_applicable') &&
+          round < MAX_CONFIRM_ROUNDS &&
+          confirmAcceptance(acceptance.status)
+        ) {
+          payload.confirm_acceptance = true;
+          setStageLabel('正在按确认结果发布未验收版本…');
+          continue;
+        }
         const pending = readPendingConfirmation(failure);
         if (!pending || round >= MAX_CONFIRM_ROUNDS || !confirmPendingChange(pending)) throw failure;
         if (pending.type === 'full_rebuild') {

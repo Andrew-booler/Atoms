@@ -79,6 +79,7 @@ def build_version_detail(
         "version_no": version.version_no,
         "label": version.label,
         "created_at": version.created_at,
+        "acceptance_status": getattr(version, "acceptance_status", None),
         "plan_summary": plan_summary,
         "artifact_html": version.artifact_html,
         "change_kind": version.change_kind

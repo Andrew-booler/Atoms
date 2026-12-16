@@ -1,0 +1,437 @@
+"""Phase 19：验收编排与版本门禁。
+
+职责：推导断言 → 在沙箱 preview_url 上执行 → 差分/回归判定 → 落报告 →
+返回门禁结论。只决定项目 ``current_version`` 是否推进，不负责发布。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core import error_codes
+from core.environment import get_env_int
+from core.exceptions import ConflictError
+from models.acceptance_report import AcceptanceReport
+from schemas.acceptance import AcceptanceAssertion, AcceptanceResult
+from services import acceptance_assertions, acceptance_runner
+
+STATUS_PASSED = "passed"
+STATUS_FAILED = "failed"
+STATUS_UNVERIFIED = "unverified"
+STATUS_NOT_APPLICABLE = "not_applicable"
+STATUS_SKIPPED = "skipped"
+
+MODE_ENFORCE = "enforce"
+MODE_OFF = "off"
+
+_DEFAULT_TOTAL_TIMEOUT_MS = 30_000
+_DEFAULT_ASSERTION_TIMEOUT_MS = 8_000
+_DEFAULT_MAX_CONCURRENCY = 1
+
+_semaphore: Optional[asyncio.Semaphore] = None
+_semaphore_limit = 0
+
+
+def mode() -> str:
+    raw = (os.environ.get("STUDIO_ACCEPTANCE_MODE") or MODE_ENFORCE).strip().lower()
+    return MODE_OFF if raw == MODE_OFF else MODE_ENFORCE
+
+
+def enabled() -> bool:
+    return mode() == MODE_ENFORCE
+
+
+def total_timeout_ms() -> int:
+    return max(1000, get_env_int("STUDIO_ACCEPTANCE_TOTAL_TIMEOUT_MS", default=_DEFAULT_TOTAL_TIMEOUT_MS))
+
+
+def assertion_timeout_ms() -> int:
+    return max(500, get_env_int("STUDIO_ACCEPTANCE_ASSERTION_TIMEOUT_MS", default=_DEFAULT_ASSERTION_TIMEOUT_MS))
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    global _semaphore, _semaphore_limit
+    limit = max(1, get_env_int("STUDIO_ACCEPTANCE_MAX_CONCURRENCY", default=_DEFAULT_MAX_CONCURRENCY))
+    if _semaphore is None or _semaphore_limit != limit:
+        _semaphore = asyncio.Semaphore(limit)
+        _semaphore_limit = limit
+    return _semaphore
+
+
+@dataclass
+class GateOutcome:
+    status: str
+    assertions: List[AcceptanceAssertion] = field(default_factory=list)
+    results: List[AcceptanceResult] = field(default_factory=list)
+    runner: str = ""
+    duration_ms: int = 0
+    report_id: Optional[int] = None
+    summary: str = ""
+    blocked: bool = False
+    reason: Optional[str] = None
+
+    @property
+    def allow(self) -> bool:
+        return not self.blocked
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _loads_assertions(raw: Optional[str]) -> List[AcceptanceAssertion]:
+    try:
+        payload = json.loads(raw or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    assertions: List[AcceptanceAssertion] = []
+    for item in payload:
+        try:
+            assertions.append(AcceptanceAssertion.model_validate(item))
+        except Exception:  # noqa: BLE001 - 历史报告形状不符时跳过
+            continue
+    return assertions
+
+
+async def load_parent_assertions(
+    db: AsyncSession, *, user_id: str, version_id: Optional[int]
+) -> List[AcceptanceAssertion]:
+    """读取父版本最近一次 passed 报告的断言，作为回归集来源。"""
+    if version_id is None:
+        return []
+    row = await db.scalar(
+        select(AcceptanceReport)
+        .where(
+            AcceptanceReport.user_id == user_id,
+            AcceptanceReport.version_id == version_id,
+            AcceptanceReport.status == STATUS_PASSED,
+        )
+        .order_by(AcceptanceReport.id.desc())
+        .limit(1)
+    )
+    if row is None:
+        return []
+    return [item.model_copy(update={"origin": "regression"}) for item in _loads_assertions(row.assertions_json)]
+
+
+def _summary(status: str, results: Sequence[AcceptanceResult], reason: Optional[str] = None) -> str:
+    total = len(results)
+    passed = sum(1 for item in results if item.passed)
+    if status == STATUS_PASSED:
+        return f"行为验收通过 {passed}/{total}"
+    if status == STATUS_FAILED:
+        return f"行为验收失败 {total - passed}/{total}"
+    if status == STATUS_UNVERIFIED:
+        return f"行为验收未执行（{reason or '验收环境不可用'}）"
+    if status == STATUS_NOT_APPLICABLE:
+        if results:
+            return f"未新增可验收行为，回归 {passed}/{total} 通过，需人工确认"
+        return "本次改动没有可执行断言，需人工确认"
+    return ""
+
+
+def _failed_evidence(results: Sequence[AcceptanceResult]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": item.assertion_id,
+            "selector": item.selector,
+            "expected": item.expected,
+            "actual": item.actual,
+            "error": item.error,
+        }
+        for item in results
+        if not item.passed
+    ][:5]
+
+
+async def _persist_report(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version_id: Optional[int],
+    status: str,
+    assertions: Sequence[AcceptanceAssertion],
+    results: Sequence[AcceptanceResult],
+    runner: str,
+    duration_ms: int,
+) -> int:
+    report = AcceptanceReport(
+        user_id=user_id,
+        project_id=project_id,
+        iteration_id=iteration_id,
+        version_id=version_id,
+        status=status,
+        assertions_json=_dumps([item.model_dump() for item in assertions]),
+        results_json=_dumps([item.model_dump() for item in results]),
+        runner=runner[:64],
+        duration_ms=max(0, int(duration_ms)),
+    )
+    db.add(report)
+    await db.flush()
+    return report.id
+
+
+def _as_map(results: Sequence[AcceptanceResult]) -> Dict[str, AcceptanceResult]:
+    return {item.assertion_id: item for item in results}
+
+
+def _missing_results(
+    assertions: Sequence[AcceptanceAssertion], results: Sequence[AcceptanceResult], *, origin: str
+) -> List[AcceptanceResult]:
+    existing = {item.assertion_id for item in results}
+    missing = []
+    for assertion in assertions:
+        if assertion.id in existing:
+            continue
+        missing.append(
+            AcceptanceResult(
+                assertion_id=assertion.id,
+                primitive=assertion.primitive,
+                origin=origin,
+                passed=False,
+                selector=assertion.target or None,
+                error="runner_result_missing",
+            )
+        )
+    return missing
+
+
+async def evaluate(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version: Any,
+    base_version: Any,
+    requirement: str,
+    revision_note: str,
+    preview_url: Optional[str],
+    parent_preview_loader: Optional[Callable[[Any], Awaitable[Optional[str]]]] = None,
+    confirm: bool = False,
+    runner: Optional[acceptance_runner.AcceptanceRunner] = None,
+    outline: Optional[Dict[str, Any]] = None,
+) -> GateOutcome:
+    """执行验收并返回门禁结论；不会修改 ``project.current_version``。"""
+    if not enabled():
+        return GateOutcome(status=STATUS_SKIPPED, summary="")
+
+    started = time.monotonic()
+    derived = acceptance_assertions.derive_assertions(
+        requirement=requirement,
+        revision_note=revision_note,
+        parent_version=base_version,
+        outline=outline,
+    )
+    parent_accepted = await load_parent_assertions(
+        db, user_id=user_id, version_id=getattr(base_version, "id", None)
+    )
+    fresh, regression = acceptance_assertions.classify_assertions(derived, parent_accepted)
+    combined = fresh + regression
+
+    if not derived and not parent_accepted:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        report_id = await _persist_report(
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            version_id=getattr(version, "id", None),
+            status=STATUS_NOT_APPLICABLE,
+            assertions=[],
+            results=[],
+            runner=acceptance_runner.get_runner().name,
+            duration_ms=duration_ms,
+        )
+        return GateOutcome(
+            status=STATUS_NOT_APPLICABLE,
+            duration_ms=duration_ms,
+            report_id=report_id,
+            summary=_summary(STATUS_NOT_APPLICABLE, []),
+            blocked=not confirm,
+            reason="not_applicable",
+        )
+
+    if not acceptance_runner.is_local_url(preview_url):
+        duration_ms = int((time.monotonic() - started) * 1000)
+        report_id = await _persist_report(
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            version_id=getattr(version, "id", None),
+            status=STATUS_UNVERIFIED,
+            assertions=combined,
+            results=[],
+            runner=acceptance_runner.get_runner().name,
+            duration_ms=duration_ms,
+        )
+        return GateOutcome(
+            status=STATUS_UNVERIFIED,
+            assertions=combined,
+            duration_ms=duration_ms,
+            report_id=report_id,
+            summary=_summary(STATUS_UNVERIFIED, [], "preview_unavailable"),
+            blocked=not confirm,
+            reason="preview_unavailable",
+        )
+
+    active_runner = runner or acceptance_runner.get_runner()
+    results: List[AcceptanceResult] = []
+    unverified_reason: Optional[str] = None
+
+    async with _get_semaphore():
+        child_outcome = await acceptance_runner.run_async(
+            active_runner,
+            preview_url,
+            combined,
+            total_timeout_ms=total_timeout_ms(),
+            assertion_timeout_ms=assertion_timeout_ms(),
+        )
+        if child_outcome.status != "ok":
+            unverified_reason = child_outcome.reason or "runner_unavailable"
+        else:
+            results = list(child_outcome.results)
+            results.extend(_missing_results(combined, results, origin="new"))
+
+            if fresh and base_version is not None and parent_accepted:
+                parent_url = None
+                if parent_preview_loader is not None:
+                    parent_url = await parent_preview_loader(base_version)
+                if not acceptance_runner.is_local_url(parent_url):
+                    unverified_reason = "parent_preview_unavailable"
+                else:
+                    parent_outcome = await acceptance_runner.run_async(
+                        active_runner,
+                        parent_url,
+                        fresh,
+                        total_timeout_ms=total_timeout_ms(),
+                        assertion_timeout_ms=assertion_timeout_ms(),
+                    )
+                    if parent_outcome.status != "ok":
+                        unverified_reason = parent_outcome.reason or "parent_runner_unavailable"
+                    else:
+                        parent_map = _as_map(parent_outcome.results)
+                        child_map = _as_map(results)
+                        for assertion in fresh:
+                            child_result = child_map.get(assertion.id)
+                            parent_result = parent_map.get(assertion.id)
+                            if child_result is None:
+                                continue
+                            passed, reason = acceptance_assertions.differential_verdict(
+                                parent_passed=None if parent_result is None else parent_result.passed,
+                                child_passed=child_result.passed,
+                            )
+                            if not passed:
+                                child_result.passed = False
+                                child_result.error = reason or "differential_failed"
+                                child_result.expected = "父版本失败、子版本通过"
+                                child_result.actual = (
+                                    "父版本未执行"
+                                    if parent_result is None
+                                    else ("父版本通过" if parent_result.passed else "子版本失败")
+                                )
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if unverified_reason is not None:
+        report_id = await _persist_report(
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+            version_id=getattr(version, "id", None),
+            status=STATUS_UNVERIFIED,
+            assertions=combined,
+            results=results,
+            runner=active_runner.name,
+            duration_ms=duration_ms,
+        )
+        return GateOutcome(
+            status=STATUS_UNVERIFIED,
+            assertions=combined,
+            results=results,
+            runner=active_runner.name,
+            duration_ms=duration_ms,
+            report_id=report_id,
+            summary=_summary(STATUS_UNVERIFIED, results, unverified_reason),
+            blocked=not confirm,
+            reason=unverified_reason,
+        )
+
+    failed = [item for item in results if not item.passed]
+    if failed:
+        status = STATUS_FAILED
+    elif derived:
+        status = STATUS_PASSED
+    else:
+        status = STATUS_NOT_APPLICABLE
+    report_id = await _persist_report(
+        db,
+        user_id=user_id,
+        project_id=project_id,
+        iteration_id=iteration_id,
+        version_id=getattr(version, "id", None),
+        status=status,
+        assertions=combined,
+        results=results,
+        runner=active_runner.name,
+        duration_ms=duration_ms,
+    )
+    return GateOutcome(
+        status=status,
+        assertions=combined,
+        results=results,
+        runner=active_runner.name,
+        duration_ms=duration_ms,
+        report_id=report_id,
+        summary=_summary(status, results),
+        blocked=status == STATUS_FAILED or (status == STATUS_NOT_APPLICABLE and not confirm),
+        reason="assertion_failed" if status == STATUS_FAILED else (
+            "not_applicable" if status == STATUS_NOT_APPLICABLE else None
+        ),
+    )
+
+
+def gate_error(outcome: GateOutcome) -> Optional[ConflictError]:
+    """把被阻断的验收结论映射成 409；passed/skipped 返回 None。"""
+    if not outcome.blocked:
+        return None
+    details = {
+        "acceptance": {
+            "status": outcome.status,
+            "report_id": outcome.report_id,
+            "runner": outcome.runner,
+            "duration_ms": outcome.duration_ms,
+            "reason": outcome.reason,
+            "failed": _failed_evidence(outcome.results),
+        },
+        "confirmable": outcome.status in (STATUS_UNVERIFIED, STATUS_NOT_APPLICABLE),
+    }
+    if outcome.status == STATUS_FAILED:
+        return ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_FAILED,
+            message="本次改动未通过行为验收，新版本已保存为草稿。",
+            details=details,
+        )
+    if outcome.status == STATUS_NOT_APPLICABLE:
+        return ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE,
+            message="本次改动没有可执行的行为，需要你确认后才能继续。",
+            details=details,
+        )
+    return ConflictError(
+        error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE,
+        message="行为验收未能执行（预览或验收环境不可用），新版本已保存为草稿，需要你确认后才能继续。",
+        details=details,
+    )
