@@ -2,7 +2,7 @@
 import asyncio
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
@@ -160,6 +160,21 @@ async def rebuild_schema(connection) -> None:
     await seed_users(connection)
 
 
+@contextmanager
+def controlled_provider():
+    """在作用域内安装受控 provider，退出时恢复原值。
+
+    provider 是模块级全局；只在测试宿主 scope 内替换，避免污染同进程的
+    其他测试（例如混跑时 `tests/unit` 会看到受控 provider）。
+    """
+    previous = studio_output._provider
+    studio_output._provider = ControlledProvider()
+    try:
+        yield studio_output._provider
+    finally:
+        studio_output._provider = previous
+
+
 @asynccontextmanager
 async def lifespan(app):
     # schema 每例重建，执行记录会随之消失；容器不会，必须在进出时按标签回收，
@@ -167,10 +182,10 @@ async def lifespan(app):
     ExecutionService.cleanup_orphan_containers()
     async with engine.begin() as connection:
         await rebuild_schema(connection)
-    studio_output._provider = ControlledProvider()
-    state["calls"].clear()
-    state["patch_mode"] = ""
-    yield
+    with controlled_provider():
+        state["calls"].clear()
+        state["patch_mode"] = ""
+        yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()
 
