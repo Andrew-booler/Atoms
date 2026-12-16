@@ -8,7 +8,7 @@
 
 import json
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 
 from core import error_codes
 from schemas.aihub import GenTxtResponse, ToolCall

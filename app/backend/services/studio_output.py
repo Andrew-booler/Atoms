@@ -245,6 +245,7 @@ class RealOutputProvider:
             design_tokens,
             profile=kwargs.get("profile"),
             change_context=kwargs.get("change_context"),
+            parent_html=kwargs.get("parent_html"),
             **extra,
         )
 

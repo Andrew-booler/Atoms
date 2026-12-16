@@ -344,7 +344,7 @@ async def test_revision_lazily_injects_markers_for_legacy_html(client):
     assert "<p>页脚</p>" in body["artifact_html"]
 
 
-async def test_revision_remove_only_is_deterministic_and_invalid_patch_falls_back(client):
+async def test_revision_remove_only_is_deterministic_and_invalid_patch_needs_confirmation(client):
     parent_outline = {
         "title": "饮水",
         "sections": [
@@ -383,11 +383,13 @@ async def test_revision_remove_only_is_deterministic_and_invalid_patch_falls_bac
         iteration = await session.get(StudioIteration, body["iteration_id"])
     assert iteration.context_manifest_dict()["deterministic_removal"] is True
 
+    # 分节替换连续失败：自动带完整旧页重试一次，仍失败则要求用户确认整页重做。
     host.state["patch_mode"] = "invalid_section"
+    calls_before = len(host.state["calls"])
     try:
         current = json.loads(json.dumps(parent_outline))
         current["sections"][0]["name"] = "新首页"
-        fallback = await client.post(
+        blocked = await client.post(
             f"{API}/projects/{project_id}/changes",
             json={
                 "requirement": "把首页标题改大",
@@ -399,12 +401,50 @@ async def test_revision_remove_only_is_deterministic_and_invalid_patch_falls_bac
         )
     finally:
         host.state["patch_mode"] = ""
-    assert fallback.status_code == 200
-    assert fallback.json()["generation_mode"] == "fallback"
-    assert fallback.json()["fallback_reason"].startswith("section_patch_failed:")
+    assert blocked.status_code == 409
+    error = blocked.json()
+    assert error["code"] == "STUDIO_CHANGE_NEEDS_CONFIRMATION"
+    assert error["details"]["pending"]["type"] == "full_rebuild"
+    assert error["details"]["pending"]["reason"].startswith("section_patch_failed:")
+    # 两次分节尝试：第二次带完整旧页；未发生整页重做，也未写新版本。
+    blocked_calls = host.state["calls"][calls_before:]
+    section_calls = [row for row in blocked_calls if row["stage"] == "section_patch"]
+    assert len(section_calls) == 2
+    assert section_calls[0]["kwargs"].get("parent_html") is None
+    assert "<p>页脚</p>" in section_calls[1]["kwargs"]["parent_html"]
+    assert not [row for row in blocked_calls if row["stage"] == "artifact"]
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["current_version"] == 2
+    assert len(detail["versions"]) == 2
+    async with host.sessions() as session:
+        pending_iteration = await session.get(StudioIteration, error["details"]["iteration_id"])
+    assert pending_iteration.result_version_id is None
+    assert pending_iteration.context_manifest_dict()["pending_confirmation"]["type"] == "full_rebuild"
+
+    # 用户确认整页重做后，带 generation_mode=fallback 重发才发布；父页面进入提示词。
+    confirmed = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "把首页标题改大",
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "把首页标题改大",
+            "generation_mode": "fallback",
+        },
+    )
+    assert confirmed.status_code == 200
+    confirmed_body = confirmed.json()
+    assert confirmed_body["generation_mode"] == "fallback"
+    assert confirmed_body["fallback_reason"] == "requested_fallback"
+    artifact_calls = [row for row in host.state["calls"] if row["stage"] == "artifact"]
+    assert artifact_calls
+    artifact_kwargs = artifact_calls[-1]["kwargs"]
+    assert "<p>页脚</p>" in artifact_kwargs["context"]
+    assert "atoms:section id=footer" in artifact_kwargs["change_context"]
 
 
-async def test_revision_remove_with_dangling_reference_falls_back(client):
+async def test_revision_remove_with_dangling_reference_needs_confirmation(client):
     parent_outline = {
         "title": "饮水",
         "sections": [
@@ -432,10 +472,25 @@ async def test_revision_remove_with_dangling_reference_falls_back(client):
             "revision_note": "删除统计",
         },
     )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["generation_mode"] == "fallback"
-    assert body["fallback_reason"].startswith("section_patch_failed:dangling_references:")
+    # 确定性删除会留下悬空引用：不再静默整页重做，改由用户确认。
+    assert response.status_code == 409
+    pending = response.json()["details"]["pending"]
+    assert pending["type"] == "full_rebuild"
+    assert pending["reason"].startswith("section_patch_failed:dangling_references:")
+
+    confirmed = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "删除统计",
+            "outline": removed_outline,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "删除统计",
+            "generation_mode": "fallback",
+        },
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["generation_mode"] == "fallback"
 
 
 async def test_changes_rejects_cross_user_base_version(client, other_headers):
@@ -520,7 +575,7 @@ async def test_changes_persist_feature_snapshot_for_initial(client):
     assert "feature_contract" not in (iteration.context_manifest_dict() or {})
 
 
-async def test_feature_silent_removal_is_flagged_and_explained_to_user(client):
+async def test_feature_silent_removal_blocks_publish_until_confirmed(client):
     parent_outline = _feature_outline("首页", "今日记录", features=["记录饮水量"])
     html = _marked_html(("首页", "<h1>首页</h1>"), ("今日记录", "<ul></ul>"))
     project_id, base_id = await _seed_revision_base(client, html, parent_outline)
@@ -535,20 +590,46 @@ async def test_feature_silent_removal_is_flagged_and_explained_to_user(client):
             "change_kind": "feature",
         },
     )
-    assert response.status_code == 200
-    body = response.json()
+    # 未解释的移除不再只追加警告：先返回 409，等待用户确认。
+    assert response.status_code == 409
+    error = response.json()
+    assert error["code"] == "STUDIO_CHANGE_NEEDS_CONFIRMATION"
+    pending = error["details"]["pending"]
+    assert pending["type"] == "feature_removal"
+    assert "今日记录" in pending["removed"]
 
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["current_version"] == 1
+    assert len(detail["versions"]) == 1
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, error["details"]["iteration_id"])
+    contract = iteration.context_manifest_dict()["feature_contract"]
+    assert contract["action"] == "flagged"
+    assert contract["confirmation"]["decision"] == "not_intended"
+    assert [item["label"] for item in contract["unexplained_removals"]] == ["今日记录"]
+
+    confirmed = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "新增夜间模式",
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "feature",
+            "confirm_feature_removal": True,
+        },
+    )
+    assert confirmed.status_code == 200
+    body = confirmed.json()
     async with host.sessions() as session:
         iteration = await session.get(StudioIteration, body["iteration_id"])
         version = await session.get(Studio_versions, body["version"]["id"])
     contract = iteration.context_manifest_dict()["feature_contract"]
-    assert contract["action"] == "flagged"
-    assert contract["confirmation"]["decision"] == "not_intended"
-    labels = [item["label"] for item in contract["unexplained_removals"]]
-    assert "今日记录" in labels
-    assert "未在需求中明确说明" in body["message"]["content"]
+    assert contract["user_confirmed"] is True
+    assert "未在需求中明确说明" not in body["message"]["content"]
     snapshot = json.loads(version.feature_snapshot)
     assert [item["label"] for item in snapshot["features"]] == ["记录饮水量", "首页"]
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["current_version"] == 2
 
 
 async def test_feature_explicit_removal_is_explained_without_confirmation(client):
@@ -580,6 +661,205 @@ async def test_feature_explicit_removal_is_explained_without_confirmation(client
     assert reasons["导出报表"] == "requirement_explicit"
     assert reasons["导出"] == "requirement_explicit"
     assert "未在需求中明确说明" not in body["message"]["content"]
+
+
+PARENT_2048_HTML = """<!DOCTYPE html><html><head><style>:root { --tile: 72px; }</style></head><body>
+<!-- atoms:section id=score -->
+<section><h1>2048</h1><p>分数 <span id="score">0</span></p><p>最高 <span id="best">0</span></p>
+<script>const BEST_KEY = 'best2048'; let score = 0; let best = loadBest(); function loadBest(){ return 0; }</script></section>
+<!-- /atoms:section -->
+<!-- atoms:section id=board -->
+<section><div class="board"><script>const SIZE = 4;</script></div></section>
+<!-- /atoms:section -->
+<!-- atoms:section id=tiles -->
+<section><div class="tile" style="left:0;top:0">2</div><script>function spawnTile(){}</script></section>
+<!-- /atoms:section -->
+<!-- atoms:section id=controls -->
+<section><button id="restart">重新开始</button></section>
+<!-- /atoms:section -->
+</body></html>"""
+
+PARENT_2048_OUTLINE = {
+    "title": "2048",
+    "sections": [
+        {"key": "score", "name": "计分", "blocks": ["当前分数", "最高分"]},
+        {"key": "board", "name": "棋盘", "blocks": ["4×4 棋盘"]},
+        {"key": "tiles", "name": "棋子动画", "blocks": ["生成动画"]},
+        {"key": "controls", "name": "控制", "blocks": ["重新开始"]},
+    ],
+    "features": [
+        "4×4 棋盘",
+        "分数与最高分 localStorage 持久化",
+        "棋子生成动画",
+        "重新开始按钮",
+    ],
+    "interactions": ["方向键移动并合成", "完全无法移动时游戏结束"],
+    "seed_data": [],
+}
+
+
+async def test_2048_revision_keeps_old_features_and_only_touches_target_section(client):
+    """2048 回归：修改动画/对齐后不得变成 8×8、不得丢 localStorage 与重开按钮。"""
+    current = json.loads(json.dumps(PARENT_2048_OUTLINE))
+    current["sections"][2]["blocks"] = ["生成动画先出现在目标格", "棋子与棋盘格对齐"]
+    project_id, base_id = await _seed_revision_base(
+        client, PARENT_2048_HTML, PARENT_2048_OUTLINE
+    )
+
+    note = (
+        "修复生成动画的问题：生成棋子时先出现在左上角，然后才闪现到生成位置。"
+        "修复显示问题：棋子与棋盘格不完全重合。"
+    )
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": note,
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": note,
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    html = body["artifact_html"]
+    assert body["generation_mode"] == "section_patch"
+
+    # 旧功能与页面结构保留。
+    assert "const SIZE = 4;" in html
+    assert "best2048" in html
+    assert "loadBest" in html
+    assert '<span id="score">0</span>' in html
+    assert "重新开始" in html
+    # 新页面结构清单不得覆盖父契约。
+    assert "8×8" not in html
+    assert "动画调试开关" not in html
+    assert "1240" not in html
+    assert "5600" not in html
+    # 只改目标区块：其他区块保持父产物原文。
+    assert '<script>const SIZE = 4;</script>' in html
+    assert '<button id="restart">重新开始</button>' in html
+    assert "生成动画先出现在目标格" in html
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    manifest = iteration.context_manifest_dict()
+    assert manifest["feature_contract"]["action"] == "pass"
+    section_calls = [row for row in host.state["calls"] if row["stage"] == "section_patch"]
+    assert len(section_calls) == 1
+    context_text = section_calls[0]["kwargs"]["change_context"]
+    # 父版本功能清单作为「必须保留」的合同进入常驻上下文。
+    assert "必须保留的旧功能" in context_text
+    assert "重新开始按钮" in context_text
+
+
+async def test_revision_section_patch_retries_with_full_parent_page(client):
+    """分节失败自动带完整旧页重试一次；重试成功仍只替换目标区块。"""
+    parent_outline = {
+        "title": "饮水",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "footer", "name": "页脚", "blocks": []},
+        ],
+        "interactions": [],
+        "seed_data": [],
+    }
+    current = json.loads(json.dumps(parent_outline))
+    current["sections"][0]["name"] = "新首页"
+    html = _marked_html(("hero", "<h1>旧</h1>"), ("footer", "<p>页脚</p>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+
+    host.state["patch_mode"] = "invalid_section_once"
+    calls_before = len(host.state["calls"])
+    try:
+        response = await client.post(
+            f"{API}/projects/{project_id}/changes",
+            json={
+                "requirement": "把首页标题改大",
+                "outline": current,
+                "base_version_id": base_id,
+                "change_kind": "revision",
+                "revision_note": "把首页标题改大",
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["generation_mode"] == "section_patch"
+    assert "新首页" in body["artifact_html"]
+    assert "<p>页脚</p>" in body["artifact_html"]
+    new_calls = host.state["calls"][calls_before:]
+    section_calls = [row for row in new_calls if row["stage"] == "section_patch"]
+    assert len(section_calls) == 2
+    assert section_calls[0]["kwargs"].get("parent_html") is None
+    assert section_calls[1]["kwargs"]["parent_html"].count("atoms:section id=") >= 2
+    # 重试成功不得升级为整页重做。
+    assert not [row for row in new_calls if row["stage"] == "artifact"]
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    assert iteration.context_manifest_dict()["section_patch_attempts"] == 2
+
+
+async def test_outline_revision_patch_failure_asks_confirmation_and_merges_parent_features(
+    client,
+):
+    """Outline 增量补丁失败不静默全量；用户确认后整页重做并并入父功能。"""
+    parent_outline = {
+        "title": "2048",
+        "sections": [{"key": "board", "name": "棋盘", "blocks": []}],
+        "features": ["重新开始按钮"],
+        "interactions": [],
+        "seed_data": [],
+    }
+    project_id, base_id = await _seed_revision_base(
+        client, _marked_html(("board", "<div>棋盘</div>")), parent_outline
+    )
+
+    host.state["patch_mode"] = "invalid_outline"
+    try:
+        blocked = await client.post(
+            f"{API}/projects/{project_id}/outline",
+            json={
+                "requirement": "修复棋子生成动画",
+                "base_version_id": base_id,
+                "change_kind": "revision",
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+    assert blocked.status_code == 409
+    pending = blocked.json()["details"]["pending"]
+    assert pending["type"] == "full_rebuild"
+    assert pending["reason"].startswith("outline_patch_failed:")
+
+    # 未确认前不产生全量 Outline。
+    assert not [row for row in host.state["calls"] if row["stage"] == "outline"]
+
+    rebuilt = await client.post(
+        f"{API}/projects/{project_id}/outline",
+        json={
+            "requirement": "修复棋子生成动画",
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "allow_full_rebuild": True,
+        },
+    )
+    assert rebuilt.status_code == 200, rebuilt.text
+    data = rebuilt.json()
+    assert data["generation_mode"] == "fallback"
+    labels = data["outline"]["features"]
+    assert "棋盘" in labels
+    assert "重新开始按钮" in labels
+    patch_calls = [row for row in host.state["calls"] if row["stage"] == "outline_patch"]
+    assert len(patch_calls) == 2
+    outline_calls = [row for row in host.state["calls"] if row["stage"] == "outline"]
+    assert len(outline_calls) == 1
+    # 全量重建的提示词里同样带着「必须保留」的父版本契约。
+    rebuild_context = outline_calls[0]["kwargs"]["change_context"]
+    assert "必须保留的旧功能" in rebuild_context
+    assert "重新开始按钮" in rebuild_context
 
 
 async def _handoffs(client, project_id: int):

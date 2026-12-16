@@ -12,11 +12,26 @@ import { ToolConfirmationCard } from '@/components/studio/ToolConfirmationCard';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, studioApi, type BuildResponse, type GenerationMode, type ModelOption, type OutlinePayload, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeError, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
 const planToText = (plan: PlanPayload) => [plan.summary, '', ...plan.steps.map((step, i) => `${i + 1}. ${step.title} — ${step.detail}`)].join('\n');
+
+/** 连续确认轮数上限：整页重做与功能移除最多各确认一次，避免死循环。 */
+const MAX_CONFIRM_ROUNDS = 2;
+
+/** 把 409 的待确认信息转成用户可读文案；用户取消时返回 false。 */
+const confirmPendingChange = (pending: PendingConfirmation): boolean => {
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') return false;
+  if (pending.type === 'full_rebuild') {
+    return window.confirm(
+      `小改无法安全应用（${pending.reason ?? '页面结构不兼容'}）。是否允许整页重做？整页重做可能改动本次未提及的区块。`
+    );
+  }
+  const labels = (pending.removed ?? []).filter(Boolean).join('、') || '未说明的功能';
+  return window.confirm(`本次变更会移除未在需求中明确说明的功能：${labels}。确认继续发布新版本？`);
+};
 
 export default function StudioPage() {
   const navigate = useNavigate();
@@ -194,21 +209,36 @@ export default function StudioPage() {
     let outlineMode: 'full' | 'outline_patch' | 'fallback' | undefined;
     if (!params.html && !outline) {
       setStageLabel('正在取得模拟页面结构…');
-      const outlineResult = await studioApi.outline(
-        params.projectId,
-        params.requirement,
-        params.planSummary,
-        params.profileKey,
-        buildId,
-        params.iterationId,
-        params.baseVersionId,
-        params.generationMode
-      );
-      outline = outlineResult.outline;
-      outlineMode = outlineResult.generation_mode ?? outlineResult.outline_mode;
+      let allowFullRebuild = false;
+      for (let round = 0; ; round += 1) {
+        try {
+          const outlineResult = await studioApi.outline(
+            params.projectId,
+            params.requirement,
+            params.planSummary,
+            params.profileKey,
+            buildId,
+            params.iterationId,
+            params.baseVersionId,
+            params.generationMode,
+            allowFullRebuild
+          );
+          outline = outlineResult.outline;
+          outlineMode = outlineResult.generation_mode ?? outlineResult.outline_mode;
+          break;
+        } catch (failure) {
+          const pending = readPendingConfirmation(failure);
+          // 只有「整页重做」能在 Outline 阶段被确认；其他 409 原样抛出。
+          if (!pending || pending.type !== 'full_rebuild' || round >= MAX_CONFIRM_ROUNDS || !confirmPendingChange(pending)) {
+            throw failure;
+          }
+          allowFullRebuild = true;
+          setStageLabel('正在按确认结果整页重做页面结构…');
+        }
+      }
     }
     setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存新版本并重跑预览…');
-    return studioApi.change(params.projectId, {
+    const payload: ChangePayload = {
       requirement: params.requirement,
       plan_summary: params.planSummary,
       outline,
@@ -220,7 +250,23 @@ export default function StudioPage() {
       iteration_id: params.iterationId,
       html: params.html,
       note: params.note,
-    }, buildId);
+    };
+    for (let round = 0; ; round += 1) {
+      try {
+        return await studioApi.change(params.projectId, payload, buildId);
+      } catch (failure) {
+        const pending = readPendingConfirmation(failure);
+        if (!pending || round >= MAX_CONFIRM_ROUNDS || !confirmPendingChange(pending)) throw failure;
+        if (pending.type === 'full_rebuild') {
+          // 用户确认整页重做：显式带 fallback，服务端才不会静默重写。
+          payload.generation_mode = 'fallback';
+          setStageLabel('正在按确认结果整页重做页面…');
+        } else {
+          payload.confirm_feature_removal = true;
+          setStageLabel('正在按确认结果发布新版本…');
+        }
+      }
+    }
   };
 
   const approvePlan = (message: StudioMessage) => {

@@ -49,6 +49,8 @@ async def test_version_detail_includes_contract_and_diff(client):
         outline=_outline("记录饮水量", "夜间模式"),
         base_version_id=first["version"]["id"],
         change_kind="feature",
+        # 旧功能被移除且需求未说明：先确认再发布（Phase 18 批次 9 起阻断发布）。
+        confirm_feature_removal=True,
     )
 
     response = await client.get(

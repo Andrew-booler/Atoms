@@ -136,3 +136,47 @@ async def test_stage_timeout_env_override_for_artifact(monkeypatch):
     artifact_service = _patch(monkeypatch, HTML)
     await studio_ai.generate_artifact("做一个待办清单", {"summary": "计划"}, {"title": "原型"})
     assert artifact_service.timeouts[0] == 180.0
+
+
+async def test_generate_artifact_keeps_parent_html_even_with_change_context(monkeypatch):
+    """分层上下文存在时父版本 HTML 仍必须进入提示词，不能整页凭空重写。"""
+    service = _patch(monkeypatch, HTML)
+    parent = (
+        "<!DOCTYPE html><html><body><main>"
+        "<script>const SIZE = 4; const KEY = 'best2048';</script>"
+        "</main></body></html>"
+    )
+    await studio_ai.generate_artifact(
+        "修复棋子生成动画与对齐",
+        {"summary": "小改", "steps": []},
+        {"title": "2048", "sections": []},
+        context=parent,
+        change_context="【L0 本次变更（必保）】\n需求：修复动画",
+    )
+    prompt = service.requests[0].messages[1].content
+    assert "父版本完整 HTML" in prompt
+    assert "best2048" in prompt
+    assert "【L0 本次变更（必保）】" in prompt
+
+
+async def test_generate_section_patch_full_parent_only_on_retry(monkeypatch):
+    """首次只送受影响区块；重试时才追加完整父页面，且仍要求只输出目标区块。"""
+    service = _patch(monkeypatch, HTML)
+    parent = "<!DOCTYPE html><html><body><main>FULL_PARENT_TOKEN</main></body></html>"
+    args = (
+        "修复动画",
+        {"summary": "小改", "steps": []},
+        {"title": "2048", "sections": [{"key": "tiles", "name": "棋子"}]},
+        [{"op": "update", "key": "tiles"}],
+        '<section id="tiles">旧动画</section>',
+        "",
+    )
+    await studio_ai.generate_section_patch(*args)
+    first_prompt = service.requests[0].messages[1].content
+    assert "FULL_PARENT_TOKEN" not in first_prompt
+
+    await studio_ai.generate_section_patch(*args, parent_html=parent)
+    retry_prompt = service.requests[1].messages[1].content
+    assert "FULL_PARENT_TOKEN" in retry_prompt
+    assert "仍然只输出本次需要替换的区块" in retry_prompt
+    assert "只输出 add/update 区块" in retry_prompt

@@ -485,6 +485,7 @@ def _context_inputs(
     outline: Optional[Dict[str, Any]] = None,
     parent_html: Optional[str] = None,
     tool_results: str = "",
+    feature_contract_labels: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """把阶段输入收敛成 ChangeContext 可消费的单一结构。"""
     return {
@@ -492,9 +493,20 @@ def _context_inputs(
         "plan": {"summary": plan_summary, "steps": []} if plan_summary else None,
         "outline": outline,
         "parent_html": parent_html,
+        # 父版本功能契约：在 L0 作为「必须保留」的硬约束，不参与裁剪。
+        "feature_contract": list(feature_contract_labels or []) or None,
         # 恢复生成：已执行写工具的结果摘要进入 L3，避免模型重复调用。
         "tool_results_text": tool_results,
     }
+
+
+def _parent_contract_labels(base_version: Optional[Studio_versions]) -> List[str]:
+    """父版本功能清单：生成时作为「必须保留」的合同，而不是事后检查。"""
+    if base_version is None:
+        return []
+    return feature_contract.feature_labels(
+        feature_contract.snapshot_from_version(base_version)
+    )
 
 
 async def _resume_tool_context(
@@ -511,12 +523,42 @@ async def _resume_tool_context(
 
 
 def _mark_generation(
-    manifest: Optional[Dict[str, Any]], mode: str, reason: Optional[str]
+    manifest: Optional[Dict[str, Any]],
+    mode: str,
+    reason: Optional[str],
+    *,
+    stage: str = "artifact",
+    previous: Optional[Dict[str, Any]] = None,
+    outline_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """按阶段写生成方式与回退原因，并保留前一阶段（outline）的记录。
+
+    旧键 ``generation_mode`` / ``fallback_reason`` 继续写入，保证既有读取方兼容；
+    新键 ``<stage>_generation_mode`` / ``<stage>_fallback_reason`` 让每个阶段的原因
+    都可审计，不会因后一阶段整份覆盖而丢失。产物阶段还会补记请求携带的
+    Outline 生成路径，便于在变更单不在同一行时仍能追溯。
+    """
     result = dict(manifest or {})
+    for key in ("outline_generation_mode", "outline_fallback_reason"):
+        if key in (previous or {}) and key not in result:
+            result[key] = previous[key]
+    if outline_mode and "outline_generation_mode" not in result:
+        result["outline_generation_mode"] = outline_mode
+    result[f"{stage}_generation_mode"] = mode
+    result[f"{stage}_fallback_reason"] = reason
     result["generation_mode"] = mode
     result["fallback_reason"] = reason
     return result
+
+
+def _needs_confirmation(
+    pending: Dict[str, Any], *, iteration_id: Optional[int] = None
+) -> ConflictError:
+    """需要用户确认才能发布时返回 409，details.pending 说明确认类型。"""
+    details: Dict[str, Any] = {"pending": pending}
+    if iteration_id is not None:
+        details["iteration_id"] = iteration_id
+    return ConflictError(error_codes.STUDIO_CHANGE_NEEDS_CONFIRMATION, details=details)
 
 
 def _resolve_change_kind(data: Any, **kwargs: Any) -> str:
@@ -564,6 +606,75 @@ async def _check_feature_contract(
     return current, coverage
 
 
+async def _previous_iteration_manifest(
+    db: AsyncSession, *, iteration_id: Optional[int], user_id: str, project_id: int
+) -> Optional[Dict[str, Any]]:
+    """读取已落库的变更单清单，用于保留 outline 阶段的生成方式与回退原因。"""
+    if iteration_id is None:
+        return None
+    iteration = await StudioIterationsService(db).get_iteration(
+        iteration_id, user_id=user_id, project_id=project_id
+    )
+    if iteration is None:
+        return None
+    manifest = iteration.context_manifest_dict()
+    return manifest if isinstance(manifest, dict) else None
+
+
+async def _persist_pending_iteration(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    change_kind: str,
+    generation_mode: str,
+    requirement: str,
+    revision_note: Optional[str],
+    plan_summary: str,
+    outline: Optional[Dict[str, Any]],
+    parent_version_id: Optional[int],
+    feature_snapshot: Optional[Dict[str, Any]],
+    feature_coverage: Optional[Dict[str, Any]],
+    manifest: Dict[str, Any],
+    pending: Dict[str, Any],
+) -> int:
+    """待用户确认时先落库变更单（含上下文清单与功能覆盖），但不写版本。"""
+    merged_manifest = dict(manifest or {})
+    merged_manifest["pending_confirmation"] = pending
+    if feature_coverage is not None:
+        merged_manifest["feature_contract"] = feature_coverage
+    fields: Dict[str, Any] = {
+        "change_kind": change_kind,
+        "generation_mode": generation_mode,
+        "requirement": requirement,
+        "revision_note": revision_note,
+        "plan": {"summary": plan_summary, "steps": []},
+        "parent_version_id": parent_version_id,
+        "context_manifest": merged_manifest,
+    }
+    if outline is not None:
+        fields["outline"] = outline
+    if feature_snapshot is not None:
+        fields["feature_snapshot"] = {
+            "snapshot": feature_snapshot,
+            "coverage": feature_coverage,
+        }
+    iterations = StudioIterationsService(db)
+    if iteration_id is not None:
+        iteration = await iterations.update_iteration(
+            iteration_id, user_id=user_id, project_id=project_id, **fields
+        )
+        if iteration is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    else:
+        iteration = await iterations.create_iteration(
+            user_id=user_id, project_id=project_id, **fields
+        )
+    await _commit(db)
+    return iteration.id
+
+
 async def _generate_artifact(
     orchestrator: Any,
     *,
@@ -576,64 +687,112 @@ async def _generate_artifact(
     change_kind: str,
     requested_mode: Optional[str] = None,
     tool_results: str = "",
-) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
-    """revision 时优先分节替换，失败回退整份生成；返回 HTML 与生成轨迹。"""
+) -> Dict[str, Any]:
+    """revision 优先分节替换；失败自动带完整旧页重试，仍失败则要求用户确认。
+
+    返回 ``{html, generation_mode, fallback_reason, context_manifest,
+    pending_confirmation}``；``pending_confirmation`` 非空表示未生成产物，调用方
+    必须写入变更单并返回 409，不能静默整页重做。
+    """
     plan = {"summary": plan_summary, "steps": []}
-    context_inputs = _context_inputs(
-        project_name=project_name,
-        plan_summary=plan_summary,
-        outline=outline,
-        parent_html=base_version.artifact_html if base_version else None,
-        tool_results=tool_results,
+    parent_html_raw = base_version.artifact_html if base_version else None
+    contract_labels = _parent_contract_labels(base_version)
+    effective_plan_summary = plan_summary or (
+        (base_version.plan_summary or "") if base_version else ""
     )
 
-    async def full(reason: Optional[str]) -> Tuple[str, str, Optional[str], Optional[Dict[str, Any]]]:
+    def context_inputs(parent_html: Optional[str] = parent_html_raw) -> Dict[str, Any]:
+        return _context_inputs(
+            project_name=project_name,
+            plan_summary=effective_plan_summary,
+            outline=outline,
+            parent_html=parent_html,
+            tool_results=tool_results,
+            feature_contract_labels=contract_labels,
+        )
+
+    def pending(reason: str) -> Dict[str, Any]:
+        return {
+            "html": None,
+            "generation_mode": "fallback",
+            "fallback_reason": reason,
+            "context_manifest": orchestrator.last_context_manifest,
+            "pending_confirmation": {"type": "full_rebuild", "reason": reason},
+        }
+
+    async def full(reason: Optional[str]) -> Dict[str, Any]:
         html = await orchestrator.artifact(
             requirement, plan, outline,
             profile=profile,
-            context=base_version.artifact_html if base_version else None,
+            context=parent_html_raw,
             base_version_id=base_version.id if base_version else None,
-            change_inputs=context_inputs,
+            change_inputs=context_inputs(),
         )
-        return html, ("fallback" if reason else "full"), reason, orchestrator.last_context_manifest
+        return {
+            "html": html,
+            "generation_mode": "fallback" if reason else "full",
+            "fallback_reason": reason,
+            "context_manifest": orchestrator.last_context_manifest,
+            "pending_confirmation": None,
+        }
 
     if change_kind != "revision" or base_version is None or requested_mode == "full":
         return await full(None)
     if requested_mode == "fallback":
+        # 整页重做必须由用户显式确认（前端在 409 后带 generation_mode=fallback 重发）。
         return await full("requested_fallback")
     parent_outline = loads_json(base_version.outline_json)
     if not isinstance(parent_outline, dict):
-        return await full("parent_outline_missing")
-    parent_html = base_version.artifact_html
+        return pending("parent_outline_missing")
+    parent_html = parent_html_raw or ""
     marker_adapter = None
     if not artifact_patching.has_valid_section_markers(parent_html):
         try:
             parent_html = artifact_patching.ensure_section_markers(parent_html)
             marker_adapter = "lazy_injection"
-            context_inputs["parent_html"] = parent_html
         except artifact_patching.SectionMarkerError:
-            return await full("parent_missing_markers")
+            return pending("parent_missing_markers")
 
     operations = artifact_patching.diff_outline(parent_outline, outline)
     if not operations:
-        return await full("no_affected_sections")
+        # Outline 无实质变化：直接沿用父页面，不做整页重做，也不再调用模型。
+        manifest: Dict[str, Any] = {
+            "stage": "artifact",
+            "no_affected_sections": True,
+            "affected_sections": [],
+        }
+        if marker_adapter:
+            manifest["marker_adapter"] = marker_adapter
+        return {
+            "html": parent_html,
+            "generation_mode": "section_patch",
+            "fallback_reason": None,
+            "context_manifest": manifest,
+            "pending_confirmation": None,
+        }
     replacements = [operation for operation in operations if operation["op"] in {"add", "update"}]
     if not replacements:
         try:
             html = artifact_patching.apply_section_patch(parent_html, {}, operations)
         except (artifact_patching.SectionPatchError, artifact_patching.SectionMarkerError) as exc:
-            logger.warning("确定性删除失败，回退整份生成：%s", exc)
-            return await full(f"section_patch_failed:{exc}")
-        manifest: Dict[str, Any] = {
+            logger.warning("确定性删除失败，需要用户确认整页重做：%s", exc)
+            return pending(f"section_patch_failed:{exc}")
+        manifest = {
             "stage": "artifact",
             "deterministic_removal": True,
             "affected_sections": [operation["key"] for operation in operations],
         }
         if marker_adapter:
             manifest["marker_adapter"] = marker_adapter
-        return html, "section_patch", None, manifest
+        return {
+            "html": html,
+            "generation_mode": "section_patch",
+            "fallback_reason": None,
+            "context_manifest": manifest,
+            "pending_confirmation": None,
+        }
     if len(replacements) > artifact_patching.MAX_PATCH_SECTIONS:
-        return await full("too_many_affected_sections")
+        return pending("too_many_affected_sections")
 
     parent_sections = {
         section.key: section
@@ -644,28 +803,40 @@ async def _generate_artifact(
         for operation in replacements
         if operation["key"] in parent_sections
     )
-    try:
-        raw = await orchestrator.section_patch(
-            requirement,
-            plan,
-            outline,
-            operations,
-            affected_html,
-            artifact_patching.extract_design_tokens(parent_html),
-            profile=profile,
-            change_inputs=context_inputs,
-        )
-        fragments = artifact_patching.parse_section_fragments(raw)
-        html = artifact_patching.apply_section_patch(parent_html, fragments, operations)
-        manifest = orchestrator.last_context_manifest or {}
-        if marker_adapter:
-            manifest["marker_adapter"] = marker_adapter
-        return html, "section_patch", None, manifest
-    except (artifact_patching.SectionPatchError, artifact_patching.SectionMarkerError) as exc:
-        logger.warning("分节替换失败，回退整份生成：%s", exc)
-        return await full(f"section_patch_failed:{exc}")
-    except AppError:
-        raise
+    last_error: Optional[Exception] = None
+    # 第一次只带受影响区块；失败后自动带完整旧页重试一次，但输出仍只允许目标区块。
+    for attempt in (1, 2):
+        try:
+            raw = await orchestrator.section_patch(
+                requirement,
+                plan,
+                outline,
+                operations,
+                affected_html,
+                artifact_patching.extract_design_tokens(parent_html),
+                profile=profile,
+                change_inputs=context_inputs(parent_html),
+                parent_html=parent_html if attempt == 2 else None,
+            )
+            fragments = artifact_patching.parse_section_fragments(raw)
+            html = artifact_patching.apply_section_patch(parent_html, fragments, operations)
+            manifest = orchestrator.last_context_manifest or {}
+            manifest["section_patch_attempts"] = attempt
+            if marker_adapter:
+                manifest["marker_adapter"] = marker_adapter
+            return {
+                "html": html,
+                "generation_mode": "section_patch",
+                "fallback_reason": None,
+                "context_manifest": manifest,
+                "pending_confirmation": None,
+            }
+        except (artifact_patching.SectionPatchError, artifact_patching.SectionMarkerError) as exc:
+            last_error = exc
+            logger.warning("分节替换第 %d 次失败：%s", attempt, exc)
+        except AppError:
+            raise
+    return pending(f"section_patch_failed:{last_error}")
 
 
 async def _persist_usage(
@@ -949,6 +1120,7 @@ def _outline_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "base_version_id": data.base_version_id,
         "change_kind": data.change_kind,
         "build_id": kwargs.get("build_id"),
+        "allow_full_rebuild": data.allow_full_rebuild,
     }
 
 
@@ -969,6 +1141,7 @@ def _artifact_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "change_kind": data.change_kind,
         "generation_mode": data.generation_mode,
         "outline_mode": data.outline_mode,
+        "confirm_feature_removal": data.confirm_feature_removal,
         "build_id": kwargs.get("build_id"),
     }
 
@@ -1962,62 +2135,97 @@ async def outline(
             )
             outline_mode = "full"
             fallback_reason: Optional[str] = None
+            # 修改意见入口通常不带计划：退回父版本计划摘要，避免常驻上下文计划为空。
+            plan_summary = data.plan_summary or (
+                (base_version.plan_summary or "") if base_version else ""
+            )
             parent_outline = loads_json(base_version.outline_json) if base_version else None
+            allow_full = bool(data.allow_full_rebuild)
             use_patch = (
                 change_kind == "revision"
                 and base_version is not None
                 and isinstance(parent_outline, dict)
+                and not allow_full
             )
-            if change_kind == "revision" and base_version is not None and not use_patch:
+            if change_kind == "revision" and base_version is not None and allow_full:
+                # 用户已确认整页重做：显式走全量，并在清单里保留回退原因。
                 outline_mode = "fallback"
-                fallback_reason = "parent_outline_missing"
+                fallback_reason = "requested_fallback"
+            elif change_kind == "revision" and base_version is not None and not use_patch:
+                # 没有父 Outline 就无法增量：要求用户确认整页重做，不静默全量。
+                raise _needs_confirmation(
+                    {"type": "full_rebuild", "reason": "parent_outline_missing"},
+                    iteration_id=iteration_id,
+                )
             try:
                 if use_patch:
-                    try:
-                        raw_patch = await orchestrator.outline_patch(
-                            data.requirement,
-                            parent_outline,
-                            revision_note=data.plan_summary,
-                            profile=data.profile,
-                            change_inputs=_context_inputs(
-                                project_name=project.name,
-                                plan_summary=data.plan_summary,
-                                outline=parent_outline,
-                                parent_html=base_version.artifact_html,
-                            ),
-                        )
-                        operations = artifact_patching.validate_outline_patch(
-                            parent_outline, raw_patch, data.requirement
-                        )
-                        payload = validate_outline_payload(
-                            artifact_patching.apply_outline_patch(parent_outline, operations)
-                        )
-                        outline_mode = "outline_patch"
-                        context_manifest = orchestrator.last_context_manifest
-                    except (artifact_patching.OutlinePatchError, ValueError) as exc:
-                        logger.warning("Outline 增量补丁失败，回退全量：%s", exc)
-                        outline_mode = "fallback"
-                        fallback_reason = f"outline_patch_failed:{exc}"
-                        raw = await orchestrator.outline(
-                            data.requirement,
-                            {"summary": data.plan_summary, "steps": []},
-                            profile=data.profile,
-                            change_inputs=_context_inputs(
-                                project_name=project.name,
-                                plan_summary=data.plan_summary,
-                                parent_html=base_version.artifact_html,
-                            ),
-                        )
-                        context_manifest = orchestrator.last_context_manifest
+                    last_patch_error: Optional[Exception] = None
+                    for attempt in (1, 2):
+                        try:
+                            raw_patch = await orchestrator.outline_patch(
+                                data.requirement,
+                                parent_outline,
+                                revision_note=plan_summary or data.requirement,
+                                profile=data.profile,
+                                change_inputs=_context_inputs(
+                                    project_name=project.name,
+                                    plan_summary=plan_summary,
+                                    outline=parent_outline,
+                                    parent_html=base_version.artifact_html,
+                                    feature_contract_labels=_parent_contract_labels(base_version),
+                                ),
+                            )
+                            operations = artifact_patching.validate_outline_patch(
+                                parent_outline, raw_patch, data.requirement
+                            )
+                            payload = validate_outline_payload(
+                                artifact_patching.apply_outline_patch(parent_outline, operations)
+                            )
+                            outline_mode = "outline_patch"
+                            context_manifest = orchestrator.last_context_manifest
+                            if attempt == 2:
+                                context_manifest = dict(context_manifest or {})
+                                context_manifest["outline_patch_attempts"] = attempt
+                            break
+                        except (artifact_patching.OutlinePatchError, ValueError) as exc:
+                            last_patch_error = exc
+                            logger.warning("Outline 增量补丁第 %d 次失败：%s", attempt, exc)
+                    if payload is None:
+                        pending = {
+                            "type": "full_rebuild",
+                            "reason": f"outline_patch_failed:{last_patch_error}",
+                        }
+                        if iteration_id is not None:
+                            await StudioIterationsService(db).update_iteration(
+                                iteration_id,
+                                user_id=current_user.id,
+                                project_id=project_id,
+                                generation_mode="fallback",
+                                context_manifest=_mark_generation(
+                                    orchestrator.last_context_manifest,
+                                    "fallback",
+                                    pending["reason"],
+                                    stage="outline",
+                                    previous=await _previous_iteration_manifest(
+                                        db,
+                                        iteration_id=iteration_id,
+                                        user_id=current_user.id,
+                                        project_id=project_id,
+                                    ),
+                                ),
+                            )
+                            await _commit(db)
+                        raise _needs_confirmation(pending, iteration_id=iteration_id)
                 else:
                     raw = await orchestrator.outline(
                         data.requirement,
-                        {"summary": data.plan_summary, "steps": []},
+                        {"summary": plan_summary, "steps": []},
                         profile=data.profile,
                         change_inputs=_context_inputs(
                             project_name=project.name,
-                            plan_summary=data.plan_summary,
+                            plan_summary=plan_summary,
                             parent_html=base_version.artifact_html if base_version else None,
+                            feature_contract_labels=_parent_contract_labels(base_version),
                         ),
                     )
                     context_manifest = orchestrator.last_context_manifest
@@ -2031,9 +2239,6 @@ async def outline(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio outline failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
-            if payload is not None and context_manifest is not None:
-                context_manifest["outline_generation_mode"] = outline_mode
-                context_manifest["fallback_reason"] = fallback_reason
 
         if payload is None:
             try:
@@ -2042,15 +2247,41 @@ async def outline(
                 raise ProviderError(
                     error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
                 ) from exc
-            if context_manifest is not None:
-                context_manifest["outline_generation_mode"] = outline_mode
-                context_manifest["fallback_reason"] = fallback_reason
+        if base_version is not None and outline_mode != "outline_patch":
+            # 全量重建后把父版本功能并入新 Outline：未明确要求删除的旧功能默认保留。
+            before = payload.model_dump()
+            merged = feature_contract.merge_parent_features(
+                before,
+                feature_contract.snapshot_from_version(base_version),
+                requirement=data.requirement,
+                revision_note=data.requirement,
+            )
+            after = merged.get("features") or []
+            if after != before.get("features"):
+                payload = validate_outline_payload(merged)
+                context_manifest = dict(context_manifest or {})
+                context_manifest["parent_features_merged"] = len(after) - len(
+                    before.get("features") or []
+                )
+        context_manifest = _mark_generation(
+            context_manifest,
+            outline_mode,
+            fallback_reason,
+            stage="outline",
+            previous=await _previous_iteration_manifest(
+                db,
+                iteration_id=iteration_id,
+                user_id=current_user.id,
+                project_id=project_id,
+            ),
+        )
         if iteration_id is not None:
             await StudioIterationsService(db).update_iteration(
                 iteration_id,
                 user_id=current_user.id,
                 project_id=project_id,
                 outline=payload.model_dump(),
+                generation_mode=outline_mode,
                 context_manifest=context_manifest,
             )
             await _commit(db)
@@ -2141,6 +2372,7 @@ async def artifact(
     replay_response: Optional[BuildResponse] = None
     feature_snapshot: Optional[Dict[str, Any]] = None
     feature_coverage: Optional[Dict[str, Any]] = None
+    pending_confirmation: Optional[Dict[str, Any]] = None
 
     async with _BuildStage(
         ctx, "artifact", *_STAGE_TEXT["artifact"],
@@ -2162,7 +2394,7 @@ async def artifact(
             if orchestrator.handoffs is not None:
                 await orchestrator.handoffs.approve_pending()
             try:
-                artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                generated = await _generate_artifact(
                     orchestrator,
                     project_name=project.name,
                     requirement=data.requirement,
@@ -2183,6 +2415,11 @@ async def artifact(
             except Exception as exc:  # noqa: BLE001
                 logger.error("Studio artifact failed: %s", type(exc).__name__)
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+            artifact_html = generated["html"]
+            generation_mode = generated["generation_mode"]
+            fallback_reason = generated["fallback_reason"]
+            context_manifest = generated["context_manifest"]
+            pending_confirmation = generated["pending_confirmation"]
             model = provider.model if provider is not None else "mock-fixed-v1"
             feature_snapshot, feature_coverage = await _check_feature_contract(
                 orchestrator,
@@ -2191,6 +2428,49 @@ async def artifact(
                 outline=data.outline.model_dump(),
                 base_version=base_version,
             )
+
+        if pending_confirmation is not None or feature_contract.requires_confirmation(
+            feature_coverage, user_confirmed=data.confirm_feature_removal
+        ):
+            pending = pending_confirmation or {
+                "type": "feature_removal",
+                "removed": [
+                    str(item.get("label") or "")
+                    for item in (feature_coverage or {}).get("unexplained_removals") or []
+                ],
+            }
+            iteration_id = await _persist_pending_iteration(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                iteration_id=iteration_id,
+                change_kind=change_kind,
+                generation_mode=generation_mode,
+                requirement=data.requirement,
+                revision_note=data.revision_note,
+                plan_summary=data.plan_summary,
+                outline=data.outline.model_dump(),
+                parent_version_id=base_version.id if base_version else None,
+                feature_snapshot=feature_snapshot,
+                feature_coverage=feature_coverage,
+                manifest=_mark_generation(
+                    context_manifest,
+                    generation_mode,
+                    fallback_reason,
+                    previous=await _previous_iteration_manifest(
+                        db,
+                        iteration_id=iteration_id,
+                        user_id=current_user.id,
+                        project_id=project_id,
+                    ),
+                    outline_mode=data.outline_mode,
+                ),
+                pending=pending,
+            )
+            raise _needs_confirmation(pending, iteration_id=iteration_id)
+        if data.confirm_feature_removal and feature_coverage is not None:
+            if feature_coverage.get("action") not in ("pass", "confirmed"):
+                feature_contract.mark_user_confirmed(feature_coverage)
 
         try:
             artifact_html = validate_artifact_html(artifact_html)
@@ -2267,7 +2547,18 @@ async def artifact(
                     "coverage": feature_coverage,
                 }
             if context_manifest or feature_coverage is not None:
-                manifest = _mark_generation(context_manifest, generation_mode, fallback_reason)
+                manifest = _mark_generation(
+                    context_manifest,
+                    generation_mode,
+                    fallback_reason,
+                    previous=await _previous_iteration_manifest(
+                        db,
+                        iteration_id=iteration_id,
+                        user_id=current_user.id,
+                        project_id=project_id,
+                    ),
+                    outline_mode=data.outline_mode,
+                )
                 if feature_coverage is not None:
                     manifest["feature_contract"] = feature_coverage
                 iteration_fields["context_manifest"] = manifest
@@ -2607,6 +2898,7 @@ async def change(
     fallback_reason: Optional[str] = None
     feature_snapshot: Optional[Dict[str, Any]] = None
     feature_coverage: Optional[Dict[str, Any]] = None
+    pending_confirmation: Optional[Dict[str, Any]] = None
 
     async with _BuildStage(
         ctx,
@@ -2644,7 +2936,7 @@ async def change(
                 if orchestrator.handoffs is not None:
                     await orchestrator.handoffs.approve_pending()
                 try:
-                    artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                    generated = await _generate_artifact(
                         orchestrator,
                         project_name=project.name,
                         requirement=data.requirement,
@@ -2665,14 +2957,63 @@ async def change(
                 except Exception as exc:  # noqa: BLE001
                     logger.error("Studio change failed: %s", type(exc).__name__)
                     raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
+                artifact_html = generated["html"]
+                generation_mode = generated["generation_mode"]
+                fallback_reason = generated["fallback_reason"]
+                context_manifest = generated["context_manifest"]
+                pending_confirmation = generated["pending_confirmation"]
                 model = provider.model if provider is not None else "mock-fixed-v1"
-                feature_snapshot, feature_coverage = await _check_feature_contract(
-                    orchestrator,
+                if generated["pending_confirmation"] is None:
+                    # 没有产物时不做功能覆盖检查，避免为必然不发布的变更多花一次模型调用。
+                    feature_snapshot, feature_coverage = await _check_feature_contract(
+                        orchestrator,
+                        requirement=data.requirement,
+                        revision_note=data.revision_note,
+                        outline=data.outline.model_dump(),
+                        base_version=base_version,
+                    )
+
+            # 未解释的旧功能移除必须由用户确认后才能发布，不能只追加警告。
+            if pending_confirmation is not None or feature_contract.requires_confirmation(
+                feature_coverage, user_confirmed=data.confirm_feature_removal
+            ):
+                pending = pending_confirmation or {
+                    "type": "feature_removal",
+                    "removed": [
+                        str(item.get("label") or "")
+                        for item in (feature_coverage or {}).get("unexplained_removals") or []
+                    ],
+                }
+                iteration_id = await _persist_pending_iteration(
+                    db,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    iteration_id=iteration_id,
+                    change_kind=change_kind,
+                    generation_mode=generation_mode,
                     requirement=data.requirement,
                     revision_note=data.revision_note,
+                    plan_summary=data.plan_summary
+                    or (base_version.plan_summary if base_version else ""),
                     outline=data.outline.model_dump(),
-                    base_version=base_version,
+                    parent_version_id=base_version.id if base_version else None,
+                    feature_snapshot=feature_snapshot,
+                    feature_coverage=feature_coverage,
+                    manifest=_mark_generation(
+                        context_manifest or {},
+                        generation_mode,
+                        fallback_reason,
+                        previous=(await _previous_iteration_manifest(
+                            db, iteration_id=iteration_id, user_id=current_user.id, project_id=project_id
+                        )),
+                        outline_mode=data.outline_mode,
+                    ),
+                    pending=pending,
                 )
+                raise _needs_confirmation(pending, iteration_id=iteration_id)
+            if data.confirm_feature_removal and feature_coverage is not None:
+                if feature_coverage.get("action") not in ("pass", "confirmed"):
+                    feature_contract.mark_user_confirmed(feature_coverage)
 
             try:
                 artifact_html = validate_artifact_html(artifact_html)
@@ -2737,7 +3078,15 @@ async def change(
                 "snapshot": feature_snapshot,
                 "coverage": feature_coverage,
             }
-        manifest = _mark_generation(context_manifest, generation_mode, fallback_reason)
+        manifest = _mark_generation(
+            context_manifest,
+            generation_mode,
+            fallback_reason,
+            previous=await _previous_iteration_manifest(
+                db, iteration_id=iteration_id, user_id=current_user.id, project_id=project_id
+            ),
+            outline_mode=data.outline_mode,
+        )
         if feature_coverage is not None:
             manifest["feature_contract"] = feature_coverage
         iteration_fields["context_manifest"] = manifest
@@ -3381,7 +3730,7 @@ async def _resume_artifact(
                 resume_aliases=tool_context["blocked_aliases"],
             )
             try:
-                artifact_html, generation_mode, fallback_reason, context_manifest = await _generate_artifact(
+                generated = await _generate_artifact(
                     orchestrator,
                     project_name=project.name,
                     requirement=iteration.requirement,
@@ -3403,6 +3752,15 @@ async def _resume_artifact(
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
     finally:
         await _save_resume_usage(db, user.id, "artifact", usage_token)
+    if generated["pending_confirmation"] is not None:
+        # 恢复生成同样不能静默整页重做：交由调用方在界面上确认。
+        raise _needs_confirmation(
+            generated["pending_confirmation"], iteration_id=iteration.id
+        )
+    artifact_html = generated["html"]
+    generation_mode = generated["generation_mode"]
+    fallback_reason = generated["fallback_reason"]
+    context_manifest = generated["context_manifest"]
     try:
         artifact_html = validate_artifact_html(artifact_html)
     except ValueError as exc:
@@ -3447,7 +3805,14 @@ async def _resume_artifact(
         user_id=user.id,
         project_id=project.id,
         summary=label,
-        context_manifest=_mark_generation(context_manifest, generation_mode, fallback_reason),
+        context_manifest=_mark_generation(
+            context_manifest,
+            generation_mode,
+            fallback_reason,
+            previous=iteration.context_manifest_dict()
+            if isinstance(iteration.context_manifest_dict(), dict)
+            else None,
+        ),
     )
     await _commit(db)
     return version.id

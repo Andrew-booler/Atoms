@@ -95,7 +95,23 @@ SECTION_PATCH_SYSTEM = """你是前端增量修改助手。只输出本次真正
 2. 只输出受影响的 add/update 区块；remove 由确定性逻辑删除，不要输出删除块。
 3. 保留父产物已有视觉语言与设计令牌，不要引入外部资源。
 4. 区块内部必须是合法 HTML 片段，不要包含 <html>、<head> 或 <body>。
+5. 未在本次需求中要求删除的旧功能必须原样保留；父页面只读参考，不要整页重写。
 """
+
+#: 回退整份生成时父页面进入提示词的上限；超出只送前缀并显式标注已截断。
+ARTIFACT_PARENT_MAX_CHARS = 8000
+#: 分节替换重试时“完整父页面”的上限，避免把父页面挤满上下文预算。
+SECTION_PARENT_MAX_CHARS = 4000
+
+
+def _clip(text: Optional[str], limit: int, note: str) -> str:
+    """按字符上限裁剪父页面文本，并显式标注已截断。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit] + f"\n…（{note}已截断）"
 
 
 def _with_role(system: str, role_instruction: Optional[str]) -> str:
@@ -562,12 +578,25 @@ async def generate_section_patch(
     *,
     profile: Optional[str] = None,
     change_context: Optional[str] = None,
+    parent_html: Optional[str] = None,
     role_instruction: Optional[str] = None,
 ) -> str:
-    """只为受影响分节生成替换块，输出由确定性逻辑应用到父 HTML。"""
+    """只为受影响分节生成替换块，输出由确定性逻辑应用到父 HTML。
+
+    ``parent_html`` 只在“分节失败后带完整旧页重试”时传入：模型仍被要求只输出
+    目标区块，完整父页面仅作为只读参考，用于保持视觉与未受影响区块一致。
+    """
     change_block = ""
     if change_context:
         change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    parent_block = ""
+    clipped_parent = _clip(parent_html, SECTION_PARENT_MAX_CHARS, "完整父页面")
+    if clipped_parent:
+        parent_block = (
+            "\n完整父页面（只读参考：保持视觉与未受影响区块一致；"
+            "仍然只输出本次需要替换的区块，不要整页重写）：\n"
+            f"{clipped_parent}\n"
+        )
     user = f"""只修改下面这些受影响的顶层区块，输出带 atoms:section 标记的替换块。
 
 需求：{requirement}
@@ -578,7 +607,7 @@ async def generate_section_patch(
 {affected_html}
 必要设计令牌：
 {design_tokens or "无，沿用父产物现有样式"}
-{change_block}
+{parent_block}{change_block}
 
 只输出 add/update 区块，每个区块使用父 Outline 的 key 作为标记 id。"""
     return await _gentxt(
@@ -608,6 +637,14 @@ async def generate_artifact(
         context_block = (
             "\n需要在其基础上修改的现有 HTML（保持单文件、无外部依赖）：\n"
             f"{context}\n"
+        )
+    elif context:
+        # 分层上下文只带相关分节；整份回退生成时父页面本身必须进入提示词，
+        # 否则模型看不到旧页面结构，会把修改做成整页重写。
+        context_block = (
+            "\n父版本完整 HTML（只读参考：保持其中未被要求删除的功能、数据与视觉；"
+            "本次只改需求涉及的部分）：\n"
+            f"{_clip(context, ARTIFACT_PARENT_MAX_CHARS, '父版本 HTML')}\n"
         )
     tools_block = ""
     if tools_context and not change_context:

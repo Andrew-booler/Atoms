@@ -372,10 +372,28 @@ async def test_integration_12_revision_creates_new_version(client):
             "revision_note": note,
         },
     )
-    assert second.status_code == 200
-    data = second.json()
+    # 父产物结构与新 Outline 不一致时不再静默整页重做，先要求用户确认。
+    assert second.status_code == 409
+    assert second.json()["code"] == "STUDIO_CHANGE_NEEDS_CONFIRMATION"
+    assert second.json()["details"]["pending"]["type"] == "full_rebuild"
+    confirmed = await client.post(
+        f"{API}/projects/{pid}/artifact",
+        json={
+            "requirement": note,
+            "plan_summary": "",
+            "outline": rev_outline,
+            "base_version_id": base_id,
+            "revision_note": note,
+            "generation_mode": "fallback",
+            # 整页重做会替换旧结构：功能移除同样需要显式确认。
+            "confirm_feature_removal": True,
+        },
+    )
+    assert confirmed.status_code == 200
+    data = confirmed.json()
     assert data["version"]["version_no"] == 2
     assert "迭代自 v1" in data["version"]["label"]
+    assert data["generation_mode"] == "fallback"
 
     detail = (await client.get(f"{API}/projects/{pid}")).json()
     assert detail["project"]["current_version"] == 2

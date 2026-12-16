@@ -24,12 +24,35 @@ _REMOVAL_WORDS = (
 )
 _CLAUSE_RE = re.compile(r"[。；;！!？?\n]+")
 _KEY_RE = re.compile(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+")
+#: 归一化匹配只保留字母、数字与汉字，丢掉标点/空白，降低中文改写造成的假移除。
+_NORM_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+_INTERACTION_PREFIXES = ("交互：", "交互:")
 
 
 def feature_key(label: str, fallback: str = "feature") -> str:
     """把功能文案收敛成稳定 key；中英文都保留，空白与标点转短横线。"""
     key = _KEY_RE.sub("-", str(label or "")).strip("-").lower()
     return key or fallback
+
+
+def normalize_label(label: str) -> str:
+    """功能文案归一化：去标点/空白、去「交互：」前缀并小写，用于宽松匹配。"""
+    text = str(label or "").strip()
+    for prefix in _INTERACTION_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix) :]
+            break
+    return _NORM_RE.sub("", text.lower())
+
+
+def _aliases(entry: Dict[str, Any]) -> set:
+    """一条功能的匹配别名集合：key 与 label 的归一化结果。"""
+    aliases = set()
+    for value in (entry.get("key"), entry.get("label")):
+        normalized = normalize_label(str(value or ""))
+        if normalized:
+            aliases.add(normalized)
+    return aliases
 
 
 def _normalize_entry(raw: Any, index: int) -> Optional[Dict[str, str]]:
@@ -126,24 +149,61 @@ def snapshot_from_version(version: Any) -> Optional[Dict[str, Any]]:
 
 
 def diff_features(parent: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
-    """按 key 对比两个快照，返回新增、移除、保留与改名。"""
+    """对比两个快照，返回新增、移除、保留与改名。
+
+    匹配先按 key 精确命中，再按归一化后的 key/label 宽松命中；中文改写或仅调换
+    标点时不会被误判为「移除」。一个当前功能只能匹配一条父功能。
+    """
     parent_features = [item for item in parent.get("features") or [] if isinstance(item, dict)]
     current_features = [item for item in current.get("features") or [] if isinstance(item, dict)]
-    parent_by = {str(item.get("key")): item for item in parent_features}
-    current_by = {str(item.get("key")): item for item in current_features}
 
-    added = [item for item in current_features if str(item.get("key")) not in parent_by]
-    removed = [item for item in parent_features if str(item.get("key")) not in current_by]
-    kept = [item for item in current_features if str(item.get("key")) in parent_by]
-    renamed = [
-        {
-            "key": item.get("key"),
-            "from": parent_by[str(item.get("key"))].get("label"),
-            "to": item.get("label"),
-        }
-        for item in kept
-        if parent_by[str(item.get("key"))].get("label") != item.get("label")
+    matched_parent: Dict[int, int] = {}
+    used_current: set = set()
+    # 第一轮按 key 精确匹配，保持历史语义；第二轮再放宽到归一化别名。
+    for index, item in enumerate(parent_features):
+        key = str(item.get("key") or "")
+        if not key:
+            continue
+        for current_index, candidate in enumerate(current_features):
+            if current_index in used_current:
+                continue
+            if str(candidate.get("key") or "") == key:
+                matched_parent[index] = current_index
+                used_current.add(current_index)
+                break
+    for index, item in enumerate(parent_features):
+        if index in matched_parent:
+            continue
+        aliases = _aliases(item)
+        if not aliases:
+            continue
+        for current_index, candidate in enumerate(current_features):
+            if current_index in used_current:
+                continue
+            if aliases & _aliases(candidate):
+                matched_parent[index] = current_index
+                used_current.add(current_index)
+                break
+
+    added = [
+        item for index, item in enumerate(current_features) if index not in used_current
     ]
+    removed = [
+        item for index, item in enumerate(parent_features) if index not in matched_parent
+    ]
+    kept = [current_features[matched_parent[index]] for index in range(len(parent_features)) if index in matched_parent]
+    renamed = []
+    for parent_index, current_index in matched_parent.items():
+        before = parent_features[parent_index]
+        after = current_features[current_index]
+        if str(before.get("key")) != str(after.get("key")) or before.get("label") != after.get("label"):
+            renamed.append(
+                {
+                    "key": after.get("key"),
+                    "from": before.get("label"),
+                    "to": after.get("label"),
+                }
+            )
     return {"added": added, "removed": removed, "kept": kept, "renamed": renamed}
 
 
@@ -234,9 +294,79 @@ def apply_confirmation(
     return coverage
 
 
+def requires_confirmation(
+    coverage: Optional[Dict[str, Any]], *, user_confirmed: bool = False
+) -> bool:
+    """未解释的移除是否需要用户确认后才能发布；已确认或无需确认时返回 False。"""
+    if user_confirmed or not coverage:
+        return False
+    if coverage.get("action") in ("pass", "confirmed"):
+        return False
+    return bool(coverage.get("unexplained_removals"))
+
+
+def mark_user_confirmed(coverage: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """记录「用户已确认保留本次移除」；只补审计字段，不改写原有判定。"""
+    if not coverage:
+        return coverage
+    coverage["user_confirmed"] = True
+    return coverage
+
+
+def feature_labels(snapshot: Optional[Dict[str, Any]]) -> List[str]:
+    """取快照中的功能文案，用于生成时的「必须保留」契约。"""
+    if not isinstance(snapshot, dict):
+        return []
+    labels: List[str] = []
+    for item in snapshot.get("features") or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        if label:
+            labels.append(label)
+    return labels
+
+
+def merge_parent_features(
+    outline: Optional[Dict[str, Any]],
+    parent_snapshot: Optional[Dict[str, Any]],
+    *,
+    requirement: str,
+    revision_note: str = "",
+) -> Dict[str, Any]:
+    """全量重建 Outline 后把父版本功能并入：未明确要求删除的旧功能默认保留。"""
+    if not isinstance(outline, dict):
+        return outline or {}
+    parent_labels = feature_labels(parent_snapshot)
+    if not parent_labels:
+        return outline
+    merged = dict(outline)
+    features = [str(item).strip() for item in outline.get("features") or [] if str(item).strip()]
+    text = f"{requirement}\n{revision_note or ''}".strip()
+    known = {normalize_label(item) for item in features}
+    known.discard("")
+    for entry in parent_snapshot.get("features") or []:
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get("label") or "").strip()
+        normalized = normalize_label(label)
+        if not label or not normalized or normalized in known:
+            continue
+        if _removal_intent(text, label) or _removal_intent(text, str(entry.get("key") or "")):
+            continue
+        if _still_present(entry, features):
+            continue
+        features.append(label)
+        known.add(normalized)
+        if len(features) >= MAX_FEATURES:
+            break
+    merged["features"] = features
+    return merged
+
+
 def warning_text(coverage: Optional[Dict[str, Any]]) -> str:
     """把疑似静默移除转成用户可见的显式说明；确认移除时不提示。"""
-    if not coverage or coverage.get("action") == "confirmed":
+    if not coverage or coverage.get("action") == "confirmed" or coverage.get("user_confirmed"):
         return ""
     labels = [
         str(entry.get("label") or "")

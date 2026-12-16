@@ -33,13 +33,29 @@ LAYER_BUDGETS: Dict[str, Dict[str, int]] = {
 TRIM_ORDER: Tuple[str, ...] = ("L3", "L1", "L2", "L0")
 
 STAGE_RULES: Dict[str, str] = {
-    "plan": "先理解本次需求与父版本；计划必须覆盖新增功能，并为父版本已有功能保留实现步骤。",
-    "outline": "保留父版本已有功能；新增功能与保留功能都写入 sections / interactions，不得静默删除。",
-    "artifact": "保留父版本已有功能；不得静默删除任何已有交互；只输出完整单文件 HTML，禁止外部资源。",
+    "plan": (
+        "修改类需求默认做最小改动：只规划本次目标；未在本次请求中要求移除的旧功能一律保留，"
+        "不得静默删除。"
+    ),
+    "outline": (
+        "修改类需求默认做最小改动，只调整目标区块；未在本次请求中要求移除的旧功能必须写入 "
+        "sections / interactions，不得静默删除。"
+    ),
+    "artifact": (
+        "只修改本次需求涉及的区块；未在本次请求中要求移除的旧功能与交互必须保留，"
+        "只输出完整单文件 HTML，禁止外部资源。"
+    ),
 }
 
 _SECTION_RE = re.compile(r"<section\b([^>]*)>(.*?)</section>", re.IGNORECASE | re.DOTALL)
 _MAIN_RE = re.compile(r"<main\b([^>]*)>(.*?)</main>", re.IGNORECASE | re.DOTALL)
+#: 优先按产物稳定标记切分：父产物使用 atoms:section，而不是语义 <section>。
+_ATOMS_SECTION_RE = re.compile(
+    r"<!--\s*atoms:section\s+id=\"?([A-Za-z0-9_\-\u4e00-\u9fff]+)\"?\s*-->"
+    r"(.*?)"
+    r"<!--\s*/atoms:section\s*-->",
+    re.DOTALL,
+)
 _HEADING_RE = re.compile(r"<h[1-3]\b[^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
 _WORD_RE = re.compile(r"[A-Za-z0-9_]{2,}")
@@ -185,16 +201,31 @@ def _build_l0(
     contract_text, contract_source = _feature_contract(outline)
     if feature_contract:
         contract_text = "；".join(str(item).strip() for item in feature_contract if str(item).strip())
-        contract_source = "explicit"
+        contract_source = "parent_snapshot"
+    parent_contract = "；".join(
+        str(item).strip() for item in (feature_contract or []) if str(item).strip()
+    )
+    plan_summary = _plan_summary(plan)
     items = [
         ContextItem("requirement", "本次需求", f"需求：{requirement.strip()}", estimate_tokens(requirement), mandatory=True),
+        ContextItem(
+            "parent_contract",
+            "必须保留的旧功能（父版本契约）",
+            f"必须保留的旧功能（父版本契约，除本次需求明确要求删除外不得移除）：{parent_contract}",
+            estimate_tokens(parent_contract),
+            mandatory=True,
+        ),
         ContextItem("features", "功能契约", f"功能契约（{contract_source}）：{contract_text}", estimate_tokens(contract_text)),
         ContextItem("rules", "生成规则", STAGE_RULES[stage], estimate_tokens(STAGE_RULES[stage])),
-        ContextItem("plan", "计划摘要", _plan_summary(plan), estimate_tokens(_plan_summary(plan))),
+        ContextItem("plan", "计划摘要", plan_summary, estimate_tokens(plan_summary)),
         ContextItem("outline", "Outline 紧凑版", _outline_compact(outline), estimate_tokens(_outline_compact(outline))),
     ]
-    total = sum(item.tokens for item in items)
-    # 固定裁剪顺序：Outline → 计划摘要 → 生成规则 → 功能契约；需求永不裁剪。
+    if not parent_contract:
+        # 没有父版本契约时该条为空，不占预算也不出现在提示词里。
+        next(item for item in items if item.key == "parent_contract").included = False
+    total = sum(item.tokens for item in items if item.included)
+    # 固定裁剪顺序：Outline → 计划摘要 → 生成规则 → 版本功能清单；
+    # 需求与父版本契约是硬约束，永不裁剪。
     for key in ("outline", "plan", "rules", "features"):
         if total <= budget:
             break
@@ -229,7 +260,19 @@ def _section_label(attrs: str, body: str, index: int) -> str:
 
 
 def _extract_sections(html: str) -> List[ContextItem]:
+    """按 atoms:section 标记切分父产物；历史产物再退回 <section>/<main>。"""
     source = html or ""
+    marked = list(_ATOMS_SECTION_RE.finditer(source))
+    if marked:
+        return [
+            ContextItem(
+                f"section-{index}",
+                match.group(1),
+                match.group(0),
+                estimate_tokens(match.group(0)),
+            )
+            for index, match in enumerate(marked, start=1)
+        ]
     matches = list(_SECTION_RE.finditer(source))
     if not matches:
         matches = list(_MAIN_RE.finditer(source))

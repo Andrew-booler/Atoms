@@ -113,6 +113,10 @@ class ControlledProvider(studio_output.MockOutputProvider):
         state["calls"].append({"stage": "section_patch", "kwargs": dict(kwargs)})
         if state.get("patch_mode") == "invalid_section":
             return "<div>没有稳定标记</div>"
+        if state.get("patch_mode") == "invalid_section_once":
+            # 第一次失败、第二次成功：用于验证「自动带完整旧页重试」。
+            state["patch_mode"] = ""
+            return "<div>没有稳定标记</div>"
         return await super().section_patch(
             requirement, plan, outline, operations, affected_html, design_tokens, **kwargs
         )

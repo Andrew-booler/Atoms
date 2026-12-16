@@ -108,3 +108,50 @@ def test_empty_parent_and_empty_project_context_are_safe():
     assert layers["L1"]["included"] is False
     assert layers["L2"]["included"] is False
     assert layers["L3"]["included"] is False
+
+
+MARKED_HTML = """
+<!DOCTYPE html><html><body><main>
+<!-- atoms:section id=score -->
+<section><h2>计分</h2><p>最高分 localStorage best2048</p></section>
+<!-- /atoms:section -->
+<!-- atoms:section id=board -->
+<section><h2>棋盘</h2><div>棋子与棋盘格对齐说明 SIZE=4</div></section>
+<!-- /atoms:section -->
+<!-- atoms:section id=tiles -->
+<section><h2>棋子动画</h2><div>生成动画先出现在左上角</div></section>
+<!-- /atoms:section -->
+</main></body></html>
+"""
+
+
+def test_parent_sections_are_split_by_atoms_markers():
+    built = build_change_context(
+        stage="artifact",
+        requirement="修复棋子生成动画：不要在左上角出现",
+        outline=None,
+        parent_html=MARKED_HTML,
+    )
+    layer = next(item for item in built.layers if item.key == "L2")
+    labels = [item.label for item in layer.items]
+    assert labels == ["score", "board", "tiles"]
+    # 需求关键词命中的区块排在最前，并带有稳定标记原文。
+    assert layer.text.startswith("[tiles]")
+    assert "atoms:section id=tiles" in layer.text
+
+
+def test_parent_contract_is_mandatory_and_never_trimmed():
+    requirement = "只改动画：" + "补充说明" * 2000
+    built = build_change_context(
+        stage="artifact",
+        requirement=requirement,
+        plan={"summary": "计划", "steps": [{"title": "步骤", "detail": ""}]},
+        outline={"title": "2048", "sections": [{"name": "棋盘"}], "interactions": []},
+        feature_contract=["4×4 棋盘", "最高分 localStorage 持久化", "重新开始按钮"],
+    )
+    l0 = next(layer for layer in built.manifest["layers"] if layer["layer"] == "L0")
+    contract = next(item for item in l0["items"] if item["key"] == "parent_contract")
+    assert contract["included"] is True
+    assert contract["trimmed"] is False
+    assert "最高分 localStorage 持久化" in built.text
+    assert "必须保留的旧功能" in built.text

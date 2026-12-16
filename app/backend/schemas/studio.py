@@ -168,6 +168,8 @@ class OutlineRequest(BaseModel):
     change_kind: Optional[str] = None
     #: 旧字段兼容；值属于变更类型时按 change_kind 处理。
     generation_mode: Optional[str] = None
+    #: 用户已确认「允许整页重做」：revision 增量补丁失败后由此显式走全量。
+    allow_full_rebuild: bool = False
 
 
 class OutlinePayload(BaseModel):
@@ -205,6 +207,8 @@ class ArtifactRequest(BaseModel):
     generation_mode: Optional[str] = None
     #: /outline 返回的 full / outline_patch / fallback；决定 artifact 是否尝试分节替换。
     outline_mode: Optional[str] = None
+    #: 用户已确认本次移除未在需求中说明的旧功能，允许发布新版本。
+    confirm_feature_removal: bool = False
 
 
 class EditArtifactRequest(BaseModel):
@@ -232,6 +236,8 @@ class ChangeRequest(BaseModel):
     generation_mode: Optional[str] = None
     #: /outline 返回的 full / outline_patch / fallback；决定 artifact 是否尝试分节替换。
     outline_mode: Optional[str] = None
+    #: 用户已确认本次移除未在需求中说明的旧功能，允许发布新版本。
+    confirm_feature_removal: bool = False
 
 
 class BuildResponse(BaseModel):

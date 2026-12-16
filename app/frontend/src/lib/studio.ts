@@ -244,6 +244,8 @@ export interface ChangePayload {
   generation_mode?: 'full' | 'section_patch' | 'fallback';
   /** /outline 的生成路径；fallback 时产物阶段可决定是否整份回退。 */
   outline_mode?: 'full' | 'outline_patch' | 'fallback';
+  /** 用户已确认移除未在需求中说明的旧功能，允许发布。 */
+  confirm_feature_removal?: boolean;
 }
 
 export interface ApiErrorBody {
@@ -272,6 +274,25 @@ export const describeError = getErrorDetail;
 
 /** 需要按错误码分支时使用（如权限、限流）。 */
 export const describeErrorCode = (error: unknown): string | undefined => getErrorBody(error)?.code;
+
+/** 需要读取结构化 details 时使用（如 409 待确认的 pending 类型）。 */
+export const describeErrorDetails = (
+  error: unknown
+): Record<string, unknown> | undefined => getErrorBody(error)?.details;
+
+/** 修改类需求需要用户确认时后端返回的 pending 结构。 */
+export interface PendingConfirmation {
+  type: 'full_rebuild' | 'feature_removal';
+  reason?: string;
+  removed?: string[];
+}
+
+/** 从 409 错误体里取出待确认信息；其他错误返回 undefined。 */
+export const readPendingConfirmation = (error: unknown): PendingConfirmation | undefined => {
+  if (describeErrorCode(error) !== 'STUDIO_CHANGE_NEEDS_CONFIRMATION') return undefined;
+  const pending = describeErrorDetails(error)?.pending as PendingConfirmation | undefined;
+  return pending?.type ? pending : undefined;
+};
 
 export const studioApi = {
   async models(): Promise<ModelsResponse> {
@@ -398,7 +419,8 @@ export const studioApi = {
     buildId?: string,
     iterationId?: number,
     baseVersionId?: number,
-    generationMode?: GenerationMode
+    generationMode?: GenerationMode,
+    allowFullRebuild?: boolean
   ): Promise<OutlineResponse> {
     const res = await client.apiCall.invoke({
       url: withBuildId(`/api/v1/studio/projects/${projectId}/outline`, buildId),
@@ -410,6 +432,7 @@ export const studioApi = {
         iteration_id: iterationId,
         base_version_id: baseVersionId,
         change_kind: generationMode,
+        allow_full_rebuild: allowFullRebuild ?? false,
       },
       options: { timeout: 600_000 },
     });
