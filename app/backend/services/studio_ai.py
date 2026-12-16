@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 from core import error_codes
 from core.exceptions import ProviderError
 from schemas.aihub import ChatMessage, GenTxtRequest
-from services import agent_tool_calling, ai_usage
+from services import agent_tool_calling, ai_usage, model_narrative
 from services.aihub import (
     AI_MAX_RETRIES,
     AIHubService,
@@ -240,6 +240,8 @@ async def _chat_turn(
         response = await service.gentxt(request, timeout=request_timeout)
         # 阶段级 token 用量：模拟提供者没有 usage 时不会累加，最终为 None。
         ai_usage.record_usage(getattr(response, "usage", None))
+        # 思考正文只进对话展示，不参与阶段输出与重试判定；未开启采集时为空操作。
+        model_narrative.record(response, stage=stage)
         content = (response.content or "").strip()
         tool_calls = tuple(getattr(response, "tool_calls", None) or ())
         if content or tool_calls:

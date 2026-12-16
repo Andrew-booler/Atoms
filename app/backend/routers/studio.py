@@ -90,6 +90,7 @@ from services import (
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
     feature_contract,
     generation_tools,
+    model_narrative,
     project_context,
     question_card,
     reviewer_gate,
@@ -890,10 +891,13 @@ class _BuildStage:
         self.requirement = requirement
         self._started_at = 0.0
         self._usage_token = None
+        self._narrative_token = None
 
     async def __aenter__(self) -> "_BuildStage":
         self._started_at = time.monotonic()
         self._usage_token = ai_usage.begin_stage(self.stage)
+        # 阶段内采集 provider 思考正文；未返回思考时采集为空，不影响既有输出。
+        self._narrative_token = model_narrative.begin_stage(self.stage)
         # 仅在多 Agent 开关打开时附带角色信息；关闭时事件 data 与既有形态一致。
         role = agent_orchestrator.resolve_stage_role(self.stage, self.requirement)
         data = {"agent_role": role.key, "agent_label": role.label} if role else None
@@ -907,6 +911,10 @@ class _BuildStage:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
+        if self._narrative_token is not None:
+            # 结束采集并清理 ContextVar；说明本身已由路由在阶段内取用。
+            model_narrative.finish_stage(self._narrative_token)
+            self._narrative_token = None
         usage = ai_usage.finish_stage(self._usage_token) if self._usage_token is not None else None
         fallbacks = ai_usage.fallbacks()
         duration_ms = int((time.monotonic() - self._started_at) * 1000)
@@ -2017,6 +2025,8 @@ async def plan(
             if iteration is None:
                 raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
             assignment = agent_orchestrator.assignment_for_requirement(data.requirement)
+            # 计划阶段没有代码正文，只展示 provider 真实返回的思考；没有则不写该键。
+            narrative = model_narrative.peek()
             message = await _append_message(
                 db,
                 project_id=project_id,
@@ -2034,6 +2044,7 @@ async def plan(
                     "change_kind": change_kind,
                     # 仅在多 Agent 开关打开且存在合法 @mention 时出现。
                     **({"agent_assignment": assignment} if assignment else {}),
+                    **({"narrative": narrative} if narrative else {}),
                 },
             )
             if not (project.description or "").strip():
@@ -2595,6 +2606,10 @@ async def artifact(
             )
             await orchestrator.attach_version(version.id)
 
+            # 优先展示 provider 真实思考；没有思考时退回 Outline 的功能描述（同为模型输出）。
+            narrative = model_narrative.peek() or model_narrative.from_outline(
+                data.outline.model_dump()
+            )
             message = await _append_message(
                 db,
                 project_id=project_id,
@@ -2615,6 +2630,7 @@ async def artifact(
                     "change_kind": change_kind,
                     "generation_mode": generation_mode,
                     "fallback_reason": fallback_reason,
+                    **({"narrative": narrative} if narrative else {}),
                 },
             )
 
@@ -3123,6 +3139,12 @@ async def change(
         if orchestrator is not None:
             await orchestrator.attach_version(version.id)
 
+        # 手动编辑没有模型调用；生成路径优先用真实思考，否则用 Outline 的功能描述。
+        narrative = None
+        if not is_manual:
+            narrative = model_narrative.peek() or model_narrative.from_outline(
+                data.outline.model_dump() if data.outline else None
+            )
         message = await _append_message(
             db,
             project_id=project_id,
@@ -3146,6 +3168,7 @@ async def change(
                 "generation_mode": generation_mode,
                 "revision_note": revision_note,
                 "fallback_reason": fallback_reason,
+                **({"narrative": narrative} if narrative else {}),
             },
         )
 
@@ -3568,6 +3591,8 @@ async def _resume_plan(
         db, user_id=user.id, project_id=project.id, iteration_id=iteration.id
     )
     usage_token = ai_usage.begin_stage("plan")
+    narrative_token = model_narrative.begin_stage("plan")
+    narrative: Optional[Dict[str, Any]] = None
     try:
         async with user_ai_config.activate_user_provider(
             db, user.id, _config_id(None)
@@ -3601,6 +3626,7 @@ async def _resume_plan(
                 raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
     finally:
         await _save_resume_usage(db, user.id, "plan", usage_token)
+        narrative = model_narrative.finish_stage(narrative_token)
     try:
         payload = validate_plan_payload(raw_plan)
     except ValueError as exc:
@@ -3642,6 +3668,7 @@ async def _resume_plan(
             "iteration_id": iteration.id,
             "change_kind": iteration.change_kind,
             "resumed": True,
+            **({"narrative": narrative} if narrative else {}),
         },
     )
     await _commit(db)

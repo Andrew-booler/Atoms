@@ -1,5 +1,6 @@
 import { client } from './api';
 import type { BuildEvent } from './build-stream';
+import type { ModelNarrative } from './narrative';
 
 export type Stage = 'plan' | 'outline' | 'artifact';
 
@@ -80,6 +81,8 @@ export interface MessageMeta {
   /** 问题卡：待回答的问题与是否已补充。 */
   questions?: AgentQuestion[];
   answered?: boolean;
+  /** 模型自然语言说明（思考正文或结构化字段提取），只含自然语言。 */
+  narrative?: ModelNarrative;
 }
 
 export interface StudioMessage {

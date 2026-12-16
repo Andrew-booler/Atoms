@@ -483,6 +483,25 @@ class AIHubService:
             )
         return calls
 
+    @staticmethod
+    def _extract_reasoning(message: object) -> Optional[str]:
+        """取供应商返回的思考正文（字段名各家不同）；没有时返回 None。
+
+        只读不写：字段缺失、为空或不是字符串一律视为没有思考，调用方据此
+        保持与旧版完全一致的响应形状（``reasoning=None``）。
+        """
+        for name in ("reasoning_content", "reasoning"):
+            value = getattr(message, name, None)
+            if isinstance(value, str) and value.strip():
+                return value
+        extra = getattr(message, "model_extra", None)
+        if isinstance(extra, dict):
+            for name in ("reasoning_content", "reasoning"):
+                value = extra.get(name)
+                if isinstance(value, str) and value.strip():
+                    return value
+        return None
+
     async def _call_provider(
         self,
         provider: ProviderConfig,
@@ -570,6 +589,8 @@ class AIHubService:
 
             content = response.choices[0].message.content or ""
             tool_calls = self._extract_tool_calls(response.choices[0].message)
+            # 思考正文只做透传：没有时不改变响应形状，也不参与空响应判定。
+            reasoning = self._extract_reasoning(response.choices[0].message)
             # 仅请求工具调用时正文为空属正常响应，不能按空响应降级。
             if not content.strip() and not tool_calls:
                 failures.append(ProviderFailure(provider.name, provider.model, "empty response"))
@@ -593,6 +614,7 @@ class AIHubService:
                 model=provider.model,
                 usage=usage,
                 tool_calls=tool_calls or None,
+                reasoning=reasoning,
             )
 
         logger.error("AI 全部供应商失败: %s", "; ".join(f"{f.provider}: {f.reason}" for f in failures))

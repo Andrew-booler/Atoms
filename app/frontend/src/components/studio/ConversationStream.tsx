@@ -1,6 +1,8 @@
 import { AlertCircle, Check, FileCode2, Layers, RotateCcw } from 'lucide-react';
 import { useEffect, useRef } from 'react';
+import { sanitizeNarrative, CODE_PLACEHOLDER } from '@/lib/narrative';
 import { cn } from '@/lib/utils';
+import { ModelNarrative } from './ModelNarrative';
 import { PlanCard } from './PlanCard';
 import { QuestionCard } from './QuestionCard';
 import type { StudioMessage } from '@/lib/studio';
@@ -61,10 +63,11 @@ export function ConversationStream({
           if (message.kind === 'question') {
             const questions = message.meta.questions ?? [];
             if (!questions.length) {
+              const narrative = sanitizeNarrative(message.content);
               return (
                 <div key={message.id} className="rise-in">
                   <p className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.7] text-ink-soft">
-                    {message.content}
+                    {narrative.text || (narrative.hadCode ? CODE_PLACEHOLDER : '')}
                   </p>
                 </div>
               );
@@ -90,16 +93,18 @@ export function ConversationStream({
           if (message.kind === 'plan' && message.meta.plan) {
             const approved = message.meta.approved === true;
             return (
-              <PlanCard
-                key={message.id}
-                plan={message.meta.plan}
-                model={message.meta.model}
-                state={approved ? 'done' : runningPlanId === message.id ? 'running' : 'pending'}
-                onApprove={() => onApprove(message)}
-                onRevise={() => onRevise(message)}
-                onCopy={onCopy}
-                approveDisabled={busy}
-              />
+              <div key={message.id}>
+                <ModelNarrative narrative={message.meta.narrative} />
+                <PlanCard
+                  plan={message.meta.plan}
+                  model={message.meta.model}
+                  state={approved ? 'done' : runningPlanId === message.id ? 'running' : 'pending'}
+                  onApprove={() => onApprove(message)}
+                  onRevise={() => onRevise(message)}
+                  onCopy={onCopy}
+                  approveDisabled={busy}
+                />
+              </div>
             );
           }
 
@@ -116,6 +121,7 @@ export function ConversationStream({
             const interactions = message.meta.interactions ?? [];
             return (
               <div key={message.id} className="rise-in">
+                <ModelNarrative narrative={message.meta.narrative} />
                 <div className="flex items-start gap-2">
                   <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2.6} />
                   <div className="min-w-0">
@@ -158,10 +164,12 @@ export function ConversationStream({
             );
           }
 
+          const narrative = sanitizeNarrative(message.content);
           return (
             <div key={message.id} className="rise-in">
+              <ModelNarrative narrative={message.meta.narrative} />
               <p className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.7] text-ink-soft">
-                {message.content}
+                {narrative.text || (narrative.hadCode ? CODE_PLACEHOLDER : '')}
               </p>
               <p className="mono mt-1 text-[10.5px] text-ink-faint">{formatTime(message.created_at)}</p>
             </div>

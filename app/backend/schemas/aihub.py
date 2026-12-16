@@ -88,6 +88,13 @@ class GenTxtResponse(BaseModel):
     tool_calls: Optional[List[ToolCall]] = Field(
         default=None, description="Tool calls requested by the model; empty content is expected then."
     )
+    reasoning: Optional[str] = Field(
+        default=None,
+        description=(
+            "Reasoning/thinking text returned by the provider (reasoning_content or "
+            "reasoning). None when the provider returns none or thinking is disabled."
+        ),
+    )
 
 
 # ==================== Generate Image ====================
