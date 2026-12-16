@@ -540,23 +540,43 @@ async def generate_outline_patch(
     revision_note: str = "",
     profile: Optional[str] = None,
     change_context: Optional[str] = None,
+    strict_keys: bool = False,
+    failure_reason: str = "",
     role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """基于父 Outline 生成 add/update/remove 操作，而不是重写整份 Outline。"""
+    """基于父 Outline 生成 add/update/remove 操作，而不是重写整份 Outline。
+
+    ``strict_keys`` 只在第一次补丁校验失败后的重试中启用：把父 Outline 的完整
+    key 列表逐字送进提示词，避免模型继续用名称或臆造 key 导致同一个错误。
+    """
     change_block = ""
     if change_context:
         change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    strict_block = ""
+    if strict_keys:
+        from services import artifact_patching
+
+        parent_keys = [
+            section["key"]
+            for section in artifact_patching.ensure_outline_keys(parent_outline)["sections"]
+        ]
+        strict_block = (
+            "\n上一次补丁未通过校验："
+            f"{failure_reason or 'key 校验失败'}\n"
+            "父 Outline 的全部合法 key（update/remove 必须逐字复用其中之一，"
+            "不得翻译、改写或臆造）：\n"
+            f"{json.dumps(parent_keys, ensure_ascii=False)}\n"
+        )
     user = f"""根据本次修改意见，对父 Outline 输出最小增量操作。
 
 本次需求：{requirement}
 修改意见：{revision_note or requirement}
 父 Outline：{json.dumps(parent_outline, ensure_ascii=False)}
-{change_block}
-
+{change_block}{strict_block}
 返回 JSON，字段：
 - operations: 数组，元素为 {{"op":"add|update|remove","key":"稳定键","section":{{"name":"区块名","blocks":[...]}},"reason":"原因"}}
 - update/add 的 section 必须完整；remove 不返回 section
-- key 必须来自父 Outline；add 使用新 key
+- key 必须逐字等于父 Outline 中对应区块的 key；add 使用新 key
 - 只有本次需求明确要求删除某个区块时，才允许 remove
 
 不要输出完整 Outline，只输出操作。"""

@@ -879,6 +879,189 @@ async def test_outline_revision_patch_failure_asks_confirmation_and_merges_paren
     assert "重新开始按钮" in rebuild_context
 
 
+async def _iteration_id_for_version(version_id: int) -> int:
+    async with host.sessions() as session:
+        version = await session.get(Studio_versions, version_id)
+        assert version is not None and version.iteration_id is not None
+        return version.iteration_id
+
+
+async def test_outline_revision_patch_maps_unique_name_and_records_audit(client):
+    """模型把 update key 写成区块名称：唯一命中父区块时映射并写入审计清单。"""
+    parent_outline = {
+        "title": "2048",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "list", "name": "列表", "blocks": []},
+        ],
+        "features": ["首页", "列表"],
+        "interactions": [],
+        "seed_data": [],
+    }
+    html = _marked_html(("hero", "<h1>首页</h1>"), ("list", "<ul></ul>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+    iteration_id = await _iteration_id_for_version(base_id)
+
+    host.state["patch_mode"] = "name_key"
+    calls_before = len(host.state["calls"])
+    try:
+        response = await client.post(
+            f"{API}/projects/{project_id}/outline",
+            json={
+                "requirement": "把首页标题改大",
+                "base_version_id": base_id,
+                "change_kind": "revision",
+                "iteration_id": iteration_id,
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["generation_mode"] == "outline_patch"
+    sections = data["outline"]["sections"]
+    assert sections[0]["key"] == "hero"
+    assert sections[0]["name"] == "新首页"
+    patch_calls = host.state["calls"][calls_before:]
+    patch_calls = [row for row in patch_calls if row["stage"] == "outline_patch"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["kwargs"]["strict_keys"] is False
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, iteration_id)
+    manifest = iteration.context_manifest_dict()
+    assert manifest["outline_patch_attempts"] == 1
+    assert manifest["outline_patch_key_mappings"] == [
+        {"from": "首页", "to": "hero", "matched_by": "normalized_key"}
+    ]
+
+
+async def test_outline_revision_patch_unmatched_key_retries_with_strict_keys(client):
+    """无法唯一匹配时只重试一次，且重试提示词带上父 key 列表与失败原因。"""
+    parent_outline = {
+        "title": "2048",
+        "sections": [
+            {"key": "hero", "name": "首页", "blocks": []},
+            {"key": "list", "name": "列表", "blocks": []},
+        ],
+        "features": ["首页", "列表"],
+        "interactions": [],
+        "seed_data": [],
+    }
+    html = _marked_html(("hero", "<h1>首页</h1>"), ("list", "<ul></ul>"))
+    project_id, base_id = await _seed_revision_base(client, html, parent_outline)
+    iteration_id = await _iteration_id_for_version(base_id)
+
+    host.state["patch_mode"] = "unmatched_key"
+    calls_before = len(host.state["calls"])
+    try:
+        blocked = await client.post(
+            f"{API}/projects/{project_id}/outline",
+            json={
+                "requirement": "把首页标题改大",
+                "base_version_id": base_id,
+                "change_kind": "revision",
+                "iteration_id": iteration_id,
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+
+    assert blocked.status_code == 409, blocked.text
+    pending = blocked.json()["details"]["pending"]
+    assert pending["type"] == "full_rebuild"
+    assert pending["reason"] == "outline_patch_failed:update_key_missing"
+    patch_calls = [
+        row for row in host.state["calls"][calls_before:] if row["stage"] == "outline_patch"
+    ]
+    assert len(patch_calls) == 2
+    assert patch_calls[0]["kwargs"]["strict_keys"] is False
+    assert patch_calls[1]["kwargs"]["strict_keys"] is True
+    assert "update_key_missing" in patch_calls[1]["kwargs"]["failure_reason"]
+    # 失败后不得静默整页重做。
+    assert not [row for row in host.state["calls"][calls_before:] if row["stage"] == "outline"]
+
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, iteration_id)
+    manifest = iteration.context_manifest_dict()
+    audit = manifest["outline_patch_audit"]
+    assert [item["ok"] for item in audit] == [False, False]
+    assert "update_key_missing" in audit[0]["error"]
+
+
+async def test_section_patch_missing_markers_fails_without_feature_removal(client):
+    """分节补丁丢标记按补丁失败处理，不进入功能覆盖检查、不产生 feature_removal。"""
+    current = json.loads(json.dumps(TWO_SECTION_OUTLINE))
+    current["sections"][0]["name"] = "新首页"
+    current["sections"] = current["sections"][:1]  # 同时移除「页脚」，若做覆盖检查会报移除
+    html = _marked_html(("hero", "<h1>旧</h1>"), ("footer", "<p>页脚</p>"))
+    project_id, base_id = await _seed_revision_base(client, html, TWO_SECTION_OUTLINE)
+
+    host.state["patch_mode"] = "invalid_section"
+    calls_before = len(host.state["calls"])
+    try:
+        blocked = await client.post(
+            f"{API}/projects/{project_id}/changes",
+            json={
+                "requirement": "把首页标题改大并删除页脚",
+                "outline": current,
+                "base_version_id": base_id,
+                "change_kind": "revision",
+                "revision_note": "把首页标题改大并删除页脚",
+            },
+        )
+    finally:
+        host.state["patch_mode"] = ""
+
+    assert blocked.status_code == 409, blocked.text
+    error = blocked.json()
+    assert error["code"] == "STUDIO_CHANGE_NEEDS_CONFIRMATION"
+    pending = error["details"]["pending"]
+    assert pending["type"] == "full_rebuild"
+    assert pending["reason"].startswith("section_patch_failed:")
+    assert "feature_removal" not in pending["type"]
+    section_calls = [
+        row for row in host.state["calls"][calls_before:] if row["stage"] == "section_patch"
+    ]
+    assert len(section_calls) == 2
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, error["details"]["iteration_id"])
+    manifest = iteration.context_manifest_dict()
+    assert manifest["pending_confirmation"]["type"] == "full_rebuild"
+    assert "feature_contract" not in manifest
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["current_version"] == 1
+    assert len(detail["versions"]) == 1
+
+
+async def test_renamed_section_does_not_trigger_feature_removal(client):
+    """区块 key 不变、只改名称时功能契约按 key 匹配，不报移除。"""
+    current = json.loads(json.dumps(TWO_SECTION_OUTLINE))
+    current["sections"][0]["name"] = "新首页"
+    html = _marked_html(("hero", "<h1>旧</h1>"), ("footer", "<p>页脚</p>"))
+    project_id, base_id = await _seed_revision_base(client, html, TWO_SECTION_OUTLINE)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "把首页标题改大",
+            "outline": current,
+            "base_version_id": base_id,
+            "change_kind": "revision",
+            "revision_note": "把首页标题改大",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    async with host.sessions() as session:
+        iteration = await session.get(StudioIteration, body["iteration_id"])
+    contract = iteration.context_manifest_dict()["feature_contract"]
+    assert contract["action"] == "pass"
+    assert contract["unexplained_removals"] == []
+    assert contract["renamed"] == [{"key": "hero", "from": "首页", "to": "新首页"}]
+
+
 async def _handoffs(client, project_id: int):
     response = await client.get(f"{API}/projects/{project_id}/agents/handoffs")
     assert response.status_code == 200, response.text

@@ -12,6 +12,7 @@ import { PlaceholderPanel } from '../src/components/studio/PlaceholderPanel';
 import { ProjectRail } from '../src/components/studio/ProjectRail';
 import { RequirementComposer } from '../src/components/studio/RequirementComposer';
 import { VersionHistoryDialog } from '../src/components/studio/VersionHistoryDialog';
+import { injectPreviewStorageShim } from '../src/lib/previewSandbox';
 import { StudioOperation } from '../src/lib/studio-operation';
 import type {
   ModelOption,
@@ -635,13 +636,18 @@ describe('预览', () => {
     expect(errors[0]).toContain('外开页面被浏览器阻止');
   });
 
-  it('预览-单元-03：iframe传入完整文档与沙箱', async () => {
+  it('预览-单元-03：iframe传入完整文档、沙箱与存储垫片', async () => {
     const user = userEvent.setup();
     render(<ArtifactPreview {...previewProps({ html })} />);
 
     const frame = screen.getByTitle('演示 预览');
-    expect(frame).toHaveAttribute('srcdoc', html);
+    const srcdoc = frame.getAttribute('srcdoc') ?? '';
+    expect(srcdoc).toContain('atoms:preview-storage-shim');
+    expect(srcdoc).toContain('<body>固定中文</body></html>');
+    expect(srcdoc).toBe(injectPreviewStorageShim(html));
     expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
+    // 不能通过 allow-same-origin 让预览拿到父页面同源权限。
+    expect(frame.getAttribute('sandbox')).not.toContain('allow-same-origin');
     expect(screen.getByText(/\/preview · 演示/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '重新加载预览' }));

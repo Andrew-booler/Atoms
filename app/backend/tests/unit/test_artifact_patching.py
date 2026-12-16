@@ -99,7 +99,82 @@ def test_validate_outline_patch_rejects_invalid_operations(operations, requireme
         )
 
 
-def test_apply_outline_patch_preserves_unaffected_sections():
+def test_validate_outline_patch_maps_missing_update_key_by_unique_name():
+    """模型把 key 写成区块名称时，唯一命中父区块就映射过去并记录映射。"""
+    parent = _outline(("hero", "首页"), ("list", "列表"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {
+            "operations": [
+                {"op": "update", "key": "首页", "section": {"name": "新首页", "blocks": ["标题"]}},
+            ]
+        },
+        "把首页改名",
+    )
+    assert operations[0]["key"] == "hero"
+    assert operations[0]["key_mapping"] == {
+        "from": "首页",
+        "to": "hero",
+        "matched_by": "normalized_key",
+    }
+    result = patching.apply_outline_patch(parent, operations)
+    assert [section["key"] for section in result["sections"]] == ["hero", "list"]
+    assert result["sections"][0]["name"] == "新首页"
+
+
+def test_validate_outline_patch_maps_missing_key_by_section_name():
+    """key 改名但 section.name 仍能唯一命中父区块时同样映射，不静默丢弃 update。"""
+    parent = _outline(("hero", "首页"), ("list", "列表"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {
+            "operations": [
+                {"op": "update", "key": "unknown-key", "section": {"name": "列表", "blocks": ["新"]}},
+            ]
+        },
+        "更新列表",
+    )
+    assert operations[0]["key"] == "list"
+    assert operations[0]["key_mapping"]["matched_by"] == "section_name"
+
+
+def test_validate_outline_patch_keeps_exact_key_untouched():
+    parent = _outline(("hero", "首页"), ("list", "列表"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {"operations": [{"op": "update", "key": "hero", "section": {"name": "新首页"}}]},
+        "更新首页",
+    )
+    assert operations[0]["key"] == "hero"
+    assert operations[0]["key_mapping"] is None
+
+
+def test_validate_outline_patch_rejects_ambiguous_missing_key():
+    """同一名称命中多个父区块时不猜测，交给路由重试/整页确认。"""
+    parent = _outline(("a", "首页"), ("b", "首页"))
+    with pytest.raises(patching.OutlinePatchError, match="update_key_missing"):
+        patching.validate_outline_patch(
+            parent,
+            {
+                "operations": [
+                    {"op": "update", "key": "首页", "section": {"name": "新首页"}},
+                ]
+            },
+            "更新首页",
+        )
+
+
+def test_validate_outline_patch_does_not_convert_update_to_add():
+    parent = _outline(("hero", "首页"))
+    operations = patching.validate_outline_patch(
+        parent,
+        {"operations": [{"op": "update", "key": "首页", "section": {"name": "新首页"}}]},
+        "更新首页",
+    )
+    assert operations[0]["op"] == "update"
+
+
+
     parent = _outline(("hero", "首页"), ("list", "列表"), ("footer", "页脚"))
     operations = patching.validate_outline_patch(
         parent,

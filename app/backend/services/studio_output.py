@@ -221,6 +221,8 @@ class RealOutputProvider:
             revision_note=kwargs.get("revision_note", ""),
             profile=kwargs.get("profile"),
             change_context=change_context,
+            strict_keys=bool(kwargs.get("strict_keys")),
+            failure_reason=str(kwargs.get("failure_reason") or ""),
             **extra,
         )
 

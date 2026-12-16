@@ -1,6 +1,7 @@
 import { ExternalLink, History, Loader2, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
+import { injectPreviewStorageShim } from '@/lib/previewSandbox';
 import type { VersionSummary } from '@/lib/studio';
 
 interface ArtifactPreviewProps {
@@ -40,8 +41,9 @@ export function ArtifactPreview({
 
   const document_ = useMemo(() => {
     if (!html) return '';
-    // 同一个 key 内不重排 DOM，换版本时由 key 触发重新挂载
-    return html;
+    // 同一个 key 内不重排 DOM，换版本时由 key 触发重新挂载；
+    // sandbox 无 allow-same-origin，必须先注入仅作用于预览的内存存储垫片。
+    return injectPreviewStorageShim(html);
   }, [html]);
 
   const openInNewTab = () => onAction(async () => {

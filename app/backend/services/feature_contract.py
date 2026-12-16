@@ -5,12 +5,17 @@ Outline 的 ``features`` 是版本级功能契约；本模块只做确定性快�
 确认结果写回覆盖结果与 ``context_manifest``。
 """
 import re
+from difflib import SequenceMatcher
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from models.studio_iterations import loads_json
 
 SNAPSHOT_VERSION = 1
 MAX_FEATURES = 12
+#: 分节与交互是版本结构契约，不能被显式 features 的条数上限挤掉；
+#: 否则模型整页重写时，同名区块/同义交互会被误判成「移除」。
+MAX_SECTION_FEATURES = 8
+MAX_INTERACTION_FEATURES = 8
 
 _REMOVAL_WORDS = (
     "删除",
@@ -78,11 +83,15 @@ def _collect(
     seen_keys: set,
     seen_labels: set,
     limit: int = MAX_FEATURES,
+    max_added: Optional[int] = None,
 ) -> None:
+    start = len(features)
     for index, raw in enumerate(entries, start=1):
+        if max_added is not None and len(features) - start >= max_added:
+            return
         if len(features) >= limit:
             return
-        entry = _normalize_entry(raw, len(features) + index)
+        entry = _normalize_entry(raw, start + index)
         if entry is None:
             continue
         dedupe_key = entry["key"]
@@ -115,7 +124,15 @@ def build_snapshot(outline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
     sections = outline.get("sections") if isinstance(outline, dict) else None
     if isinstance(sections, list):
-        _collect(sections, source="section", features=features, seen_keys=seen_keys, seen_labels=seen_labels)
+        _collect(
+            sections,
+            source="section",
+            features=features,
+            seen_keys=seen_keys,
+            seen_labels=seen_labels,
+            limit=MAX_FEATURES + MAX_SECTION_FEATURES,
+            max_added=MAX_SECTION_FEATURES,
+        )
 
     interactions = outline.get("interactions") if isinstance(outline, dict) else None
     if isinstance(interactions, list):
@@ -125,6 +142,8 @@ def build_snapshot(outline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             features=features,
             seen_keys=seen_keys,
             seen_labels=seen_labels,
+            limit=MAX_FEATURES + MAX_SECTION_FEATURES + MAX_INTERACTION_FEATURES,
+            max_added=MAX_INTERACTION_FEATURES,
         )
 
     snapshot: Dict[str, Any] = {
@@ -148,11 +167,46 @@ def snapshot_from_version(version: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _normalized_contains(left: str, right: str) -> bool:
+    """归一化后一个标签包含另一个；英文短词要求至少 4 个字符，避免误命中。"""
+    if not left or not right:
+        return False
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    if len(short) < 2:
+        return False
+    if short.isascii() and len(short) < 4:
+        return False
+    return short in long
+
+
+def _labels_similar(left: str, right: str) -> bool:
+    """判断两条归一化功能文案是否指向同一功能。
+
+    优先包含关系；中文改写通常保留较长公共片段，因此再用最长公共片段
+    覆盖率兜底；完全不同的功能不会达到阈值，仍会被判为移除。
+    """
+    if not left or not right:
+        return False
+    if left == right or _normalized_contains(left, right):
+        return True
+    matcher = SequenceMatcher(None, left, right)
+    longest = matcher.find_longest_match(0, len(left), 0, len(right)).size
+    shorter = min(len(left), len(right))
+    if longest >= 6 and shorter and longest / shorter >= 0.6:
+        return True
+    return matcher.ratio() >= 0.72
+
+
+def _aliases_similar(left: set, right: set) -> bool:
+    return any(_labels_similar(a, b) for a in left for b in right)
+
+
 def diff_features(parent: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
     """对比两个快照，返回新增、移除、保留与改名。
 
-    匹配先按 key 精确命中，再按归一化后的 key/label 宽松命中；中文改写或仅调换
-    标点时不会被误判为「移除」。一个当前功能只能匹配一条父功能。
+    匹配先按 key 精确命中，再按归一化后的 key/label 宽松命中，最后按归一化文案
+    的相似度兜底；区块改名但 key 未变、交互被同义改写都不会被误判为「移除」。
+    一个当前功能只能匹配一条父功能。
     """
     parent_features = [item for item in parent.get("features") or [] if isinstance(item, dict)]
     current_features = [item for item in current.get("features") or [] if isinstance(item, dict)]
@@ -184,6 +238,34 @@ def diff_features(parent: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, 
                 matched_parent[index] = current_index
                 used_current.add(current_index)
                 break
+    # 第三轮：同义改写（同源优先）。真实删除的功能与现存功能差异足够大，
+    # 不会命中相似度阈值，仍会进入 removed 并触发确认。
+    for index, item in enumerate(parent_features):
+        if index in matched_parent:
+            continue
+        aliases = _aliases(item)
+        if not aliases:
+            continue
+        best: Optional[Tuple[float, int]] = None
+        for current_index, candidate in enumerate(current_features):
+            if current_index in used_current:
+                continue
+            candidate_aliases = _aliases(candidate)
+            if not candidate_aliases or not _aliases_similar(aliases, candidate_aliases):
+                continue
+            score = max(
+                SequenceMatcher(None, a, b).ratio()
+                for a in aliases
+                for b in candidate_aliases
+                if a and b
+            )
+            if item.get("source") == candidate.get("source"):
+                score += 0.05
+            if best is None or score > best[0]:
+                best = (score, current_index)
+        if best is not None:
+            matched_parent[index] = best[1]
+            used_current.add(best[1])
 
     added = [
         item for index, item in enumerate(current_features) if index not in used_current
@@ -220,11 +302,18 @@ def _removal_intent(text: str, token: str) -> bool:
 
 
 def _still_present(entry: Dict[str, Any], current_labels: List[str]) -> bool:
-    """旧功能文案仍出现在当前快照中时视为改名或搬移，而不是移除。"""
+    """旧功能文案仍以同义形式出现在当前快照中时，视为改名或搬移，而不是移除。"""
     label = str(entry.get("label") or "")
     if len(label) < 2:
         return False
-    return any(label in other or other in label for other in current_labels)
+    normalized = normalize_label(label)
+    if not normalized:
+        return False
+    for other in current_labels:
+        other_normalized = normalize_label(other)
+        if other_normalized and _labels_similar(normalized, other_normalized):
+            return True
+    return False
 
 
 def check_coverage(

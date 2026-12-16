@@ -2168,7 +2168,9 @@ async def outline(
             try:
                 if use_patch:
                     last_patch_error: Optional[Exception] = None
+                    patch_audit: List[Dict[str, Any]] = []
                     for attempt in (1, 2):
+                        mappings: List[Dict[str, Any]] = []
                         try:
                             raw_patch = await orchestrator.outline_patch(
                                 data.requirement,
@@ -2182,21 +2184,35 @@ async def outline(
                                     parent_html=base_version.artifact_html,
                                     feature_contract_labels=_parent_contract_labels(base_version),
                                 ),
+                                # 第一次允许按名称/标题唯一匹配；失败后第二次要求逐字复用父 key。
+                                strict_keys=attempt == 2,
+                                failure_reason=str(last_patch_error or ""),
                             )
                             operations = artifact_patching.validate_outline_patch(
-                                parent_outline, raw_patch, data.requirement
+                                parent_outline, raw_patch, data.requirement, audit=mappings
                             )
                             payload = validate_outline_payload(
                                 artifact_patching.apply_outline_patch(parent_outline, operations)
                             )
                             outline_mode = "outline_patch"
-                            context_manifest = orchestrator.last_context_manifest
-                            if attempt == 2:
-                                context_manifest = dict(context_manifest or {})
-                                context_manifest["outline_patch_attempts"] = attempt
+                            context_manifest = dict(orchestrator.last_context_manifest or {})
+                            context_manifest["outline_patch_attempts"] = attempt
+                            if mappings:
+                                context_manifest["outline_patch_key_mappings"] = mappings
+                            patch_audit.append(
+                                {"attempt": attempt, "ok": True, "mappings": mappings}
+                            )
                             break
                         except (artifact_patching.OutlinePatchError, ValueError) as exc:
                             last_patch_error = exc
+                            patch_audit.append(
+                                {
+                                    "attempt": attempt,
+                                    "ok": False,
+                                    "error": str(exc),
+                                    "mappings": mappings,
+                                }
+                            )
                             logger.warning("Outline 增量补丁第 %d 次失败：%s", attempt, exc)
                     if payload is None:
                         pending = {
@@ -2204,13 +2220,15 @@ async def outline(
                             "reason": f"outline_patch_failed:{last_patch_error}",
                         }
                         if iteration_id is not None:
+                            failed_manifest = dict(orchestrator.last_context_manifest or {})
+                            failed_manifest["outline_patch_audit"] = patch_audit
                             await StudioIterationsService(db).update_iteration(
                                 iteration_id,
                                 user_id=current_user.id,
                                 project_id=project_id,
                                 generation_mode="fallback",
                                 context_manifest=_mark_generation(
-                                    orchestrator.last_context_manifest,
+                                    failed_manifest,
                                     "fallback",
                                     pending["reason"],
                                     stage="outline",
@@ -2430,13 +2448,16 @@ async def artifact(
             context_manifest = generated["context_manifest"]
             pending_confirmation = generated["pending_confirmation"]
             model = provider.model if provider is not None else "mock-fixed-v1"
-            feature_snapshot, feature_coverage = await _check_feature_contract(
-                orchestrator,
-                requirement=data.requirement,
-                revision_note=data.revision_note,
-                outline=data.outline.model_dump(),
-                base_version=base_version,
-            )
+            if pending_confirmation is None:
+                # 分节补丁失败时没有可发布产物，不能把未落地的 Outline 差异
+                # 误判成功能移除；与 /changes 路径保持一致。
+                feature_snapshot, feature_coverage = await _check_feature_contract(
+                    orchestrator,
+                    requirement=data.requirement,
+                    revision_note=data.revision_note,
+                    outline=data.outline.model_dump(),
+                    base_version=base_version,
+                )
 
         if pending_confirmation is not None or feature_contract.requires_confirmation(
             feature_coverage, user_confirmed=data.confirm_feature_removal

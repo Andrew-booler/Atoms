@@ -159,6 +159,37 @@ async def test_generate_artifact_keeps_parent_html_even_with_change_context(monk
     assert "【L0 本次变更（必保）】" in prompt
 
 
+async def test_generate_outline_patch_retry_prompt_lists_all_parent_keys(monkeypatch):
+    """补丁校验失败后的重试必须把父 Outline 的全部 key 与失败原因送进提示词。"""
+    service = _patch(monkeypatch, json.dumps({"operations": []}))
+    parent = {
+        "title": "2048",
+        "sections": [
+            {"key": "score", "name": "计分", "blocks": []},
+            {"key": "board", "name": "棋盘", "blocks": []},
+        ],
+    }
+    await studio_ai.generate_outline_patch(
+        "修复移动逻辑",
+        parent,
+        strict_keys=True,
+        failure_reason="update_key_missing",
+    )
+    prompt = service.requests[0].messages[1].content
+    assert "上一次补丁未通过校验" in prompt
+    assert "update_key_missing" in prompt
+    assert '"score"' in prompt and '"board"' in prompt
+    assert "逐字复用" in prompt
+
+
+async def test_generate_outline_patch_first_attempt_has_no_strict_block(monkeypatch):
+    service = _patch(monkeypatch, json.dumps({"operations": []}))
+    parent = {"title": "2048", "sections": [{"key": "board", "name": "棋盘"}]}
+    await studio_ai.generate_outline_patch("修复移动逻辑", parent)
+    prompt = service.requests[0].messages[1].content
+    assert "上一次补丁未通过校验" not in prompt
+
+
 async def test_generate_section_patch_full_parent_only_on_retry(monkeypatch):
     """首次只送受影响区块；重试时才追加完整父页面，且仍要求只输出目标区块。"""
     service = _patch(monkeypatch, HTML)

@@ -105,6 +105,29 @@ class ControlledProvider(studio_output.MockOutputProvider):
         state["calls"].append({"stage": "outline_patch", "kwargs": dict(kwargs)})
         if state.get("patch_mode") == "invalid_outline":
             return {"operations": [{"op": "remove", "key": "missing"}]}
+        if state.get("patch_mode") == "name_key":
+            sections = parent_outline.get("sections") or []
+            first = sections[0] if sections else {}
+            return {
+                "operations": [
+                    {
+                        "op": "update",
+                        "key": str(first.get("name") or "首页"),
+                        "section": {"name": "新首页", "blocks": ["更新后的内容"]},
+                        "reason": "mock: 用名称代替 key",
+                    }
+                ]
+            }
+        if state.get("patch_mode") == "unmatched_key":
+            return {
+                "operations": [
+                    {
+                        "op": "update",
+                        "key": "不存在的-key",
+                        "section": {"name": "不存在的区块", "blocks": []},
+                    }
+                ]
+            }
         return await super().outline_patch(requirement, parent_outline, **kwargs)
 
     async def section_patch(

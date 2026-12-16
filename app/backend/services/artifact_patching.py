@@ -11,7 +11,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from services.studio_validation import validate_artifact_html
 
@@ -235,6 +235,52 @@ def _section_map(outline: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {section["key"]: section for section in ensure_outline_keys(outline)["sections"]}
 
 
+_NORM_MATCH_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+
+def _match_token(value: Any) -> str:
+    """归一化 key/名称用于目标匹配：忽略大小写、空白与标点。"""
+    return _NORM_MATCH_RE.sub("", str(value or "").strip().lower())
+
+
+def _section_match_tokens(section: Dict[str, Any]) -> set:
+    tokens = set()
+    for field in ("key", "name", "title"):
+        token = _match_token(section.get(field))
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def resolve_update_key(
+    parent: Dict[str, Dict[str, Any]], raw: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    """把找不到的 update key 映射到父区块；只在唯一匹配时返回 (key, 匹配方式)。
+
+    匹配顺序：归一化 key → 归一化名称/标题 → 操作 section 的归一化名称/标题。
+    多个父区块命中同一名称时视为歧义，不做猜测。
+    """
+    raw_key = _match_token(raw.get("key"))
+    if raw_key:
+        candidates = [
+            key for key, section in parent.items() if raw_key in _section_match_tokens(section)
+        ]
+        if len(candidates) == 1:
+            return candidates[0], "normalized_key"
+    section = raw.get("section")
+    if isinstance(section, dict):
+        for field in ("name", "title"):
+            needle = _match_token(section.get(field))
+            if not needle:
+                continue
+            candidates = [
+                key for key, item in parent.items() if needle in _section_match_tokens(item)
+            ]
+            if len(candidates) == 1:
+                return candidates[0], f"section_{field}"
+    return None, None
+
+
 def _removal_requested(requirement: str, key: str, name: str) -> bool:
     text = (requirement or "").lower()
     if not any(word.lower() in text for word in _REMOVAL_WORDS):
@@ -246,8 +292,14 @@ def validate_outline_patch(
     parent_outline: Dict[str, Any],
     payload: Any,
     requirement: str,
+    *,
+    audit: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """校验模型返回的 add/update/remove 操作；不合法时抛 OutlinePatchError。"""
+    """校验模型返回的 add/update/remove 操作；不合法时抛 OutlinePatchError。
+
+    ``audit`` 非空时，每次名称/key 映射都会立即追加进去；即使后续操作校验失败，
+    路由仍能把已经发生的映射写入 manifest 或日志。
+    """
     raw_operations = payload.get("operations") if isinstance(payload, dict) else payload
     if not isinstance(raw_operations, list) or not raw_operations:
         raise OutlinePatchError("operations_required")
@@ -259,11 +311,25 @@ def validate_outline_patch(
         if not isinstance(raw, dict):
             raise OutlinePatchError("operation_not_object")
         op = str(raw.get("op") or "").strip().lower()
-        key = str(raw.get("key") or "").strip()
+        original_key = str(raw.get("key") or "").strip()
+        key = original_key
+        key_mapping: Optional[Dict[str, str]] = None
         if op not in {"add", "update", "remove"}:
             raise OutlinePatchError("unsupported_operation")
         if not key:
             raise OutlinePatchError("operation_key_required")
+        if op == "update" and key not in parent:
+            # 模型偶尔把 key 写成区块名称；唯一命中父区块时映射过去，不静默丢弃。
+            mapped, matched_by = resolve_update_key(parent, raw)
+            if mapped:
+                key_mapping = {
+                    "from": original_key,
+                    "to": mapped,
+                    "matched_by": matched_by or "",
+                }
+                if audit is not None:
+                    audit.append(key_mapping)
+                key = mapped
         if key in seen:
             raise OutlinePatchError("duplicate_operation_key")
         seen.add(key)
@@ -293,6 +359,7 @@ def validate_outline_patch(
                 "key": key,
                 "section": copy.deepcopy(section) if section is not None else None,
                 "reason": str(raw.get("reason") or "").strip(),
+                "key_mapping": key_mapping,
             }
         )
     return operations
@@ -502,7 +569,12 @@ def apply_section_patch(
     except ValueError as exc:
         raise SectionPatchError("patched_html_invalid") from exc
 
-    result_sections = parse_marked_sections(result)
+    try:
+        result_sections = parse_marked_sections(result)
+    except SectionMarkerError as exc:
+        # 补丁结果丢了标记或标记不平衡：按补丁失败处理，绝不能当成合法产物
+        # 进入功能覆盖检查（否则会被解读为大量功能被移除）。
+        raise SectionPatchError(f"patched_markers_invalid:{exc}") from exc
     result_map = {section.key: section for section in result_sections}
     for key in remove_keys:
         if key in result_map:
