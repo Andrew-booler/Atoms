@@ -102,7 +102,7 @@ export function RequirementComposer({
               value={profile}
               onChange={(event) => onProfileChange(event.target.value)}
               disabled={busy || models.length === 0}
-              className="mono h-7 rounded-md border border-line bg-canvas px-1.5 text-[10.5px] uppercase tracking-[0.04em] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
+              className="mono h-7 min-w-0 max-w-full truncate rounded-md border border-line bg-canvas px-1.5 text-[10.5px] uppercase tracking-[0.04em] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
             >
               {models.map((model) => (
                 <option key={model.key} value={model.key}>
@@ -125,7 +125,7 @@ export function RequirementComposer({
                     onChangeIntent?.(event.target.value as 'auto' | 'feature' | 'revision')
                   }
                   disabled={busy || models.length === 0}
-                  className="h-7 rounded-md border border-line bg-canvas px-1.5 text-[10.5px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
+                  className="h-7 min-w-0 max-w-full shrink-0 truncate rounded-md border border-line bg-canvas px-1.5 text-[10.5px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
                 >
                   <option value="auto">自动判断</option>
                   <option value="feature">新增功能</option>
@@ -143,7 +143,7 @@ export function RequirementComposer({
               type="button"
               onClick={onSubmit}
               disabled={!canSubmit}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-md bg-brand px-3 text-[12.5px] font-medium text-white transition-colors hover:bg-[#A93A0A] disabled:cursor-not-allowed disabled:opacity-50"
+              className="ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-brand px-3 text-[12.5px] font-medium text-white transition-colors hover:bg-[#A93A0A] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

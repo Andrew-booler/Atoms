@@ -104,3 +104,56 @@ test('版本-集成-02：拒绝不存在及跨项目恢复', async ({ request })
 test('版本-集成-03：部分成功重试只读取不重复备注', async ({ request, page }) => { const p = await project(request); await build(request, p.id); await build(request, p.id, '增加备注'); await open(page); await page.getByRole('button', { name: /演示项目/ }).first().click(); await call(request, '/__test/fault', { stage: 'read' }); await page.getByLabel('选择版本').selectOption('1'); await expect(page.getByRole('alert')).toContainText('已恢复到v1'); expect((await call(request, `${api}/projects/${p.id}`)).project.current_version).toBe(1); await page.getByRole('button', { name: '重试', exact: true }).click(); await expect(previewHeading(page)).toHaveText(DAILY_HEADING); expect((await call(request, `${api}/projects/${p.id}`)).messages.filter((x: {kind: string}) => x.kind === 'note')).toHaveLength(1); });
 test('版本-集成-04：恢复后按历史最大序号追加', async ({ request }) => { const p = await project(request); const first = await build(request, p.id); await build(request, p.id, '增加备注'); await call(request, `${api}/projects/${p.id}/restore`, { version_id: first.version.id }); const third = await build(request, p.id, '新的第三轮'); expect(third.version.version_no).toBe(3); });
 test('版本-集成-05：刷新读取恢复结果及必要字段', async ({ request, page }) => { const p = await project(request); const first = await build(request, p.id); await build(request, p.id, '增加备注'); await call(request, `${api}/projects/${p.id}/restore`, { version_id: first.version.id }); await open(page); await page.reload(); await expect(composer(page)).toBeEnabled(); await page.getByRole('button', { name: /演示项目/ }).first().click(); await expect(previewHeading(page)).toHaveText(DAILY_HEADING); expect((await request.post(`${backend}${api}/projects/${p.id}/restore`, { data: {} })).status()).toBe(422); expect((await request.get(`${backend}${api}/versions/999`)).status()).toBe(404); });
+
+/** 预览与输入行的几何信息：判断窄屏下内容是否被父级裁掉。 */
+async function layout(page: Page) {
+  return page.evaluate(() => {
+    const root = document.documentElement;
+    const preview = document.querySelector<HTMLElement>('section[aria-label="应用预览"]');
+    const frame = document.querySelector('iframe');
+    const scroller = preview?.children[1] as HTMLElement | undefined;
+    const toolbar = preview?.querySelector('header');
+    const box = (element: Element | null | undefined) => {
+      const rect = element?.getBoundingClientRect();
+      return rect ? { x: rect.x, right: rect.right } : null;
+    };
+    return {
+      scrollWidth: root.scrollWidth,
+      clientWidth: root.clientWidth,
+      preview: box(preview),
+      frame: box(frame),
+      scrollerOverflow: scroller ? scroller.scrollWidth - scroller.clientWidth : 0,
+      toolbarOverflow: toolbar ? toolbar.scrollWidth - toolbar.clientWidth : 0,
+    };
+  });
+}
+test('响应式-集成-01：420/900/1440 预览可达且发送按钮完整可见', async ({ page, request }) => {
+  const p = await project(request);
+  await build(request, p.id);
+  for (const width of [420, 900, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    // 只校验布局，不依赖模型配置是否就绪，因此不复用断言输入框可用的 open()。
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: '生成计划', exact: true })).toBeVisible();
+    if (width < 768) await page.getByRole('button', { name: '打开项目列表' }).click();
+    // 桌面侧栏与抽屉各有一份项目项，只点可见的那份。
+    await page.locator('button:visible').filter({ hasText: '演示项目' }).first().click();
+    await expect(page.locator('iframe').first()).toBeAttached();
+    // 发送按钮必须完整落在视口内，输入行不能有横向裁切。
+    const send = await page.getByRole('button', { name: '生成计划', exact: true }).boundingBox();
+    expect(send).not.toBeNull();
+    expect(send!.x).toBeGreaterThanOrEqual(0);
+    expect(send!.x + send!.width).toBeLessThanOrEqual(width + 0.5);
+    if (width < 1024) await page.getByRole('button', { name: '预览', exact: true }).click();
+    await expect(page.getByRole('region', { name: '应用预览' })).toBeVisible();
+    await expect(page.locator('iframe').first()).toBeVisible();
+    const geometry = await layout(page);
+    // 页面级不横向溢出，且预览区与 iframe 都不越过视口右边界。
+    expect(geometry.scrollWidth).toBe(geometry.clientWidth);
+    expect(geometry.preview!.right).toBeLessThanOrEqual(width + 0.5);
+    expect(geometry.frame!.right).toBeLessThanOrEqual(width + 0.5);
+    expect(geometry.scrollerOverflow).toBeLessThanOrEqual(1);
+    expect(geometry.toolbarOverflow).toBeLessThanOrEqual(1);
+  }
+});
+

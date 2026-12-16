@@ -60,7 +60,7 @@ export function ArtifactPreview({
   });
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-canvas" aria-label="应用预览">
+    <section className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas" aria-label="应用预览">
       <header className="flex h-14 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-canvas px-3">
         <span className="mono min-w-0 flex-1 truncate text-[11.5px] text-ink-faint">
           {html ? `/preview · ${title}` : '/preview'}
@@ -170,7 +170,7 @@ export function ArtifactPreview({
         {html ? (
           <div
             className={cn(
-              'h-full w-full overflow-hidden rounded-[10px] border border-line bg-paper transition-[max-width] duration-200',
+              'h-full w-full min-w-0 overflow-hidden rounded-[10px] border border-line bg-paper transition-[max-width] duration-200',
               viewport === 'mobile' && 'max-w-[390px]'
             )}
           >
