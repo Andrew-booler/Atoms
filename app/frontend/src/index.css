@@ -135,3 +135,13 @@
     transform: translateY(0);
   }
 }
+
+/* 代码编辑器：尺寸固定在容器内，长行/长文件在编辑器内部滚动，不撑开页面。 */
+.artifact-code .cm-editor {
+  height: 100%;
+  max-width: 100%;
+}
+
+.artifact-code .cm-scroller {
+  overflow: auto;
+}

@@ -61,12 +61,12 @@ export function ArtifactPreview({
 
   return (
     <section className="flex h-full min-h-0 flex-col bg-canvas" aria-label="应用预览">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-canvas px-3">
-        <span className="mono truncate text-[11.5px] text-ink-faint">
+      <header className="flex h-14 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-canvas px-3">
+        <span className="mono min-w-0 flex-1 truncate text-[11.5px] text-ink-faint">
           {html ? `/preview · ${title}` : '/preview'}
         </span>
 
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           {versions.length > 0 && onShowVersions && (
             <button
               type="button"
@@ -89,7 +89,7 @@ export function ArtifactPreview({
                 if (picked) onRestore(picked);
               }}
               disabled={restoring || busy}
-              className="mono h-7 max-w-[150px] rounded-md border border-line-strong bg-paper px-1.5 text-[11px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50"
+              className="mono h-7 max-w-[96px] rounded-md border border-line-strong bg-paper px-1.5 text-[11px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50 sm:max-w-[150px]"
             >
               {versions.map((version) => (
                 <option key={version.id} value={version.version_no}>
@@ -103,14 +103,14 @@ export function ArtifactPreview({
           <div
             role="group"
             aria-label="预览宽度"
-            className="flex items-center rounded-md border border-line-strong bg-paper p-0.5"
+            className="flex shrink-0 items-center rounded-md border border-line-strong bg-paper p-0.5"
           >
             <button
               type="button"
-              disabled={busy}
-              onClick={() => { if (!busy) setViewport('desktop'); }}
+              onClick={() => setViewport('desktop')}
               aria-label="桌面视图"
               aria-pressed={viewport === 'desktop'}
+              title="桌面版预览"
               className={cn(
                 'flex h-6 w-6 items-center justify-center rounded transition-colors',
                 viewport === 'desktop' ? 'bg-brand-soft text-brand-ink' : 'text-ink-faint hover:text-ink'
@@ -120,10 +120,10 @@ export function ArtifactPreview({
             </button>
             <button
               type="button"
-              disabled={busy}
-              onClick={() => { if (!busy) setViewport('mobile'); }}
+              onClick={() => setViewport('mobile')}
               aria-label="移动视图"
               aria-pressed={viewport === 'mobile'}
+              title="移动版预览"
               className={cn(
                 'flex h-6 w-6 items-center justify-center rounded transition-colors',
                 viewport === 'mobile' ? 'bg-brand-soft text-brand-ink' : 'text-ink-faint hover:text-ink'
@@ -137,6 +137,7 @@ export function ArtifactPreview({
             type="button"
             onClick={() => { if (!busy) setReloadKey((key) => key + 1); }}
             aria-label="重新加载预览"
+            title="重新加载预览"
             disabled={!html || busy}
             className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-paper hover:text-ink disabled:opacity-40"
           >
@@ -144,9 +145,10 @@ export function ArtifactPreview({
           </button>
           <button
             type="button"
-            onClick={() => { if (!busy) onEdit(); }}
-            aria-label="编辑源码"
-            disabled={!html || busy}
+            onClick={onEdit}
+            aria-label="查看源码"
+            title={busy ? '生成中，源码只读' : '查看或编辑源码'}
+            disabled={!html}
             className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-paper hover:text-ink disabled:opacity-40"
           >
             <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} />
@@ -155,6 +157,7 @@ export function ArtifactPreview({
             type="button"
             onClick={openInNewTab}
             aria-label="在新标签页打开"
+            title="在新标签页打开"
             disabled={!html || busy}
             className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-paper hover:text-ink disabled:opacity-40"
           >
@@ -163,7 +166,7 @@ export function ArtifactPreview({
         </div>
       </header>
 
-      <div className="studio-scroll flex min-h-0 flex-1 justify-center overflow-auto p-3">
+      <div className="studio-scroll flex min-h-0 min-w-0 flex-1 justify-center overflow-auto p-3">
         {html ? (
           <div
             className={cn(

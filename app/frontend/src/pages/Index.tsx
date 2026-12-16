@@ -435,8 +435,8 @@ export default function StudioPage() {
         <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `v${activeProject.current_version ?? 0} · ${activeProject.version_count} 个版本` : '共享工作台'}</p></div>
         <div className="ml-auto flex gap-1 lg:hidden">{(['chat', 'preview'] as const).map(tab => <button key={tab} disabled={busy} onClick={() => setMobileTab(tab)} className={cn('rounded px-2 py-1 text-xs', mobileTab === tab ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft')}>{tab === 'chat' ? '对话' : '预览'}</button>)}</div>
       </header>
-      <div className="flex min-h-0 flex-1">
-        <section aria-label="需求对话" className={cn('flex min-h-0 w-full flex-col lg:w-[46%] lg:border-r lg:border-line', mobileTab === 'preview' && 'hidden lg:flex')}>
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <section aria-label="需求对话" className={cn('flex min-h-0 min-w-0 w-full flex-col lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line', mobileTab === 'preview' && 'hidden lg:flex')}>
           {messages.length === 0 && !busy && !error ? (
             <div className="flex flex-1 flex-col justify-center px-6">
               <h2 className="text-[22px] font-semibold text-ink">
@@ -527,9 +527,9 @@ export default function StudioPage() {
             showChangeIntent={Boolean(activeProject && activeVersion != null)}
           />
         </section>
-        <div className={cn('min-h-0 flex-1 lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>
+        <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>
           {editing && artifactHtml ? (
-            <ArtifactEditor initialHtml={artifactHtml} busy={busy} onSave={submitEdit} onCancel={() => setEditing(false)} />
+            <ArtifactEditor initialHtml={artifactHtml} busy={busy} readOnly={busy} onSave={submitEdit} onCancel={() => setEditing(false)} />
           ) : (
             <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} activeVersion={activeVersion} onRestore={restoreVersion} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} onShowVersions={() => setVersionsOpen(true)} />
           )}

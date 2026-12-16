@@ -4,6 +4,7 @@ import { useState } from 'react';
 import type { ComponentProps } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ArtifactEditor } from '../src/components/studio/ArtifactEditor';
 import { ArtifactPreview } from '../src/components/studio/ArtifactPreview';
 import { ConversationStream } from '../src/components/studio/ConversationStream';
 import { PlanCard } from '../src/components/studio/PlanCard';
@@ -20,6 +21,30 @@ import type {
   VersionDetail,
   VersionSummary,
 } from '../src/lib/studio';
+
+// jsdom 没有 CodeMirror 需要的布局能力；单元测试只验证受控属性与回调，不渲染真实编辑器
+vi.mock('@uiw/react-codemirror', () => ({
+  EditorView: { lineWrapping: {} },
+  default: ({
+    value,
+    onChange,
+    readOnly,
+    editable,
+  }: {
+    value: string;
+    onChange?: (value: string) => void;
+    readOnly?: boolean;
+    editable?: boolean;
+  }) => (
+    <textarea
+      data-testid="code-mirror"
+      aria-label="源码内容"
+      value={value}
+      readOnly={readOnly ?? editable === false}
+      onChange={(event) => onChange?.(event.target.value)}
+    />
+  ),
+}));
 
 const project: ProjectSummary = {
   id: 101,
@@ -563,13 +588,23 @@ describe('预览', () => {
     });
     const openSpy = vi.spyOn(window, 'open').mockReturnValue({ opener: null } as unknown as Window);
 
+    const onEdit = vi.fn();
     const busyView = render(
-      <ArtifactPreview {...previewProps({ html, busy: true, stageLabel: '正在构建产物' })} />
+      <ArtifactPreview
+        {...previewProps({ html, busy: true, stageLabel: '正在构建产物', onEdit })}
+      />
     );
     expect(screen.getByRole('button', { name: '重新加载预览' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '在新标签页打开' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '移动视图' })).toBeDisabled();
+    // 生成中仍允许查看：预览宽度与源码入口保持可用
+    expect(screen.getByRole('button', { name: '移动视图' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '查看源码' })).toBeEnabled();
     expect(screen.getByText('正在构建产物')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '移动视图' }));
+    expect(screen.getByRole('button', { name: '移动视图' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('button', { name: '查看源码' }));
+    expect(onEdit).toHaveBeenCalledTimes(1);
 
     const frame = screen.getByTitle('演示 预览');
     expect(frame).toHaveAttribute('tabindex', '-1');
@@ -787,5 +822,69 @@ describe('版本', () => {
 
     await user.click(screen.getByLabelText('版本详情'));
     expect(onShowVersions).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('编辑', () => {
+  it('编辑-单元-01：可编辑、保存与返回预览', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+    const onCancel = vi.fn();
+    render(
+      <ArtifactEditor initialHtml={html} busy={false} onSave={onSave} onCancel={onCancel} />
+    );
+
+    const editor = screen.getByLabelText('源码内容');
+    expect(editor).not.toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: '保存并预览' })).toBeEnabled();
+
+    await user.clear(editor);
+    await user.type(editor, '新源码');
+    await user.type(screen.getByLabelText('编辑备注'), '说明');
+    await user.click(screen.getByRole('button', { name: '自动换行' }));
+    expect(screen.getByRole('button', { name: '自动换行' })).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(screen.getByRole('button', { name: '保存并预览' }));
+    expect(onSave).toHaveBeenCalledWith('新源码', '说明');
+
+    await user.click(screen.getByRole('button', { name: '返回预览' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('编辑-单元-02：生成中只读、不可保存并说明原因', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+    const onCancel = vi.fn();
+    const view = render(
+      <ArtifactEditor initialHtml={html} busy readOnly onSave={onSave} onCancel={onCancel} />
+    );
+
+    expect(screen.getByText('生成中，暂不可编辑（只读查看）')).toBeInTheDocument();
+    expect(screen.getByLabelText('源码内容')).toHaveAttribute('readonly');
+    expect(screen.queryByLabelText('编辑备注')).toBeNull();
+    expect(screen.getByRole('button', { name: '保存并预览' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存并预览' })).toHaveAttribute(
+      'title',
+      '生成中，暂不可保存'
+    );
+    expect(onSave).not.toHaveBeenCalled();
+
+    // 只读时也要能返回预览，不能被生成状态困住
+    await user.click(screen.getByRole('button', { name: '返回预览' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    // 生成结束后恢复可编辑
+    view.rerender(
+      <ArtifactEditor
+        initialHtml={html}
+        busy={false}
+        readOnly={false}
+        onSave={onSave}
+        onCancel={onCancel}
+      />
+    );
+    expect(screen.queryByText('生成中，暂不可编辑（只读查看）')).toBeNull();
+    expect(screen.getByLabelText('源码内容')).not.toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: '保存并预览' })).toBeEnabled();
   });
 });
