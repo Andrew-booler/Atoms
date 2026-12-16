@@ -212,6 +212,8 @@ export default function StudioPage() {
     outline?: OutlinePayload;
     html?: string;
     note?: string;
+    removeAssertionIds?: string[];
+    confirmAssertionRemoval?: boolean;
   }) => {
     const buildId = await terminal.begin(params.projectId);
     terminal.watch(params.projectId, buildId);
@@ -260,6 +262,8 @@ export default function StudioPage() {
       iteration_id: params.iterationId,
       html: params.html,
       note: params.note,
+      remove_assertion_ids: params.removeAssertionIds,
+      confirm_assertion_removal: params.confirmAssertionRemoval,
     };
     for (let round = 0; ; round += 1) {
       try {
@@ -580,6 +584,29 @@ export default function StudioPage() {
           setPreviewUrl(null);
           setVersionsOpen(false);
           setEditing(true);
+        }}
+        onRemoveRegressionAssertions={async (detail, assertionIds) => {
+          const projectId = detail.project_id;
+          setVersionsOpen(false);
+          await operation.run(async () => {
+            setStageLabel('正在删除回归断言并重新验收…');
+            try {
+              await executeChange({
+                projectId,
+                requirement: detail.requirement || detail.revision_note || '删除回归断言并重新验收',
+                planSummary: detail.plan_summary || '',
+                profileKey: profile,
+                baseVersionId: detail.previous_version?.id,
+                revisionNote: detail.revision_note || undefined,
+                generationMode: 'manual_edit',
+                html: detail.artifact_html,
+                note: '删除回归断言后重新验收',
+                removeAssertionIds: assertionIds,
+                confirmAssertionRemoval: true,
+              });
+              applyDetail(await studioApi.getProject(projectId));
+            } finally { setStageLabel(''); }
+          });
         }}
       />
     </main>

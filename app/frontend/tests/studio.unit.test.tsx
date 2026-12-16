@@ -1086,6 +1086,125 @@ describe('版本', () => {
     expect(screen.getByText(/原因 patch_invalid/)).toBeInTheDocument();
     expect(screen.getByText(/失败断言 counter_after_click/)).toBeInTheDocument();
   });
+
+  it('版本-单元-13：展示修复计划与每轮结果', async () => {
+    const report: AcceptanceReport = {
+      id: 9,
+      project_id: 101,
+      version_id: 202,
+      status: 'failed',
+      attempt: 1,
+      retry_of_report_id: null,
+      assertions: [],
+      results: [],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 20,
+      created_at: null,
+    };
+    const repair: AcceptanceRepair = {
+      id: 22,
+      project_id: 101,
+      version_id: 202,
+      iteration_id: 7,
+      base_report_id: 9,
+      round: 2,
+      target: 'section',
+      status: 'failed',
+      plan: {
+        target: 'section',
+        reason: 'section_failed',
+        allowed_scope: '只允许修改受影响 HTML 区块内部',
+        section_key: 'board',
+        block_index: 1,
+        failed_assertion_ids: ['tiles_inside_board'],
+        failed_evidence: [
+          {
+            id: 'tiles_inside_board',
+            selector: '.tile',
+            expected: 'inside',
+            actual: '[420]',
+            error: 'geometry_mismatch',
+          },
+        ],
+      },
+      result_report_id: 10,
+      reason: 'assertion_failed',
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+        loadRepairs={vi.fn().mockResolvedValue([repair])}
+      />
+    );
+
+    expect(await screen.findByText(/第 2 轮 · HTML 区块/)).toBeInTheDocument();
+    expect(screen.getByText('复验失败')).toBeInTheDocument();
+    expect(screen.getByText(/区块 board/)).toBeInTheDocument();
+    expect(screen.getByText(/块索引 1/)).toBeInTheDocument();
+    expect(screen.getByText(/计划原因 section_failed/)).toBeInTheDocument();
+    expect(screen.getByText(/允许范围 只允许修改受影响 HTML 区块内部/)).toBeInTheDocument();
+    expect(screen.getByText(/期望 inside；实际 \[420\]；错误 geometry_mismatch/)).toBeInTheDocument();
+  });
+
+  it('版本-单元-14：删除回归断言需显式点击与二次确认', async () => {
+    const user = userEvent.setup();
+    const onRemove = vi.fn().mockResolvedValue(undefined);
+    const report: AcceptanceReport = {
+      id: 11,
+      project_id: 101,
+      version_id: 202,
+      status: 'failed',
+      attempt: 2,
+      retry_of_report_id: 10,
+      assertions: [],
+      results: [
+        {
+          assertion_id: 'tiles_count',
+          primitive: 'initial_state',
+          origin: 'regression',
+          passed: false,
+          selector: '.tile',
+          expected: '2',
+          actual: '1',
+          error: 'count_mismatch',
+        },
+      ],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 30,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+        onRemoveRegressionAssertions={onRemove}
+      />
+    );
+
+    const entry = await screen.findByRole('button', { name: '删除失败的回归断言' });
+    await user.click(entry);
+    expect(onRemove).not.toHaveBeenCalled();
+    expect(await screen.findByText(/即将从本次回归集删除：tiles_count/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '确认删除并重新验收' }));
+    expect(onRemove).toHaveBeenCalledWith(detail, ['tiles_count']);
+  });
 });
 
 describe('编辑', () => {

@@ -296,6 +296,11 @@ class RealOutputProvider:
             parent_block=kwargs.get("parent_block") or "",
             revision_note=kwargs.get("revision_note") or "",
             allowed_scope=kwargs.get("allowed_scope") or "",
+            plan_reason=kwargs.get("plan_reason") or "",
+            selectors=kwargs.get("selectors") or [],
+            section_key=kwargs.get("section_key") or "",
+            block_index=kwargs.get("block_index"),
+            block_id=kwargs.get("block_id") or "",
             profile=kwargs.get("profile"),
             **extra,
         )

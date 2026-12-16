@@ -164,6 +164,8 @@ def _failed_evidence(results: Sequence[AcceptanceResult]) -> List[Dict[str, Any]
     return [
         {
             "id": item.assertion_id,
+            "primitive": item.primitive,
+            "origin": item.origin,
             "selector": item.selector,
             "expected": item.expected,
             "actual": item.actual,

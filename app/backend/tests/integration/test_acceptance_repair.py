@@ -61,6 +61,20 @@ CLICK_ASSERTION = {
     },
 }
 
+HTML_COUNTER_TWO_SCRIPTS = HTML_COUNTER.replace(
+    "</body>", "<script>console.log('analytics')</script></body>"
+)
+
+SECTION_ASSERTION = {
+    "id": "counter_value",
+    "source_quote": "当前计数",
+    "primitive": "text_value",
+    "target": "#count",
+    "expectation": {
+        "checks": [{"kind": "number", "selector": "#count", "equals": 1}]
+    },
+}
+
 
 class HtmlAwareRunner:
     """按 preview URL 对应的 HTML 是否包含修复标记判定通过/失败。"""
@@ -269,6 +283,69 @@ async def test_directed_style_repair_can_fix_geometry_failure(client, monkeypatc
     repairs = await _repairs(body["version"]["id"])
     assert [item.target for item in repairs] == [acceptance_repair.TARGET_STYLE]
     assert repairs[0].status == acceptance_repair.STATUS_PASSED
+
+
+async def test_directed_section_repair_changes_only_target_section(client, monkeypatch):
+    project_id = await _create_project(client)
+    previews = _install(monkeypatch)
+    host.state["assertions_response"] = [SECTION_ASSERTION]
+    host.state["repair_mode"] = "section_fix"
+    host.state["repair_section_content"] = (
+        '<section><p id="count">1</p><button id="add">加一</button>'
+        "<!-- FIXED_SECTION --></section>"
+    )
+    _use_runner(previews, failing_id="counter_value", marker="FIXED_SECTION")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "把当前计数改成一",
+            "outline": OUTLINE_COUNTER,
+            "revision_note": "把当前计数改成一",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"]["acceptance_status"] == "passed"
+    assert "FIXED_SECTION" in body["artifact_html"]
+    # 目标区块之外的样式与脚本必须逐字保留。
+    assert "body { font-family: sans-serif; }" in body["artifact_html"]
+    assert "addEventListener('click'" in body["artifact_html"]
+    repairs = await _repairs(body["version"]["id"])
+    assert [item.target for item in repairs] == [acceptance_repair.TARGET_SECTION]
+    assert repairs[0].status == acceptance_repair.STATUS_PASSED
+    assert json.loads(repairs[0].plan_json)["section_key"] == "counter"
+
+
+async def test_directed_script_repair_disambiguates_multiple_blocks(client, monkeypatch):
+    project_id = await _create_project(client)
+    previews = _install(monkeypatch)
+    host.state["artifact_html"] = HTML_COUNTER_TWO_SCRIPTS
+    host.state["assertions_response"] = [CLICK_ASSERTION]
+    host.state["repair_response"] = {
+        "target": "script",
+        "content": "document.getElementById('add').addEventListener('click', function () {"
+        " document.getElementById('count').textContent = '1'; });/* FIXED_SCRIPT */",
+    }
+    _use_runner(previews, failing_id="counter_after_click", marker="FIXED_SCRIPT")
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "点击按钮后计数加一",
+            "outline": OUTLINE_COUNTER,
+            "revision_note": "点击按钮后计数加一",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    artifact = response.json()["artifact_html"]
+    assert "FIXED_SCRIPT" in artifact
+    assert "console.log('analytics')" in artifact
+    repairs = await _repairs(response.json()["version"]["id"])
+    assert repairs[0].target == acceptance_repair.TARGET_SCRIPT
+    assert json.loads(repairs[0].plan_json)["block_index"] == 0
 
 
 async def test_invalid_patch_falls_back_and_never_publishes(client, monkeypatch):

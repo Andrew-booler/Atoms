@@ -61,10 +61,13 @@ state = {
     "calls": [],
     "patch_mode": "",
     "assertions_response": None,
+    "assertions_responses": None,
     "artifact_html": None,
     "repair_mode": "",
     "repair_response": None,
     "repair_responses": None,
+    "repair_style_suffix": "",
+    "repair_section_content": "",
 }
 
 
@@ -152,6 +155,9 @@ class ControlledProvider(studio_output.MockOutputProvider):
         state["calls"].append({"stage": "assertions", "kwargs": dict(kwargs)})
         if await self.control("assertions"):
             return []
+        responses = state.get("assertions_responses")
+        if responses:
+            return deepcopy(responses.pop(0))
         response = state.get("assertions_response")
         return deepcopy(response) if response else []
 
@@ -166,6 +172,32 @@ class ControlledProvider(studio_output.MockOutputProvider):
             return {"target": target, "content": f"{closing}<div>breakout</div>"}
         if mode == "unchanged":
             return {"target": target, "content": kwargs.get("parent_block") or ""}
+        if mode == "style_fix":
+            suffix = state.get("repair_style_suffix") or (
+                ".tile { left: 0 !important; top: 0 !important; }"
+            )
+            return {
+                "target": "style",
+                "content": f"{kwargs.get('parent_block') or ''}\n{suffix}\n",
+            }
+        if mode == "section_fix":
+            return {
+                "target": "section",
+                "section_key": kwargs.get("section_key") or "",
+                "content": state.get("repair_section_content") or "",
+            }
+        if mode == "section_wrong_key":
+            return {
+                "target": "section",
+                "section_key": "wrong-section",
+                "content": state.get("repair_section_content") or "",
+            }
+        if mode == "section_breakout":
+            return {
+                "target": "section",
+                "section_key": kwargs.get("section_key") or "",
+                "content": "<!-- /atoms:section --><div>breakout</div>",
+            }
         responses = state.get("repair_responses")
         if responses:
             return deepcopy(responses.pop(0))
@@ -265,10 +297,13 @@ async def lifespan(app):
         state["calls"].clear()
         state["patch_mode"] = ""
         state["assertions_response"] = None
+        state["assertions_responses"] = None
         state["artifact_html"] = None
         state["repair_mode"] = ""
         state["repair_response"] = None
         state["repair_responses"] = None
+        state["repair_style_suffix"] = ""
+        state["repair_section_content"] = ""
         yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()
@@ -292,10 +327,13 @@ async def reset():
         mode="",
         remaining=0,
         assertions_response=None,
+        assertions_responses=None,
         artifact_html=None,
         repair_mode="",
         repair_response=None,
         repair_responses=None,
+        repair_style_suffix="",
+        repair_section_content="",
     )
     # 每例开始时回收沙箱容器与临时工作区：数据库执行记录会被 TRUNCATE，若外部资源
     # 不同步清理，总量上限（SANDBOX_MAX_CONTAINERS）会持续累计并在第 N 个预览起拒绝启动。

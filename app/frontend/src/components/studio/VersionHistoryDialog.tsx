@@ -1,4 +1,4 @@
-import { Loader2, RotateCcw, X } from 'lucide-react';
+import { Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -150,6 +150,8 @@ interface VersionHistoryDialogProps {
   loadAcceptance?: (versionId: number, projectId: number) => Promise<AcceptanceReport[]>;
   /** Phase 20：测试或复用场景可注入定向修复审计读取器。 */
   loadRepairs?: (versionId: number, projectId: number) => Promise<AcceptanceRepair[]>;
+  /** Phase 20：显式删除失败回归断言并重新提交验收（需二次确认）。 */
+  onRemoveRegressionAssertions?: (detail: VersionDetail, assertionIds: string[]) => Promise<void> | void;
 }
 
 export function VersionHistoryDialog({
@@ -165,6 +167,7 @@ export function VersionHistoryDialog({
   loadDetail,
   loadAcceptance,
   loadRepairs,
+  onRemoveRegressionAssertions,
 }: VersionHistoryDialogProps) {
   const activeId = useMemo(
     () => versions.find((item) => item.version_no === activeVersion)?.id ?? versions[0]?.id ?? null,
@@ -180,6 +183,9 @@ export function VersionHistoryDialog({
   const [repairsError, setRepairsError] = useState<string | null>(null);
   const [decisionBusy, setDecisionBusy] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [pendingRemovalIds, setPendingRemovalIds] = useState<string[] | null>(null);
+  const [removalBusy, setRemovalBusy] = useState(false);
+  const [removalError, setRemovalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -210,6 +216,8 @@ export function VersionHistoryDialog({
     setReportsError(null);
     setRepairsError(null);
     setDecisionError(null);
+    setPendingRemovalIds(null);
+    setRemovalError(null);
 
     // 生产环境一次读取报告与定向修复审计；测试可分别注入读取器。
     if (!loadAcceptance && !loadRepairs) {
@@ -255,6 +263,26 @@ export function VersionHistoryDialog({
   const diffReason = detail?.feature_diff_reason ?? null;
   const isActive = detail != null && detail.version_no === activeVersion;
   const latestReport = reports[0] ?? null;
+  const failedRegressionIds = latestReport
+    ? Array.from(
+        new Set(
+          latestReport.results
+            .filter((result) => !result.passed && result.origin === 'regression')
+            .map((result) => result.assertion_id)
+            .filter(Boolean)
+        )
+      )
+    : [];
+
+  const confirmRemoveRegression = () => {
+    if (!detail || !pendingRemovalIds?.length || !onRemoveRegressionAssertions || removalBusy) return;
+    setRemovalBusy(true);
+    setRemovalError(null);
+    void Promise.resolve(onRemoveRegressionAssertions(detail, pendingRemovalIds))
+      .then(() => { setPendingRemovalIds(null); })
+      .catch((failure) => { setRemovalError(describeError(failure)); })
+      .finally(() => { setRemovalBusy(false); });
+  };
 
   const riskPublish = () => {
     if (!detail || !latestReport || decisionBusy) return;
@@ -521,6 +549,33 @@ export function VersionHistoryDialog({
                                     失败断言 {item.plan.failed_assertion_ids.join('、')}
                                   </span>
                                 ) : null}
+                                {item.plan?.section_key ? (
+                                  <span className="ml-1.5 text-ink-faint">
+                                    区块 {item.plan.section_key}
+                                  </span>
+                                ) : null}
+                                {item.plan?.block_index != null ? (
+                                  <span className="ml-1.5 text-ink-faint">
+                                    块索引 {item.plan.block_index}
+                                  </span>
+                                ) : null}
+                                {item.plan?.reason ? (
+                                  <p className="mt-0.5 text-ink-faint">计划原因 {item.plan.reason}</p>
+                                ) : null}
+                                {item.plan?.allowed_scope ? (
+                                  <p className="mt-0.5 text-ink-faint">允许范围 {item.plan.allowed_scope}</p>
+                                ) : null}
+                                {item.plan?.failed_evidence?.length ? (
+                                  <ul className="mt-1 space-y-0.5 text-ink-soft">
+                                    {item.plan.failed_evidence.map((evidence, index) => (
+                                      <li key={`${item.id}-evidence-${index}`}>
+                                        {evidence.id || '未记录'} · {evidence.selector || '无选择器'}：
+                                        期望 {evidenceText(evidence.expected)}；实际 {evidenceText(evidence.actual)}
+                                        {evidence.error ? `；错误 ${evidence.error}` : ''}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
                               </li>
                             ))}
                           </ul>
@@ -528,6 +583,17 @@ export function VersionHistoryDialog({
                       ) : null}
                       {latestReport.status === 'failed' ? (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {failedRegressionIds.length && onRemoveRegressionAssertions ? (
+                            <button
+                              type="button"
+                              disabled={decisionBusy || removalBusy}
+                              onClick={() => setPendingRemovalIds(failedRegressionIds)}
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11.5px] text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3 w-3" strokeWidth={1.8} />
+                              删除失败的回归断言
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             disabled={decisionBusy}
@@ -558,6 +624,35 @@ export function VersionHistoryDialog({
                       ) : null}
                       {decisionError ? (
                         <p className="text-[11.5px] text-red-600">{decisionError}</p>
+                      ) : null}
+                      {pendingRemovalIds?.length ? (
+                        <div className="rounded border border-amber-300 bg-amber-50 px-2 py-2 text-[11.5px] text-amber-800">
+                          <p>
+                            即将从本次回归集删除：{pendingRemovalIds.join('、')}。
+                            仅当本次需求确实改变了这些行为时才继续；删除会写入验收报告。
+                          </p>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={removalBusy}
+                              onClick={() => setPendingRemovalIds(null)}
+                              className="inline-flex h-7 items-center rounded-md border border-amber-300 bg-white px-2 text-[11.5px] text-amber-700 disabled:opacity-40"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={removalBusy}
+                              onClick={confirmRemoveRegression}
+                              className="inline-flex h-7 items-center rounded-md bg-amber-600 px-2 text-[11.5px] font-medium text-white disabled:opacity-40"
+                            >
+                              {removalBusy ? '正在重新验收…' : '确认删除并重新验收'}
+                            </button>
+                          </div>
+                          {removalError ? (
+                            <p className="mt-1 text-red-600">{removalError}</p>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   )}

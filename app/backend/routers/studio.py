@@ -2587,10 +2587,10 @@ async def _repair_acceptance_with_directed_patches(
     confirm_assertion_removal: bool = False,
     assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> acceptance.GateOutcome:
-    """Phase 20：失败后先做有限轮定向样式/脚本修复，每轮重跑 Phase 19 验收。
+    """Phase 20：失败后先做有限轮定向样式/脚本/区块修复，每轮重跑 Phase 19 验收。
 
-    只替换唯一的 ``<style>`` / ``<script>`` 块内容；无法定位、补丁非法或应用
-    失败时立即停止，把首轮失败结论交给既有整页重试，不产生“假成功”版本。
+    只替换目标块内部内容；无法定位、补丁非法、越界或应用失败时立即停止，
+    把首轮失败结论交给既有整页重试，不产生“假成功”版本。
     定向轮次由 ``STUDIO_ACCEPTANCE_REPAIR_ROUNDS`` 控制，默认且最多 2 轮。
     """
     if outcome.status != acceptance.STATUS_FAILED:
@@ -2653,14 +2653,14 @@ async def _repair_acceptance_with_directed_patches(
             logger.warning("定向修复补丁生成失败，回退整页重做：%s", exc)
             break
         try:
-            patch = acceptance_repair.parse_patch(raw_patch, plan.target)
+            patch = acceptance_repair.parse_patch(raw_patch, plan.target, plan)
         except acceptance_repair.RepairPatchError as exc:
             row.status = acceptance_repair.STATUS_INVALID_PATCH
             row.reason = _repair_reason(exc)
             logger.warning("定向修复补丁不可用，回退整页重做：%s", exc)
             break
         try:
-            repaired_html = acceptance_repair.apply_patch(current_html, patch)
+            repaired_html = acceptance_repair.apply_patch(current_html, patch, plan)
         except acceptance_repair.RepairApplyError as exc:
             row.status = acceptance_repair.STATUS_APPLY_FAILED
             row.reason = _repair_reason(exc)
@@ -2677,6 +2677,11 @@ async def _repair_acceptance_with_directed_patches(
 
         previous_html = version.artifact_html
         version.artifact_html = repaired_html
+
+        async def fixed_assertions() -> Any:
+            """复验沿用首轮已确定的“新增”断言，避免再次调用模型改变断言集。"""
+            return [item for item in current.assertions if item.origin == "new"]
+
         repaired_outcome = await _run_acceptance_gate(
             db,
             ctx=ctx,
@@ -2694,7 +2699,7 @@ async def _repair_acceptance_with_directed_patches(
             retry_of_report_id=current.report_id,
             remove_assertion_ids=remove_assertion_ids,
             confirm_assertion_removal=confirm_assertion_removal,
-            assertion_completer=assertion_completer,
+            assertion_completer=fixed_assertions,
         )
         row.result_report_id = repaired_outcome.report_id
         if repaired_outcome.status == acceptance.STATUS_UNVERIFIED:
@@ -3082,6 +3087,11 @@ async def artifact(
                         failed=plan.failed_evidence,
                         parent_block=plan.parent_block,
                         allowed_scope=plan.allowed_scope,
+                        plan_reason=plan.reason,
+                        selectors=plan.selectors,
+                        section_key=plan.section_key or "",
+                        block_index=plan.block_index,
+                        block_id=plan.block_id or "",
                         revision_note=data.revision_note or "",
                         profile=data.profile,
                     )
@@ -3771,6 +3781,11 @@ async def change(
                     failed=plan.failed_evidence,
                     parent_block=plan.parent_block,
                     allowed_scope=plan.allowed_scope,
+                    plan_reason=plan.reason,
+                    selectors=plan.selectors,
+                    section_key=plan.section_key or "",
+                    block_index=plan.block_index,
+                    block_id=plan.block_id or "",
                     revision_note=revision_note or "",
                     profile=data.profile,
                 )

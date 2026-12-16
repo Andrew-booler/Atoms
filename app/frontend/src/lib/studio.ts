@@ -168,6 +168,16 @@ export interface AcceptanceRepair {
     failed_assertion_ids?: string[];
     selectors?: string[];
     section_key?: string;
+    block_index?: number;
+    block_id?: string;
+    block_reason?: string;
+    failed_evidence?: Array<{
+      id?: string;
+      selector?: string | null;
+      expected?: unknown;
+      actual?: unknown;
+      error?: string | null;
+    }>;
   };
   result_report_id?: number | null;
   reason?: string | null;

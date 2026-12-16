@@ -174,12 +174,22 @@ class AcceptanceReportOut(BaseModel):
 
 
 class AcceptanceRepairPatch(BaseModel):
-    """Phase 20：定向样式/脚本补丁；只允许替换目标块内部内容。"""
+    """Phase 20：定向样式/脚本/区块补丁；只允许替换目标块内部内容。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    target: Literal["style", "script"]
+    target: Literal["style", "script", "section"]
     content: str = Field(min_length=1, max_length=20000)
+    section_key: Optional[str] = Field(default=None, max_length=120)
+
+    @model_validator(mode="after")
+    def _check_target_fields(self) -> "AcceptanceRepairPatch":
+        if self.target == "section":
+            if not (self.section_key or "").strip():
+                raise ValueError("section_key_required")
+        elif self.section_key is not None:
+            raise ValueError("section_key_not_allowed")
+        return self
 
 
 class AcceptanceRepairOut(BaseModel):
