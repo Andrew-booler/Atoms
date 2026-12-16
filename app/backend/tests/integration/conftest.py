@@ -1,10 +1,17 @@
 """接口集成测试夹具：进程内 ASGI + 真实 PostgreSQL，AI 边界仍由受控提供者。
 
-studio 与 auth 测试宿主共用独立 schema studio_test_api，每次启动重建 schema，
-避免模型新增列后撞上上一轮遗留的旧表结构。PostgreSQL 不可用时跳过整组。
+默认给每个 pytest 进程分配独立 schema ``studio_test_api_<pid>``：两个测试进程
+若共用同一 schema，会互相 DROP/CREATE/TRUNCATE 同一组表，既触发 PostgreSQL
+``deadlock detected``，也会把对方刚写入的队列任务/项目清空（表现为 worker
+取不到任务或响应缺字段）。需要固定 schema 时用 ``STUDIO_TEST_SCHEMA`` 覆盖，
+并发运行时仍须各自使用唯一名称。PostgreSQL 不可用时跳过整组。
 """
+import asyncio
 import os
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,7 +19,16 @@ import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import text
 
-os.environ["STUDIO_TEST_SCHEMA"] = "studio_test_api"
+#: 未显式指定时按进程号隔离；会话结束时回收该 schema 与沙箱工作区。
+_AUTO_SCHEMA = "STUDIO_TEST_SCHEMA" not in os.environ
+os.environ.setdefault("STUDIO_TEST_SCHEMA", f"studio_test_api_{os.getpid()}")
+#: 测试宿主会清空 SANDBOX_ROOT 下的全部工作区；按进程隔离，避免并发的
+#: 另一轮测试删掉本轮正在使用的预览文件。
+_AUTO_SANDBOX_ROOT = "SANDBOX_ROOT" not in os.environ
+os.environ.setdefault(
+    "SANDBOX_ROOT",
+    str(Path(tempfile.gettempdir()) / f"atoms_sandbox_test_{os.getpid()}"),
+)
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres",
@@ -26,6 +42,28 @@ from core.middleware import configure_app_middlewares  # noqa: E402
 from routers import auth, health, user_ai, user_tools, user_usage  # noqa: E402
 from routers import settings as settings_router  # noqa: E402
 from testing import studio_app as host  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_test_schema():
+    """会话结束后回收自动创建的 schema 与沙箱工作区。"""
+    yield
+    if _AUTO_SANDBOX_ROOT:
+        shutil.rmtree(os.environ["SANDBOX_ROOT"], ignore_errors=True)
+    if not _AUTO_SCHEMA:
+        return
+
+    async def _drop() -> None:
+        async with host.engine.begin() as connection:
+            await connection.execute(
+                text(f'DROP SCHEMA IF EXISTS "{host.SCHEMA}" CASCADE')
+            )
+        await host.engine.dispose()
+
+    try:
+        asyncio.run(_drop())
+    except Exception:  # noqa: BLE001 - PostgreSQL 不可用时用例已跳过，清理失败不得改写结果
+        pass
 
 
 def _token(user_id: str) -> str:

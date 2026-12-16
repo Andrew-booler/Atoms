@@ -72,7 +72,10 @@ async def test_disabled_generation_path_never_touches_queue(client, monkeypatch)
     response = await _plan(client, project_id)
 
     assert response.status_code == 200
-    assert set(response.json()) == {"plan", "message", "model"}
+    body = response.json()
+    # Phase 18 起 plan 响应固定带 iteration_id；队列关闭只影响排队，不影响变更单。
+    assert set(body) == {"plan", "message", "model", "iteration_id"}
+    assert isinstance(body["iteration_id"], int) and body["iteration_id"] > 0
     assert await _tasks(project_id) == []
 
 

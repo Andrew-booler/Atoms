@@ -1,6 +1,6 @@
 """后端-接口-认证：注册、登录、当前用户、退出与历史账户边界。
 
-全部使用真实 PostgreSQL（studio_test_api schema），不触发任何真实 AI 调用。
+全部使用真实 PostgreSQL（进程级独立 studio_test_* schema），不触发任何真实 AI 调用。
 """
 from datetime import datetime, timedelta, timezone
 
