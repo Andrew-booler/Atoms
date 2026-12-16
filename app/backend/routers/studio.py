@@ -2392,6 +2392,7 @@ async def _run_acceptance_gate(
     retry_of_report_id: Optional[int] = None,
     remove_assertion_ids: Optional[List[str]] = None,
     confirm_assertion_removal: bool = False,
+    assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> acceptance.GateOutcome:
     """执行行为验收；状态写回版本，SSE 只追加一行 log 摘要。"""
 
@@ -2415,6 +2416,7 @@ async def _run_acceptance_gate(
         retry_of_report_id=retry_of_report_id,
         remove_assertion_ids=remove_assertion_ids or [],
         confirm_assertion_removal=confirm_assertion_removal,
+        assertion_completer=assertion_completer,
     )
     if outcome.status != acceptance.STATUS_SKIPPED:
         version.acceptance_status = outcome.status
@@ -2451,6 +2453,7 @@ async def _retry_acceptance_with_evidence(
     regenerate: Callable[[str], Awaitable[Optional[str]]],
     remove_assertion_ids: Optional[List[str]] = None,
     confirm_assertion_removal: bool = False,
+    assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> acceptance.GateOutcome:
     """失败后把最小证据回注生成链路并重试一次；重试不改变失败语义。
 
@@ -2512,6 +2515,7 @@ async def _retry_acceptance_with_evidence(
         retry_of_report_id=outcome.report_id,
         remove_assertion_ids=remove_assertion_ids,
         confirm_assertion_removal=confirm_assertion_removal,
+        assertion_completer=assertion_completer,
     )
     if retried.status == acceptance.STATUS_UNVERIFIED:
         # 重试本身未能执行（如浏览器不可用）时，不把首轮“已判定失败”降级为可确认。
@@ -2868,6 +2872,19 @@ async def artifact(
                     return None
                 return regenerated["html"]
 
+            async def complete_assertions():
+                """确定性规则为空时，用当前 provider 补全断言（受控 provider 可离线）。"""
+                async with user_ai_config.activate_user_provider(
+                    db, current_user.id, _config_id(data.profile)
+                ):
+                    return await studio_ai.get_provider().assertions(
+                        data.requirement,
+                        revision_note=data.revision_note or "",
+                        parent_features=_parent_contract_labels(base_version),
+                        outline=data.outline.model_dump(),
+                        profile=data.profile,
+                    )
+
             if acceptance.enabled():
                 preview_url, preview_details = await _try_run_preview(
                     db, artifact_html, version.id, current_user.id
@@ -2887,6 +2904,7 @@ async def artifact(
                     outline=data.outline.model_dump(),
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
+                    assertion_completer=complete_assertions,
                 )
                 gate_outcome = await _retry_acceptance_with_evidence(
                     db,
@@ -2903,6 +2921,7 @@ async def artifact(
                     regenerate=regenerate,
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
+                    assertion_completer=complete_assertions,
                 )
                 if gate_outcome.blocked:
                     await _commit(db)
@@ -3506,6 +3525,21 @@ async def change(
                 return None
             return regenerated["html"]
 
+        async def complete_assertions():
+            """确定性规则为空时，用当前 provider 补全断言（受控 provider 可离线）。"""
+            if is_manual or data.outline is None:
+                return []
+            async with user_ai_config.activate_user_provider(
+                db, current_user.id, _config_id(data.profile)
+            ):
+                return await studio_ai.get_provider().assertions(
+                    requirement,
+                    revision_note=revision_note or "",
+                    parent_features=_parent_contract_labels(base_version),
+                    outline=data.outline.model_dump(),
+                    profile=data.profile,
+                )
+
         if acceptance.enabled():
             preview_url, preview_details = await _try_run_preview(
                 db, artifact_html, version.id, current_user.id
@@ -3525,6 +3559,7 @@ async def change(
                 outline=data.outline.model_dump() if data.outline else None,
                 remove_assertion_ids=data.remove_assertion_ids,
                 confirm_assertion_removal=data.confirm_assertion_removal,
+                assertion_completer=complete_assertions,
             )
             gate_outcome = await _retry_acceptance_with_evidence(
                 db,
@@ -3541,6 +3576,7 @@ async def change(
                 regenerate=regenerate,
                 remove_assertion_ids=data.remove_assertion_ids,
                 confirm_assertion_removal=data.confirm_assertion_removal,
+                assertion_completer=complete_assertions,
             )
             if gate_outcome.blocked:
                 await _commit(db)

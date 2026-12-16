@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from core import error_codes
 from core.exceptions import ProviderError
@@ -31,6 +31,10 @@ from services.aihub import (
 _STAGE_ERROR_CODES: Dict[str, tuple[str, str]] = {
     "plan": (error_codes.STUDIO_PLAN_FAILED, error_codes.STUDIO_PLAN_INVALID),
     "outline": (error_codes.STUDIO_OUTLINE_FAILED, error_codes.STUDIO_OUTLINE_INVALID),
+    "assertions": (
+        error_codes.STUDIO_ACCEPTANCE_ASSERTION_FAILED,
+        error_codes.STUDIO_ACCEPTANCE_ASSERTION_INVALID,
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -127,7 +131,12 @@ def _profile(profile: Optional[str]) -> Dict[str, str]:
 
 # 各阶段输出预算：可用环境变量覆盖，避免硬编码；plan/outline 保持原值，
 # artifact 需要容纳完整单文件 HTML；请求总量另按思考开关换算（见 _stage_request_tokens）。
-STAGE_MAX_TOKENS_DEFAULTS: Dict[str, int] = {"plan": 1600, "outline": 2200, "artifact": 6144}
+STAGE_MAX_TOKENS_DEFAULTS: Dict[str, int] = {
+    "plan": 1600,
+    "outline": 2200,
+    "artifact": 6144,
+    "assertions": 1200,
+}
 
 
 def _stage_max_tokens(stage: str) -> int:
@@ -531,6 +540,63 @@ async def generate_outline(
         max_completion_tokens=_stage_request_tokens("outline"), required=["title", "sections"],
     )
     return _normalize_outline(payload)
+
+
+async def generate_assertions(
+    requirement: str,
+    *,
+    revision_note: str = "",
+    parent_features: Optional[Sequence[str]] = None,
+    outline: Optional[Dict[str, Any]] = None,
+    profile: Optional[str] = None,
+    role_instruction: Optional[str] = None,
+) -> Any:
+    """模型补全验收断言：输入修改意见与父功能/Outline，输出最多 5 条原始断言。
+
+    只负责产出原始 JSON；闭集原语、来源可追溯与数量上限由
+    ``services.acceptance_assertions.normalize_model_assertions`` 校验。
+    """
+    source_lines = [str(item).strip() for item in (parent_features or []) if str(item).strip()]
+    if isinstance(outline, dict):
+        if outline.get("title"):
+            source_lines.append(str(outline["title"]))
+        for section in outline.get("sections") or []:
+            if isinstance(section, dict):
+                if section.get("name"):
+                    source_lines.append(str(section["name"]))
+                source_lines.extend(str(item) for item in section.get("blocks") or [] if item)
+        source_lines.extend(str(item) for item in outline.get("features") or [] if item)
+        source_lines.extend(str(item) for item in outline.get("interactions") or [] if item)
+    source_block = "\n".join(dict.fromkeys(source_lines))[:2000] or "（无父版本功能清单）"
+
+    user = f"""根据修改意见和父版本功能清单，为本次改动设计 1–5 条可在浏览器里执行的行为断言。
+
+修改意见：{revision_note or requirement}
+原始需求：{requirement}
+父版本功能/界面来源（source_quote 必须逐字取自这里）：
+{source_block}
+
+返回 JSON，字段：
+- assertions: 数组，最多 5 条，每条包含：
+  - id: 小写字母/数字/下划线，全局唯一
+  - source_quote: 必须逐字出现在上面“父版本功能/界面来源”中，用于追溯
+  - primitive: 只能是 initial_state / count / text_value / attribute / post_interaction / geometry / persistence / no_errors
+  - target: CSS 选择器（如 #score、.tile）
+  - expectation: {{"steps": [...], "reload": false, "checks": [...]}}
+    - steps 可选，最多 8 个；元素为 {{"type": "click"|"key"|"wait", "selector"|"key"|"millis"}}
+    - checks 至少 1 个、最多 5 个；元素为 {{"kind": "count"|"text"|"number"|"attribute"|"geometry"|"no_errors", "selector": "...", "equals"|"minimum"|"maximum"|"attribute"|"container"|"relation": ...}}
+  - 判定必须与 primitive 兼容：count→count；text_value→text/number；attribute→attribute；geometry→geometry；no_errors→no_errors。
+
+要求：只写能从页面 DOM 直接验证的断言；不写视觉像素对比；不要输出解释或代码块。"""
+    payload = await _gentxt_json(
+        _with_role(PROMPT_SYSTEM, role_instruction),
+        user,
+        stage="assertions",
+        profile=profile,
+        max_completion_tokens=_stage_request_tokens("assertions"),
+        required=["assertions"],
+    )
+    return payload.get("assertions") if isinstance(payload, dict) else []
 
 
 async def generate_outline_patch(

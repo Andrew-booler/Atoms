@@ -347,9 +347,16 @@ def normalize_model_assertions(
     parent_version: Any = None,
     outline: Optional[dict] = None,
     limit: int = MAX_ASSERTIONS,
+    strict_limit: bool = False,
 ) -> List[AcceptanceAssertion]:
-    """校验模型补全：闭集原语、未知字段拒绝、来源可追溯、最多 5 条。"""
+    """校验模型补全：闭集原语、未知字段拒绝、来源可追溯、最多 5 条。
+
+    ``strict_limit=True`` 时，模型一次给出超过 ``limit`` 条即整体作废，
+    由调用方回退确定性规则，而不是静默截断。
+    """
     if not isinstance(raw, list):
+        return []
+    if strict_limit and len(raw) > limit:
         return []
     traceable_source = source_text(
         requirement=requirement,

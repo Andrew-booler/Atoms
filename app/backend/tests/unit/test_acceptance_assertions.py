@@ -145,6 +145,26 @@ def test_model_completion_caps_at_five_and_dedupes():
     assert len(normalized) == acceptance_assertions.MAX_ASSERTIONS
 
 
+def test_model_completion_strict_limit_discards_whole_output():
+    raw = [
+        {
+            "id": f"m{index}",
+            "source_quote": "棋子",
+            "primitive": "count",
+            "target": ".tile",
+            "expectation": {"checks": [{"kind": "count", "selector": ".tile", "equals": 1}]},
+        }
+        for index in range(6)
+    ]
+    normalized = acceptance_assertions.normalize_model_assertions(
+        raw,
+        requirement="做一个 2048 游戏",
+        parent_version=ParentVersion(),
+        strict_limit=True,
+    )
+    assert normalized == []
+
+
 def test_assertion_schema_rejects_invalid_primitive_contract():
     with pytest.raises(ValidationError):
         AcceptanceAssertion.model_validate(

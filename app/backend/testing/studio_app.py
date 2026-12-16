@@ -3,6 +3,7 @@ import asyncio
 import os
 import re
 from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
@@ -52,7 +53,14 @@ engine = create_async_engine(
     execution_options={"schema_translate_map": {None: SCHEMA}},
     poolclass=NullPool,
 )
-state = {"stage": "", "mode": "", "remaining": 0, "calls": [], "patch_mode": ""}
+state = {
+    "stage": "",
+    "mode": "",
+    "remaining": 0,
+    "calls": [],
+    "patch_mode": "",
+    "assertions_response": None,
+}
 
 
 class TestSession(AsyncSession):
@@ -131,6 +139,13 @@ class ControlledProvider(studio_output.MockOutputProvider):
                 ]
             }
         return await super().outline_patch(requirement, parent_outline, **kwargs)
+
+    async def assertions(self, requirement, **kwargs):
+        state["calls"].append({"stage": "assertions", "kwargs": dict(kwargs)})
+        if await self.control("assertions"):
+            return []
+        response = state.get("assertions_response")
+        return deepcopy(response) if response else []
 
     async def section_patch(
         self, requirement, plan, outline, operations, affected_html, design_tokens, **kwargs
@@ -223,6 +238,7 @@ async def lifespan(app):
     with controlled_provider():
         state["calls"].clear()
         state["patch_mode"] = ""
+        state["assertions_response"] = None
         yield
     ExecutionService.cleanup_orphan_containers()
     await engine.dispose()
@@ -241,7 +257,7 @@ register_exception_handlers(app)
 
 @app.post('/__test/reset')
 async def reset():
-    state.update(stage="", mode="", remaining=0)
+    state.update(stage="", mode="", remaining=0, assertions_response=None)
     # 每例开始时回收沙箱容器与临时工作区：数据库执行记录会被 TRUNCATE，若外部资源
     # 不同步清理，总量上限（SANDBOX_MAX_CONTAINERS）会持续累计并在第 N 个预览起拒绝启动。
     ExecutionService.cleanup_orphan_containers()

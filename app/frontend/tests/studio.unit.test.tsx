@@ -948,7 +948,82 @@ describe('版本', () => {
     await waitFor(() => expect(onRiskPublished).toHaveBeenCalled());
   });
 
-  it('版本-单元-09：预览区提供版本详情入口', async () => {
+  it('版本-单元-09：通过的验收报告展示逐条断言与重试轮次', async () => {
+    const report: AcceptanceReport = {
+      id: 12,
+      project_id: 101,
+      version_id: 202,
+      status: 'passed',
+      attempt: 2,
+      retry_of_report_id: 11,
+      assertions: [{ id: 'tiles_initial', primitive: 'initial_state', target: '.tile' }],
+      results: [
+        {
+          assertion_id: 'tiles_initial',
+          primitive: 'initial_state',
+          origin: 'new',
+          passed: true,
+          selector: '.tile',
+        },
+      ],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 900,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+      />
+    );
+
+    expect(await screen.findByText('验收通过')).toBeInTheDocument();
+    expect(screen.getByText('tiles_initial')).toBeInTheDocument();
+    expect(screen.getByText(/第 2 次（重试自报告 #11）/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '带风险发布' })).toBeNull();
+  });
+
+  it('版本-单元-10：未验证报告显示未执行断言，不显示通过', async () => {
+    const report: AcceptanceReport = {
+      id: 13,
+      project_id: 101,
+      version_id: 202,
+      status: 'unverified',
+      attempt: 1,
+      retry_of_report_id: null,
+      assertions: [{ id: 'score_initial', primitive: 'initial_state', target: '#score' }],
+      results: [],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 40,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+      />
+    );
+
+    expect(await screen.findByText('未验收')).toBeInTheDocument();
+    expect(screen.getByText(/本次没有执行断言/)).toBeInTheDocument();
+    expect(screen.queryByText('验收通过')).toBeNull();
+  });
+
+  it('版本-单元-11：预览区提供版本详情入口', async () => {
     const user = userEvent.setup();
     const onShowVersions = vi.fn();
     render(<ArtifactPreview {...previewProps({ html, versions, onShowVersions })} />);

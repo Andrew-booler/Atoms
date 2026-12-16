@@ -913,7 +913,7 @@ Phase 20 ── 验收失败回注 + 定向修复 + 复验预算 + 回归断言�
 
 ### Phase 19：行为验收与版本门禁（P0，下一轮首位）
 
-> 新增并排期于 2026-12-16。编号追加在末尾以保持既有引用稳定；**状态：第一、二批已实施（2026-12-17）**，Phase 20 仍待做。实施记录见 [验收设计与测试](modules/验收设计与测试.md) 第 4 节与 [测试执行记录](测试执行记录.md)。
+> 新增并排期于 2026-12-16。编号追加在末尾以保持既有引用稳定；**状态：Phase 19 已完成（仅本地验证；镜像内 Chromium 未验证）**，Phase 20 未开始。实施记录见 [验收设计与测试](modules/验收设计与测试.md) 第 4 节与 [测试执行记录](测试执行记录.md)。
 
 **要解决的问题**：当前生成链路只保证“HTML 能保存、能预览”，不保证“用户这次改动真的生效”。用户说“把分数改成 100”，产物可能只是把页面标签改掉、计分脚本没变；现有能力都无法判定这类“看起来改了、跑起来没改”的产物。
 
@@ -969,12 +969,12 @@ Phase 20 ── 验收失败回注 + 定向修复 + 复验预算 + 回归断言�
 | 2-2 | 验收报告查询接口 `GET /projects/{id}/versions/{id}/acceptance` 与前端版本详情断言展示（状态/期望/实际/错误摘要，不含 HTML 与截图） | 已完成 |
 | 2-3 | 失败终态决策 `POST .../acceptance/decision`：保留原版本 / 手动修复 / 带风险发布；风险发布必须显式确认并写 `acceptance_decisions` 审计 | 已完成 |
 | 2-4 | 删除父版本回归断言必须显式确认：未确认记 `unverified` + `assertion_removal_required` 并阻断，确认后写入 `deleted_assertions_json` | 已完成（API 与测试；前端暂无选择删除断言的入口） |
-| 2-5 | 真实 PostgreSQL schema + 真实 Docker 沙箱 `preview_url` + 真实 Playwright 全链路集成；非 2048 场景 `not_applicable` + 确认 | 已完成，真实链路 1 条通过 |
-| 2-6 | 镜像内 Chromium 验证 | 未完成：`python:3.12-slim` 缺 `libatomic1` 已修 Dockerfile；本机构建镜像时 Debian/PyPI 直连超时或被拒，未完成整镜像构建验证（详见测试执行记录） |
+| 2-5 | 真实 PostgreSQL schema + 真实 Docker 沙箱 `preview_url` + 真实 Playwright 全链路集成；非 2048 页面 fixture 的 `not_applicable` + 确认 | 已完成：真实链路 1 条通过；非 2048 用例覆盖首轮阻断、确认后 200、报告不含 failed |
+| 2-6 | 镜像内 Chromium 验证 | 部署前阻塞：`libatomic1` 缺失已修 Dockerfile；本机 Debian 源仍不可达，未完成整镜像构建与容器内启动验证 |
+| 2-7 | 真实模型断言补全接入 provider 链：修改意见 + 父功能/Outline → ≤5 条断言，过 JSON schema、原语白名单、`source_quote` 可追溯；失败/超限回退确定性规则 | 已完成（受控 provider 测试，零真实 AI） |
+| 2-8 | `/artifact` 自动重试集成用例；版本详情展示 passed/failed/unverified 三类报告与最小证据 | 已完成 |
 
-第二批未做：真实模型断言补全；定向修复 / 循环重试与预算（Phase 20）；前端选择删除回归断言的入口（Phase 20 回归套件沉淀）。
-
-第一批未做（留给 Phase 20）：失败后的定向修复/整页重做决策；真实 AI 断言补全接入。
+收尾批次未做：前端选择删除回归断言的入口；真实 AI 端到端调用（按约定不做）。
 
 **验收标准**：
 

@@ -49,6 +49,12 @@ HTML_2048 = """<!DOCTYPE html><html><head><style>
 
 HTML_2048_SCORE_100 = HTML_2048.replace('id="score">0<', 'id="score">100<')
 
+#: 简单非 2048 页面：只有静态标题与一条记录，不含计分/棋盘/棋子等可推导语义。
+HTML_LEDGER = (
+    "<!DOCTYPE html><html><body><h1>记账本</h1>"
+    "<ul><li>早餐 12 元</li></ul></body></html>"
+)
+
 
 class ScriptedRunner:
     """按断言 id 返回固定结果，不启动浏览器。"""
@@ -322,15 +328,22 @@ async def test_removing_regression_assertion_requires_confirmation_and_is_audite
 async def test_non_2048_manual_change_is_not_applicable_with_confirmation(client, monkeypatch):
     project_id = await _create_project(client)
     monkeypatch.setenv("STUDIO_ACCEPTANCE_MODE", "enforce")
-    plain_html = "<!DOCTYPE html><html><body><h1>记账本</h1></body></html>"
-    payload = {"requirement": "做一个记账本", "html": plain_html, "note": "做一个记账本"}
+    payload = {"requirement": "做一个记账本", "html": HTML_LEDGER, "note": "做一个记账本"}
 
     blocked = await client.post(f"{API}/projects/{project_id}/changes", json=payload)
     assert blocked.status_code == 409, blocked.text
     error = blocked.json()
     assert error["code"] == "STUDIO_ACCEPTANCE_UNAVAILABLE"
     assert error["details"]["acceptance"]["status"] == "not_applicable"
+    assert error["details"]["acceptance"]["failed"] == []
     assert error["details"]["confirmable"] is True
+
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    draft = detail["versions"][0]
+    assert draft["acceptance_status"] == "not_applicable"
+    reports = await _reports(draft["id"])
+    assert [row.status for row in reports] == ["not_applicable"]
+    assert detail["project"]["current_version"] in (None, 0)
 
     confirmed = await client.post(
         f"{API}/projects/{project_id}/changes",
@@ -340,6 +353,96 @@ async def test_non_2048_manual_change_is_not_applicable_with_confirmation(client
     body = confirmed.json()
     assert body["version"]["acceptance_status"] == "not_applicable"
     assert "验收通过" not in body["message"]["content"]
+    assert all(row.status != "failed" for row in await _reports(body["version"]["id"]))
+
+
+async def test_artifact_route_retries_once_with_evidence(client, monkeypatch):
+    """/artifact 生成路径同样必须“失败证据回注 → 重试一次 → 仍失败才 409”。"""
+    project_id = await _create_project(client)
+    runner = ScriptedRunner(fail_ids={"tiles_initial"}, calls_fail_times=1)
+    _install(monkeypatch, runner)
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/artifact",
+        json={
+            "requirement": "做一个 2048 游戏",
+            "plan_summary": "先做计分与棋盘，再补移动与重开。",
+            "outline": OUTLINE_2048,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"]["acceptance_status"] == "passed"
+    reports = await _reports(body["version"]["id"])
+    assert [row.status for row in reports] == ["passed", "failed"]
+    assert [row.attempt for row in reports] == [2, 1]
+    assert reports[0].retry_of_report_id == reports[1].id
+    assert runner.calls >= 2
+
+
+async def test_model_completion_supplies_assertions_when_rules_are_empty(client, monkeypatch):
+    project_id = await _create_project(client)
+    host.state["assertions_response"] = [
+        {
+            "id": "counter_text",
+            "source_quote": "点击按钮后计数加一",
+            "primitive": "text_value",
+            "target": "#count",
+            "expectation": {"checks": [{"kind": "number", "selector": "#count", "equals": 1}]},
+        }
+    ]
+    _install(monkeypatch, ScriptedRunner())
+    outline = {
+        "title": "计数器",
+        "sections": [{"key": "main", "name": "计数", "blocks": ["当前计数"]}],
+        "features": ["点击按钮后计数加一"],
+        "interactions": ["点击按钮后计数加一"],
+        "seed_data": [],
+    }
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "点击按钮后计数加一",
+            "outline": outline,
+            "revision_note": "点击按钮后计数加一",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    reports = await _reports(response.json()["version"]["id"])
+    assertions = json.loads(reports[0].assertions_json)
+    assert [item["id"] for item in assertions] == ["counter_text"]
+    assert any(call["stage"] == "assertions" for call in host.state["calls"])
+
+
+async def test_model_completion_invalid_output_falls_back_to_not_applicable(client, monkeypatch):
+    project_id = await _create_project(client)
+    host.state["assertions_response"] = [{}] * 6
+    _install(monkeypatch, ScriptedRunner())
+    outline = {
+        "title": "计数器",
+        "sections": [{"key": "main", "name": "计数", "blocks": ["当前计数"]}],
+        "features": ["点击按钮后计数加一"],
+        "interactions": ["点击按钮后计数加一"],
+        "seed_data": [],
+    }
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "点击按钮后计数加一",
+            "outline": outline,
+            "revision_note": "点击按钮后计数加一",
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["details"]["acceptance"]["status"] == "not_applicable"
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    reports = await _reports(detail["versions"][0]["id"])
+    assert [row.status for row in reports] == ["not_applicable"]
 
 
 def _docker_ready() -> bool:

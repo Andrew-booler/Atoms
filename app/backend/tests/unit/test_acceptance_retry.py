@@ -157,6 +157,75 @@ async def test_retry_attempt_and_origin_are_persisted_in_report():
     assert json.loads(report.deleted_assertions_json) == []
 
 
+async def test_model_completion_used_when_rules_yield_nothing():
+    raw = [
+        {
+            "id": "counter_text",
+            "source_quote": "点击按钮后计数加一",
+            "primitive": "text_value",
+            "target": "#count",
+            "expectation": {"checks": [{"kind": "number", "selector": "#count", "equals": 1}]},
+        }
+    ]
+    db = FakeDb()
+
+    async def completer():
+        return raw
+
+    outcome = await _evaluate(
+        db,
+        requirement="点击按钮后计数加一",
+        base_version=None,
+        assertion_completer=completer,
+    )
+
+    assert outcome.status == acceptance.STATUS_PASSED
+    assert [item.id for item in outcome.assertions] == ["counter_text"]
+    assert outcome.assertions[0].source_quote == "点击按钮后计数加一"
+
+
+async def test_model_completion_failure_falls_back_to_rules():
+    db = FakeDb()
+
+    async def broken():
+        raise RuntimeError("provider down")
+
+    outcome = await _evaluate(
+        db,
+        requirement="点击按钮后计数加一",
+        base_version=None,
+        assertion_completer=broken,
+    )
+    assert outcome.status == acceptance.STATUS_NOT_APPLICABLE
+    assert outcome.blocked is True
+    assert outcome.reason == "not_applicable"
+
+    over_limit = FakeDb()
+
+    async def too_many():
+        return [
+            {
+                "id": f"m{index}",
+                "source_quote": "点击按钮后计数加一",
+                "primitive": "text_value",
+                "target": "#count",
+                "expectation": {
+                    "checks": [{"kind": "number", "selector": "#count", "equals": index}]
+                },
+            }
+            for index in range(6)
+        ]
+
+    capped = await _evaluate(
+        over_limit,
+        requirement="点击按钮后计数加一",
+        base_version=None,
+        assertion_completer=too_many,
+    )
+    assert capped.status == acceptance.STATUS_NOT_APPLICABLE
+    assert capped.assertions == []
+
+
 async def test_removing_regression_assertion_requires_explicit_confirmation():
     parent_assertions = acceptance_assertions.derive_assertions(
         requirement="做一个 2048 游戏", parent_version=ParentVersion()

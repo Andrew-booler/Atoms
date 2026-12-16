@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,8 @@ _DEFAULT_RETRY_LIMIT = 1
 _MAX_RETRY_LIMIT = 1
 
 REASON_ASSERTION_REMOVAL = "assertion_removal_required"
+
+logger = logging.getLogger(__name__)
 
 _semaphore: Optional[asyncio.Semaphore] = None
 _semaphore_limit = 0
@@ -307,11 +310,14 @@ async def evaluate(
     retry_of_report_id: Optional[int] = None,
     remove_assertion_ids: Sequence[str] = (),
     confirm_assertion_removal: bool = False,
+    assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> GateOutcome:
     """执行验收并返回门禁结论；不会修改 ``project.current_version``。
 
     ``remove_assertion_ids`` 指向父版本已验收的回归断言；删除必须先经
     ``confirm_assertion_removal`` 显式确认，未确认时记 ``unverified`` 并阻断。
+    ``assertion_completer`` 仅在确定性规则推导不出断言时调用，返回原始模型
+    输出；校验失败或超过 5 条时回退确定性规则。
     """
     if not enabled():
         return GateOutcome(status=STATUS_SKIPPED, summary="")
@@ -338,6 +344,27 @@ async def evaluate(
             parent_accepted = [item for item in parent_accepted if item.id not in remove_ids]
             # 同一行为本轮即使还能确定性推导，也按“已删除”处理，不再执行或复查。
             derived = [item for item in derived if item.id not in remove_ids]
+
+    # 规则优先：确定性推导为空时才请模型补全；失败、超限或全部不可追溯时
+    # 保持空集，由后续 not_applicable 流程要求人工确认。
+    if not derived and assertion_completer is not None:
+        raw_assertions: Any = []
+        try:
+            raw_assertions = await assertion_completer()
+        except Exception:  # noqa: BLE001 - 模型补全失败必须回退确定性规则
+            logger.warning("模型断言补全失败，回退确定性规则", exc_info=True)
+        if raw_assertions:
+            derived = acceptance_assertions.normalize_model_assertions(
+                raw_assertions,
+                requirement=requirement,
+                revision_note=revision_note,
+                parent_version=base_version,
+                outline=outline,
+                strict_limit=True,
+            )
+        if not derived:
+            logger.info("模型断言补全为空或无效，回退确定性规则")
+
     fresh, regression = acceptance_assertions.classify_assertions(derived, parent_accepted)
     combined = fresh + regression
 
