@@ -6,7 +6,7 @@
 
 import pytest
 
-from schemas.aihub import GenTxtRequest, ChatMessage, GenTxtResponse
+from schemas.aihub import ChatMessage, GenTxtRequest, GenTxtResponse
 from services import aihub, model_narrative, studio_ai
 
 # ==================== 受控 provider ====================

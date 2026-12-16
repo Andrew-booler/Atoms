@@ -688,6 +688,7 @@ async def _generate_artifact(
     change_kind: str,
     requested_mode: Optional[str] = None,
     tool_results: str = "",
+    revision_note: Optional[str] = None,
 ) -> Dict[str, Any]:
     """revision 优先分节替换；失败自动带完整旧页重试，仍失败则要求用户确认。
 
@@ -742,6 +743,10 @@ async def _generate_artifact(
     if requested_mode == "fallback":
         # 整页重做必须由用户显式确认（前端在 409 后带 generation_mode=fallback 重发）。
         return await full("requested_fallback")
+    if artifact_patching.requires_full_rebuild(requirement, revision_note):
+        # 布局/动画类修改通常落在 <style>/<script>，不在任何可替换区块内；
+        # 分节替换只能把父区块原样返回，必须由用户确认后整页重做。
+        return pending("layout_patch_requires_rebuild")
     parent_outline = loads_json(base_version.outline_json)
     if not isinstance(parent_outline, dict):
         return pending("parent_outline_missing")
@@ -756,21 +761,9 @@ async def _generate_artifact(
 
     operations = artifact_patching.diff_outline(parent_outline, outline)
     if not operations:
-        # Outline 无实质变化：直接沿用父页面，不做整页重做，也不再调用模型。
-        manifest: Dict[str, Any] = {
-            "stage": "artifact",
-            "no_affected_sections": True,
-            "affected_sections": [],
-        }
-        if marker_adapter:
-            manifest["marker_adapter"] = marker_adapter
-        return {
-            "html": parent_html,
-            "generation_mode": "section_patch",
-            "fallback_reason": None,
-            "context_manifest": manifest,
-            "pending_confirmation": None,
-        }
+        # Outline 无实质变化：分节补丁不可能改出任何内容，
+        # 不能把父页面原样存成新版本（假 v2），交由用户确认整页重做。
+        return pending("section_patch_no_change:no_affected_sections")
     replacements = [operation for operation in operations if operation["op"] in {"add", "update"}]
     if not replacements:
         try:
@@ -821,6 +814,10 @@ async def _generate_artifact(
             )
             fragments = artifact_patching.parse_section_fragments(raw)
             html = artifact_patching.apply_section_patch(parent_html, fragments, operations)
+            if artifact_patching.is_unchanged_html(parent_html, html):
+                # 模型原样返回父区块：结构合法但没有实际修改，必须按失败处理，
+                # 否则会把父页面保存成与上一版逐字节相同的新版本。
+                raise artifact_patching.SectionPatchError("patched_html_unchanged")
             manifest = orchestrator.last_context_manifest or {}
             manifest["section_patch_attempts"] = attempt
             if marker_adapter:
@@ -2415,6 +2412,7 @@ async def artifact(
                     base_version=base_version,
                     change_kind=change_kind,
                     requested_mode=requested_mode,
+                    revision_note=data.revision_note,
                 )
             except AppError:
                 raise
@@ -2962,6 +2960,7 @@ async def change(
                         base_version=base_version,
                         change_kind=change_kind,
                         requested_mode=requested_mode,
+                        revision_note=data.revision_note,
                     )
                 except AppError:
                     raise
@@ -3768,6 +3767,7 @@ async def _resume_artifact(
                     change_kind=iteration.change_kind,
                     requested_mode=None,
                     tool_results=tool_context["text"],
+                    revision_note=iteration.revision_note,
                 )
             except AppError:
                 raise

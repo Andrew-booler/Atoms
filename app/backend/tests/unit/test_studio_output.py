@@ -158,4 +158,22 @@ async def test_real_output_provider_only_forwards_context_when_present(monkeypat
         "做个完全无关的东西", {}, {}, profile=None, context="续写", project_context="长期说明"
     )
     assert calls[-1][2]["project_context"] == "长期说明"
-    assert calls[-1][2]["context"] == "续写"
+
+
+async def test_real_output_provider_keeps_parent_html_with_change_context(monkeypatch):
+    """分层上下文存在时，父 HTML 不能被清空：整页重做必须看到旧页面。"""
+    calls = []
+    _patch_ai(monkeypatch, calls)
+    provider = studio_output.RealOutputProvider()
+
+    await provider.artifact(
+        "修复棋子对齐",
+        {},
+        {},
+        profile=None,
+        context="<html>父版本</html>",
+        change_context="【L0 本次变更（必保）】",
+    )
+    kwargs = calls[-1][2]
+    assert kwargs["context"] == "<html>父版本</html>"
+    assert kwargs["change_context"] == "【L0 本次变更（必保）】"

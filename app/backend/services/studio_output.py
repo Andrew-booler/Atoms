@@ -203,7 +203,9 @@ class RealOutputProvider:
             plan,
             outline,
             profile=kwargs.get("profile"),
-            context=None if change_context else kwargs.get("context"),
+            # 分层上下文只带相关分节；父页面本身仍须进入提示词，
+            # 不能因为存在 change_context 就把 context 清空。
+            context=kwargs.get("context"),
             **extra,
         )
 

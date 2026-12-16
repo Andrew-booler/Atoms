@@ -231,3 +231,35 @@ def test_find_dangling_references_ignores_similar_ids():
     html = '<a href="#listing">列表</a><script>getElementById("stats")</script>'
     assert patching.find_dangling_references(html, {"list"}) == set()
     assert patching.find_dangling_references(html, {"stats"}) == {"stats"}
+
+
+def test_is_unchanged_html_ignores_insignificant_whitespace():
+    parent = _html("hero|<h1>首页</h1>", "footer|<p>页脚</p>")
+    reindented = parent.replace("<h1>", "<h1>\n  ").replace("</h1>", "\n</h1>")
+    assert patching.is_unchanged_html(parent, reindented) is True
+    changed = parent.replace("首页", "新首页")
+    assert patching.is_unchanged_html(parent, changed) is False
+
+
+def test_is_unchanged_html_detects_real_text_change():
+    assert patching.is_unchanged_html("<p>分数 0</p>", "<p>分数 1</p>") is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "修改布局问题：所有棋子都叠在棋盘的左上角了",
+        "修复生成动画：棋子先出现在左上角",
+        "棋子与棋盘格没有完全对齐",
+        "调整方块之间的间距",
+        "the tiles overlap, fix layout",
+    ],
+)
+def test_requires_full_rebuild_recognizes_layout_requests(text):
+    assert patching.requires_full_rebuild(text) is True
+
+
+def test_requires_full_rebuild_keeps_content_requests_in_section_patch():
+    assert patching.requires_full_rebuild("把标题改成红色") is False
+    assert patching.requires_full_rebuild("新增夜间模式", None) is False
+    assert patching.requires_full_rebuild("记录每日饮水量") is False

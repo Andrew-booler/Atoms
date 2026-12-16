@@ -36,6 +36,16 @@ _BLOCK_RE = re.compile(
 )
 _REMOVAL_WORDS = ("删除", "移除", "去掉", "删掉", "不要", "取消", "remove", "delete")
 
+#: 布局/动画类诉求通常落在 <style>/<script>，不在任何 HTML 区块内，
+#: 分节替换只能原样返回，必须改为整页重做。
+_LAYOUT_WORDS = (
+    "对齐", "偏移", "位置", "动画", "挤", "重叠", "左上", "右下",
+    "布局", "间距", "尺寸", "错位", "居中", "缩放", "宽高",
+    "align", "offset", "animation", "overlap", "layout", "spacing",
+)
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+_TAG_SPLIT_RE = re.compile(r"(<[^>]*>)")
+
 
 class OutlinePatchError(ValueError):
     """Outline 补丁解析、校验或应用失败。"""
@@ -337,6 +347,36 @@ def diff_outline(parent_outline: Dict[str, Any], current_outline: Dict[str, Any]
         if key not in current:
             operations.append({"op": "remove", "key": key, "section": section, "reason": "outline diff"})
     return operations
+
+
+def requires_full_rebuild(*texts: Any) -> bool:
+    """需求是否属于布局/动画类；这类修改不能只靠 HTML 区块补丁完成。"""
+    lowered = " ".join(str(text or "") for text in texts).lower()
+    return any(word in lowered for word in _LAYOUT_WORDS)
+
+
+def normalize_html(html: str) -> str:
+    """忽略无意义空白的归一化，只用于判断内容是否真的发生变化。
+
+    标签原样保留；文本节点折叠空白并去掉首尾空白，空白-only 文本节点丢弃。
+    这样重排缩进、换行不会被视为修改，而正文内容的增删改仍可识别。
+    """
+    parts = []
+    for token in _TAG_SPLIT_RE.split(html or ""):
+        if not token:
+            continue
+        if token.startswith("<"):
+            parts.append(token)
+            continue
+        text = _WHITESPACE_RUN_RE.sub(" ", token).strip()
+        if text:
+            parts.append(text)
+    return "".join(parts)
+
+
+def is_unchanged_html(parent_html: str, result_html: str) -> bool:
+    """补丁结果与父 HTML 规范化后相同，说明模型没有产生任何实际修改。"""
+    return normalize_html(parent_html) == normalize_html(result_html)
 
 
 def parse_section_fragments(raw: str) -> Dict[str, str]:
