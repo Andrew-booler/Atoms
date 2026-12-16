@@ -105,6 +105,67 @@ export interface VersionSummary {
 
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_applicable';
 
+/** 验收报告里的断言与逐条结果；只含最小证据，不含 HTML 与截图。 */
+export interface AcceptanceAssertionRecord {
+  id: string;
+  source_quote?: string;
+  primitive?: string;
+  target?: string;
+  origin?: 'new' | 'regression';
+}
+
+export interface AcceptanceResultRecord {
+  assertion_id: string;
+  primitive?: string;
+  origin?: string;
+  passed: boolean;
+  selector?: string | null;
+  expected?: unknown;
+  actual?: unknown;
+  duration_ms?: number;
+  error?: string | null;
+}
+
+export interface AcceptanceDeletedAssertion {
+  id: string;
+  primitive?: string;
+  target?: string;
+  source_quote?: string;
+  reason?: string;
+}
+
+export interface AcceptanceReport {
+  id: number;
+  project_id: number;
+  version_id?: number | null;
+  iteration_id?: number | null;
+  status: AcceptanceStatus;
+  /** 1 为首轮，2 为回注失败证据后的自动重试。 */
+  attempt: number;
+  retry_of_report_id?: number | null;
+  assertions: AcceptanceAssertionRecord[];
+  results: AcceptanceResultRecord[];
+  deleted_assertions: AcceptanceDeletedAssertion[];
+  runner?: string;
+  duration_ms?: number;
+  created_at?: string | null;
+}
+
+export interface AcceptanceReportList {
+  reports: AcceptanceReport[];
+}
+
+export type AcceptanceDecisionAction = 'keep' | 'manual_fix' | 'risk_publish';
+
+export interface AcceptanceDecision {
+  id: number;
+  action: AcceptanceDecisionAction;
+  version_id: number;
+  version_no: number;
+  project_current_version?: number | null;
+  created_at?: string | null;
+}
+
 export interface FeatureEntry {
   key?: string;
   label?: string;
@@ -255,6 +316,9 @@ export interface ChangePayload {
   confirm_feature_removal?: boolean;
   /** Phase 19：验收未执行或无可执行断言时，用户确认后允许发布（仍不记为通过）。 */
   confirm_acceptance?: boolean;
+  /** Phase 19 第二批：删除父版本回归断言的显式确认与目标断言 id。 */
+  confirm_assertion_removal?: boolean;
+  remove_assertion_ids?: string[];
 }
 
 export interface ApiErrorBody {
@@ -307,17 +371,41 @@ export const readPendingConfirmation = (error: unknown): PendingConfirmation | u
 export interface AcceptanceFailure {
   status: AcceptanceStatus;
   failedIds: string[];
+  reason?: string;
+  attempts?: number;
+  retried?: boolean;
+  /** 请求删除但未确认的回归断言 id。 */
+  deletedIds: string[];
 }
 
 export const readAcceptanceFailure = (error: unknown): AcceptanceFailure | undefined => {
   const details = describeErrorDetails(error);
-  const acceptance = details?.acceptance as { status?: string; failed?: { id?: string }[] } | undefined;
+  const acceptance = details?.acceptance as
+    | {
+        status?: string;
+        reason?: string;
+        attempts?: number;
+        retried?: boolean;
+        failed?: { id?: string }[];
+        deleted?: { id?: string }[];
+      }
+    | undefined;
   const status = acceptance?.status;
   if (status !== 'failed' && status !== 'unverified' && status !== 'not_applicable') return undefined;
   const failedIds = (acceptance?.failed ?? [])
     .map(item => (typeof item?.id === 'string' ? item.id : ''))
     .filter(Boolean);
-  return { status, failedIds };
+  const deletedIds = (acceptance?.deleted ?? [])
+    .map(item => (typeof item?.id === 'string' ? item.id : ''))
+    .filter(Boolean);
+  return {
+    status,
+    failedIds,
+    reason: acceptance?.reason,
+    attempts: acceptance?.attempts,
+    retried: acceptance?.retried,
+    deletedIds,
+  };
 };
 
 export const studioApi = {
@@ -555,5 +643,38 @@ export const studioApi = {
       data: { version_id: versionId },
     });
     return res.data as ProjectSummary;
+  },
+
+  /** Phase 19：读取版本的验收报告（含重试轮次与删除断言审计）。 */
+  async getAcceptanceReports(
+    projectId: number,
+    versionId: number,
+    limit = 20
+  ): Promise<AcceptanceReportList> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/versions/${versionId}/acceptance?limit=${limit}`,
+      method: 'GET',
+      data: {},
+    });
+    return res.data as AcceptanceReportList;
+  },
+
+  /** Phase 19：验收失败终态决策；risk_publish 必须显式 confirm。 */
+  async acceptanceDecision(
+    projectId: number,
+    versionId: number,
+    payload: {
+      action: AcceptanceDecisionAction;
+      reason?: string;
+      confirm?: boolean;
+      report_id?: number;
+    }
+  ): Promise<AcceptanceDecision> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/versions/${versionId}/acceptance/decision`,
+      method: 'POST',
+      data: payload,
+    });
+    return res.data as AcceptanceDecision;
   },
 };

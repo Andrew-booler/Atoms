@@ -213,6 +213,9 @@ class ArtifactRequest(BaseModel):
     confirm_feature_removal: bool = False
     #: Phase 19：验收未执行或无可执行断言时，用户显式确认后允许发布（仍不记为通过）。
     confirm_acceptance: bool = False
+    #: Phase 19 第二批：请求删除父版本已验收的回归断言；必须先显式确认。
+    remove_assertion_ids: List[str] = Field(default_factory=list, max_length=20)
+    confirm_assertion_removal: bool = False
 
 
 class EditArtifactRequest(BaseModel):
@@ -246,6 +249,9 @@ class ChangeRequest(BaseModel):
     confirm_feature_removal: bool = False
     #: Phase 19：验收未执行或无可执行断言时，用户显式确认后允许发布（仍不记为通过）。
     confirm_acceptance: bool = False
+    #: Phase 19 第二批：请求删除父版本已验收的回归断言；必须先显式确认。
+    remove_assertion_ids: List[str] = Field(default_factory=list, max_length=20)
+    confirm_assertion_removal: bool = False
 
 
 class BuildResponse(BaseModel):

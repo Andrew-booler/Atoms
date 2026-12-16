@@ -4,10 +4,59 @@ import type { ReactNode } from 'react';
 import {
   describeError,
   studioApi,
+  type AcceptanceReport,
+  type AcceptanceResultRecord,
   type FeatureEntry,
   type VersionDetail,
   type VersionSummary,
 } from '@/lib/studio';
+
+const ACCEPTANCE_LABELS: Record<string, string> = {
+  passed: '验收通过',
+  failed: '验收失败',
+  unverified: '未验收',
+  not_applicable: '无可执行行为',
+};
+
+const acceptanceTone = (status?: string | null) => {
+  if (status === 'passed') return 'border-emerald-200 bg-emerald-50 text-emerald-700';
+  if (status === 'failed') return 'border-red-200 bg-red-50 text-red-600';
+  return 'border-amber-200 bg-amber-50 text-amber-700';
+};
+
+const evidenceText = (value: unknown): string => {
+  if (value == null || value === '') return '未记录';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+};
+
+function AcceptanceRow({ result }: { result: AcceptanceResultRecord }) {
+  return (
+    <li className="rounded border border-line bg-paper px-2 py-1.5 text-[11.5px]">
+      <div className="flex items-center gap-1.5">
+        <span className={result.passed ? 'font-medium text-emerald-600' : 'font-medium text-red-600'}>
+          {result.passed ? '通过' : '失败'}
+        </span>
+        <span className="mono text-ink">{result.assertion_id}</span>
+        {result.primitive ? <span className="text-ink-faint">{result.primitive}</span> : null}
+        {result.origin === 'regression' ? (
+          <span className="text-ink-faint">回归</span>
+        ) : null}
+        {result.selector ? <span className="mono text-ink-faint">{result.selector}</span> : null}
+      </div>
+      {!result.passed ? (
+        <p className="mt-1 text-ink-soft">
+          期望 {evidenceText(result.expected)}；实际 {evidenceText(result.actual)}
+          {result.error ? `；错误 ${result.error}` : ''}
+        </p>
+      ) : null}
+    </li>
+  );
+}
 
 const CHANGE_KIND_LABELS: Record<string, string> = {
   initial: '初始生成',
@@ -64,8 +113,14 @@ interface VersionHistoryDialogProps {
   busy?: boolean;
   onClose: () => void;
   onRestore: (version: VersionSummary) => void;
+  /** 带风险发布成功后刷新项目与版本列表。 */
+  onRiskPublished?: () => void;
+  /** 把失败版本带入编辑器手动修复。 */
+  onManualFix?: (detail: VersionDetail) => void;
   /** 测试或复用场景可注入读取器；默认走 studioApi。 */
   loadDetail?: (versionId: number, projectId: number) => Promise<VersionDetail>;
+  /** 测试或复用场景可注入验收报告读取器。 */
+  loadAcceptance?: (versionId: number, projectId: number) => Promise<AcceptanceReport[]>;
 }
 
 export function VersionHistoryDialog({
@@ -76,7 +131,10 @@ export function VersionHistoryDialog({
   busy = false,
   onClose,
   onRestore,
+  onRiskPublished,
+  onManualFix,
   loadDetail,
+  loadAcceptance,
 }: VersionHistoryDialogProps) {
   const activeId = useMemo(
     () => versions.find((item) => item.version_no === activeVersion)?.id ?? versions[0]?.id ?? null,
@@ -86,6 +144,10 @@ export function VersionHistoryDialog({
   const [detail, setDetail] = useState<VersionDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reports, setReports] = useState<AcceptanceReport[]>([]);
+  const [reportsError, setReportsError] = useState<string | null>(null);
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -109,6 +171,22 @@ export function VersionHistoryDialog({
   }, [open, selectedId, projectId, loadDetail]);
 
   useEffect(() => {
+    if (!open || selectedId == null) return;
+    let cancelled = false;
+    const load =
+      loadAcceptance ??
+      ((id: number, pid: number) =>
+        studioApi.getAcceptanceReports(pid, id).then((value) => value.reports));
+    setReports([]);
+    setReportsError(null);
+    setDecisionError(null);
+    void load(selectedId, projectId)
+      .then((value) => { if (!cancelled) setReports(value); })
+      .catch((failure) => { if (!cancelled) setReportsError(describeError(failure)); });
+    return () => { cancelled = true; };
+  }, [open, selectedId, projectId, loadAcceptance]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -124,6 +202,42 @@ export function VersionHistoryDialog({
   const diff = detail?.feature_diff ?? null;
   const diffReason = detail?.feature_diff_reason ?? null;
   const isActive = detail != null && detail.version_no === activeVersion;
+  const latestReport = reports[0] ?? null;
+
+  const riskPublish = () => {
+    if (!detail || !latestReport || decisionBusy) return;
+    const confirmText =
+      '该版本未通过行为验收。带风险发布只会把项目当前版本切到它，并写入审计记录。确认继续？';
+    if (typeof window === 'undefined' || typeof window.confirm !== 'function') return;
+    if (!window.confirm(confirmText)) return;
+    setDecisionBusy(true);
+    setDecisionError(null);
+    void studioApi
+      .acceptanceDecision(projectId, detail.id, {
+        action: 'risk_publish',
+        confirm: true,
+        reason: '版本详情中确认带风险发布',
+        report_id: latestReport.id,
+      })
+      .then(() => { onRiskPublished?.(); })
+      .catch((failure) => { setDecisionError(describeError(failure)); })
+      .finally(() => { setDecisionBusy(false); });
+  };
+
+  const keepVersion = () => {
+    if (!detail || decisionBusy) return;
+    setDecisionBusy(true);
+    setDecisionError(null);
+    void studioApi
+      .acceptanceDecision(projectId, detail.id, {
+        action: 'keep',
+        reason: '版本详情中保留原版本',
+        report_id: latestReport?.id,
+      })
+      .then(() => { onClose(); })
+      .catch((failure) => { setDecisionError(describeError(failure)); })
+      .finally(() => { setDecisionBusy(false); });
+  };
 
   return (
     <div
@@ -275,6 +389,89 @@ export function VersionHistoryDialog({
                     <span className="text-ink-soft">
                       {diffReason ? (DIFF_REASON_LABELS[diffReason] ?? `无法对比：${diffReason}`) : '无差异数据。'}
                     </span>
+                  )}
+                </Field>
+
+                <Field label="行为验收">
+                  {reportsError ? (
+                    <span className="text-red-600">读取失败：{reportsError}</span>
+                  ) : !latestReport ? (
+                    <span className="text-ink-soft">该版本没有验收报告（验收未启用或历史版本）。</span>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`rounded border px-1.5 py-0.5 text-[11px] ${acceptanceTone(latestReport.status)}`}>
+                          {ACCEPTANCE_LABELS[latestReport.status] ?? latestReport.status}
+                        </span>
+                        <span className="text-[11px] text-ink-faint">
+                          第 {latestReport.attempt} 次
+                          {latestReport.retry_of_report_id
+                            ? `（重试自报告 #${latestReport.retry_of_report_id}）`
+                            : ''}
+                        </span>
+                        <span className="text-[11px] text-ink-faint">
+                          执行器 {latestReport.runner || '未记录'} · {latestReport.duration_ms ?? 0}ms
+                        </span>
+                      </div>
+                      {latestReport.results.length ? (
+                        <ul className="space-y-1">
+                          {latestReport.results.map((result, index) => (
+                            <AcceptanceRow
+                              key={`${result.assertion_id}-${index}`}
+                              result={result}
+                            />
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11.5px] text-ink-soft">
+                          本次没有执行断言（没有可执行行为或验收环境不可用）。
+                        </p>
+                      )}
+                      {latestReport.deleted_assertions.length ? (
+                        <p className="text-[11.5px] text-ink-soft">
+                          已确认删除回归断言：
+                          {latestReport.deleted_assertions.map((item) => item.id).join('、')}
+                        </p>
+                      ) : null}
+                      {reports.length > 1 ? (
+                        <p className="text-[11px] text-ink-faint">
+                          共 {reports.length} 份报告，上面展示最近一次。
+                        </p>
+                      ) : null}
+                      {latestReport.status === 'failed' ? (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={decisionBusy}
+                            onClick={keepVersion}
+                            className="inline-flex h-7 items-center rounded-md border border-line px-2 text-[11.5px] text-ink-soft transition-colors hover:bg-paper disabled:opacity-40"
+                          >
+                            保留原版本
+                          </button>
+                          {onManualFix ? (
+                            <button
+                              type="button"
+                              disabled={decisionBusy || !detail}
+                              onClick={() => { if (detail) onManualFix(detail); }}
+                              className="inline-flex h-7 items-center rounded-md border border-line px-2 text-[11.5px] text-ink-soft transition-colors hover:bg-paper disabled:opacity-40"
+                            >
+                              手动修复
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={decisionBusy || !onRiskPublished}
+                            onClick={riskPublish}
+                            className="inline-flex h-7 items-center rounded-md border border-amber-300 bg-amber-50 px-2 text-[11.5px] text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-40"
+                          >
+                            带风险发布
+                          </button>
+                        </div>
+                      ) : null}
+                      {decisionError ? (
+                        <p className="text-[11.5px] text-red-600">{decisionError}</p>
+                      ) : null}
+                    </div>
                   )}
                 </Field>
               </div>

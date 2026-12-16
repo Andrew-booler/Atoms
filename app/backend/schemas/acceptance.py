@@ -4,6 +4,7 @@
 ``extra="forbid"``，模型补全的未知字段会被 Pydantic 直接拒绝。
 """
 
+from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -154,11 +155,41 @@ class AcceptanceResult(BaseModel):
 
 
 class AcceptanceReportOut(BaseModel):
-    """验收报告对外的只读结构（本批暂未开放路由，供后续批次复用）。"""
+    """验收报告对外的只读结构：只含断言与最小证据，不含 HTML 与截图。"""
 
     id: int
+    project_id: int
+    version_id: Optional[int] = None
+    iteration_id: Optional[int] = None
     status: str
+    #: 1 为首轮验收，2 为回注失败证据后的自动重试。
+    attempt: int = 1
+    retry_of_report_id: Optional[int] = None
     assertions: List[Dict[str, Any]] = Field(default_factory=list)
     results: List[Dict[str, Any]] = Field(default_factory=list)
+    deleted_assertions: List[Dict[str, Any]] = Field(default_factory=list)
     runner: str = ""
     duration_ms: int = 0
+    created_at: Optional[datetime] = None
+
+
+class AcceptanceReportListOut(BaseModel):
+    reports: List[AcceptanceReportOut] = Field(default_factory=list)
+
+
+class AcceptanceDecisionRequest(BaseModel):
+    """验收失败后的终态决策；``risk_publish`` 必须显式 confirm 并写审计。"""
+
+    action: Literal["keep", "manual_fix", "risk_publish"]
+    reason: str = Field(default="", max_length=200)
+    confirm: bool = False
+    report_id: Optional[int] = None
+
+
+class AcceptanceDecisionOut(BaseModel):
+    id: int
+    action: str
+    version_id: int
+    version_no: int
+    project_current_version: Optional[int] = None
+    created_at: Optional[datetime] = None

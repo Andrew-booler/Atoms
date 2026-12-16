@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -26,12 +26,20 @@ from core.exceptions import (
 )
 from dependencies.auth import get_current_user, get_stream_user
 from dependencies.tools import scope_user_tool_settings
+from models.acceptance_decision import AcceptanceDecision
+from models.acceptance_report import AcceptanceReport
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
 from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, StudioIteration, dumps_json, loads_json
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
+from schemas.acceptance import (
+    AcceptanceDecisionOut,
+    AcceptanceDecisionRequest,
+    AcceptanceReportListOut,
+    AcceptanceReportOut,
+)
 from schemas.auth import UserResponse
 from schemas.studio import (
     AgentHandoffOut,
@@ -84,6 +92,7 @@ from schemas.studio import (
 )
 from services import (
     acceptance,
+    acceptance_runner,
     agent_handoffs,
     agent_orchestrator,
     agent_tool_calling,
@@ -2379,6 +2388,10 @@ async def _run_acceptance_gate(
     preview_url: Optional[str],
     confirm: bool,
     outline: Optional[Dict[str, Any]] = None,
+    attempt: int = 1,
+    retry_of_report_id: Optional[int] = None,
+    remove_assertion_ids: Optional[List[str]] = None,
+    confirm_assertion_removal: bool = False,
 ) -> acceptance.GateOutcome:
     """执行行为验收；状态写回版本，SSE 只追加一行 log 摘要。"""
 
@@ -2398,6 +2411,10 @@ async def _run_acceptance_gate(
         parent_preview_loader=parent_loader,
         confirm=confirm,
         outline=outline,
+        attempt=attempt,
+        retry_of_report_id=retry_of_report_id,
+        remove_assertion_ids=remove_assertion_ids or [],
+        confirm_assertion_removal=confirm_assertion_removal,
     )
     if outcome.status != acceptance.STATUS_SKIPPED:
         version.acceptance_status = outcome.status
@@ -2412,9 +2429,99 @@ async def _run_acceptance_gate(
                 "total": len(outcome.results),
                 "report_id": outcome.report_id,
                 "reason": outcome.reason,
+                "attempt": outcome.attempts,
             },
         )
     return outcome
+
+
+async def _retry_acceptance_with_evidence(
+    db: AsyncSession,
+    *,
+    ctx: Optional[Dict[str, Any]],
+    user_id: str,
+    project_id: int,
+    iteration_id: Optional[int],
+    version: Studio_versions,
+    base_version: Optional[Studio_versions],
+    requirement: str,
+    revision_note: Optional[str],
+    outline: Optional[Dict[str, Any]],
+    outcome: acceptance.GateOutcome,
+    regenerate: Callable[[str], Awaitable[Optional[str]]],
+    remove_assertion_ids: Optional[List[str]] = None,
+    confirm_assertion_removal: bool = False,
+) -> acceptance.GateOutcome:
+    """失败后把最小证据回注生成链路并重试一次；重试不改变失败语义。
+
+    ``regenerate`` 由各生成入口提供：接收含证据的需求文本，返回新的 HTML；
+    无法重新生成时返回 None，此时保留首轮失败结论。
+    """
+    if outcome.status != acceptance.STATUS_FAILED:
+        return outcome
+    if acceptance.retry_limit() < 1:
+        return outcome
+    evidence = acceptance.retry_evidence_text(outcome.results)
+    if not evidence:
+        return outcome
+
+    await _emit_event(
+        ctx,
+        build_log.LOG,
+        message="行为验收未通过，正在把失败证据回注生成链路并自动重试一次",
+        data={
+            "acceptance_status": acceptance.STATUS_FAILED,
+            "report_id": outcome.report_id,
+            "retry": 1,
+        },
+    )
+    try:
+        html = await regenerate(acceptance.with_evidence(requirement, evidence))
+    except Exception:  # noqa: BLE001 - 重试失败不得覆盖首轮验收结论
+        logger.warning("验收失败后自动重试生成失败", exc_info=True)
+        return outcome
+    if not html:
+        return outcome
+    try:
+        retried_html = validate_artifact_html(html)
+    except ValueError:
+        logger.warning("验收重试产物未通过 HTML 校验，保留首轮失败结论")
+        return outcome
+
+    preview_url, _ = await _try_run_preview(db, retried_html, version.id, user_id)
+    if not acceptance_runner.is_local_url(preview_url):
+        logger.warning("验收重试的预览不可用，保留首轮失败结论")
+        return outcome
+    # 只有重试产物确实可以预览时才替换版本正文，避免留下未被任何报告覆盖的 HTML。
+    outcome_html = version.artifact_html
+    version.artifact_html = retried_html
+    retried = await _run_acceptance_gate(
+        db,
+        ctx=ctx,
+        user_id=user_id,
+        project_id=project_id,
+        iteration_id=iteration_id,
+        version=version,
+        base_version=base_version,
+        requirement=requirement,
+        revision_note=revision_note,
+        preview_url=preview_url,
+        confirm=False,
+        outline=outline,
+        attempt=2,
+        retry_of_report_id=outcome.report_id,
+        remove_assertion_ids=remove_assertion_ids,
+        confirm_assertion_removal=confirm_assertion_removal,
+    )
+    if retried.status == acceptance.STATUS_UNVERIFIED:
+        # 重试本身未能执行（如浏览器不可用）时，不把首轮“已判定失败”降级为可确认。
+        version.artifact_html = outcome_html
+        version.acceptance_status = acceptance.STATUS_FAILED
+        return outcome
+    retried.retried = True
+    if retried.status == acceptance.STATUS_PASSED:
+        retried.summary = f"{retried.summary}（失败证据重试后）"
+    return retried
 
 
 @router.post("/projects/{project_id}/artifact", response_model=BuildResponse)
@@ -2730,6 +2837,37 @@ async def artifact(
                 },
             )
 
+            async def regenerate(evidence_requirement: str) -> Optional[str]:
+                """失败证据重试：复用同一生成入口，只改需求文本。"""
+                async with user_ai_config.activate_user_provider(
+                    db, current_user.id, _config_id(data.profile)
+                ):
+                    retry_orchestrator = _agent_runner(
+                        db,
+                        user_id=current_user.id,
+                        project_id=project_id,
+                        run_id=run_id,
+                        provider=studio_ai.get_provider(),
+                        iteration_id=iteration.id,
+                    )
+                    if retry_orchestrator.handoffs is not None:
+                        await retry_orchestrator.handoffs.approve_pending()
+                    regenerated = await _generate_artifact(
+                        retry_orchestrator,
+                        project_name=project.name,
+                        requirement=evidence_requirement,
+                        plan_summary=data.plan_summary,
+                        outline=data.outline.model_dump(),
+                        profile=data.profile,
+                        base_version=base_version,
+                        change_kind=change_kind,
+                        requested_mode=requested_mode,
+                        revision_note=data.revision_note,
+                    )
+                if regenerated["pending_confirmation"] is not None:
+                    return None
+                return regenerated["html"]
+
             if acceptance.enabled():
                 preview_url, preview_details = await _try_run_preview(
                     db, artifact_html, version.id, current_user.id
@@ -2747,10 +2885,29 @@ async def artifact(
                     preview_url=preview_url,
                     confirm=data.confirm_acceptance,
                     outline=data.outline.model_dump(),
+                    remove_assertion_ids=data.remove_assertion_ids,
+                    confirm_assertion_removal=data.confirm_assertion_removal,
+                )
+                gate_outcome = await _retry_acceptance_with_evidence(
+                    db,
+                    ctx=ctx,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    iteration_id=iteration.id,
+                    version=version,
+                    base_version=base_version,
+                    requirement=data.requirement,
+                    revision_note=data.revision_note,
+                    outline=data.outline.model_dump(),
+                    outcome=gate_outcome,
+                    regenerate=regenerate,
+                    remove_assertion_ids=data.remove_assertion_ids,
+                    confirm_assertion_removal=data.confirm_assertion_removal,
                 )
                 if gate_outcome.blocked:
                     await _commit(db)
                     raise acceptance.gate_error(gate_outcome)
+                artifact_html = version.artifact_html
 
             if plan_message:
                 meta = _parse_meta(plan_message.meta)
@@ -3316,6 +3473,39 @@ async def change(
             },
         )
 
+        async def regenerate(evidence_requirement: str) -> Optional[str]:
+            """失败证据重试：手动编辑没有 AI 产物可重生成，直接返回 None。"""
+            if is_manual or data.outline is None:
+                return None
+            async with user_ai_config.activate_user_provider(
+                db, current_user.id, _config_id(data.profile)
+            ):
+                retry_orchestrator = _agent_runner(
+                    db,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    run_id=run_id,
+                    provider=studio_ai.get_provider(),
+                    iteration_id=iteration.id,
+                )
+                if retry_orchestrator.handoffs is not None:
+                    await retry_orchestrator.handoffs.approve_pending()
+                regenerated = await _generate_artifact(
+                    retry_orchestrator,
+                    project_name=project.name,
+                    requirement=evidence_requirement,
+                    plan_summary=data.plan_summary,
+                    outline=data.outline.model_dump(),
+                    profile=data.profile,
+                    base_version=base_version,
+                    change_kind=change_kind,
+                    requested_mode=requested_mode,
+                    revision_note=data.revision_note,
+                )
+            if regenerated["pending_confirmation"] is not None:
+                return None
+            return regenerated["html"]
+
         if acceptance.enabled():
             preview_url, preview_details = await _try_run_preview(
                 db, artifact_html, version.id, current_user.id
@@ -3333,10 +3523,29 @@ async def change(
                 preview_url=preview_url,
                 confirm=data.confirm_acceptance,
                 outline=data.outline.model_dump() if data.outline else None,
+                remove_assertion_ids=data.remove_assertion_ids,
+                confirm_assertion_removal=data.confirm_assertion_removal,
+            )
+            gate_outcome = await _retry_acceptance_with_evidence(
+                db,
+                ctx=ctx,
+                user_id=current_user.id,
+                project_id=project_id,
+                iteration_id=iteration.id,
+                version=version,
+                base_version=base_version,
+                requirement=requirement,
+                revision_note=revision_note,
+                outline=data.outline.model_dump() if data.outline else None,
+                outcome=gate_outcome,
+                regenerate=regenerate,
+                remove_assertion_ids=data.remove_assertion_ids,
+                confirm_assertion_removal=data.confirm_assertion_removal,
             )
             if gate_outcome.blocked:
                 await _commit(db)
                 raise acceptance.gate_error(gate_outcome)
+            artifact_html = version.artifact_html
 
         project.current_version = next_no
         project.preview_ready = True
@@ -3558,6 +3767,153 @@ async def get_version(
     return VersionDetail(
         **version_detail.build_version_detail(version, iteration, previous)
     )
+
+
+@router.get(
+    "/projects/{project_id}/versions/{version_id}/acceptance",
+    response_model=AcceptanceReportListOut,
+)
+async def list_version_acceptance_reports(
+    project_id: int,
+    version_id: int,
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AcceptanceReportListOut:
+    """查询版本的验收报告（含重试轮次与删除断言审计）；不含 HTML 与截图。"""
+    await _load_project(db, project_id, current_user.id)
+    version = await db.scalar(
+        select(Studio_versions).where(
+            Studio_versions.id == version_id,
+            Studio_versions.project_id == project_id,
+            Studio_versions.user_id == current_user.id,
+        )
+    )
+    if version is None:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    rows = (
+        await db.execute(
+            select(AcceptanceReport)
+            .where(
+                AcceptanceReport.user_id == current_user.id,
+                AcceptanceReport.project_id == project_id,
+                AcceptanceReport.version_id == version_id,
+            )
+            .order_by(AcceptanceReport.id.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return AcceptanceReportListOut(reports=[_acceptance_report_out(row) for row in rows])
+
+
+@router.post(
+    "/projects/{project_id}/versions/{version_id}/acceptance/decision",
+    response_model=AcceptanceDecisionOut,
+)
+async def decide_acceptance_failure(
+    project_id: int,
+    version_id: int,
+    data: AcceptanceDecisionRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AcceptanceDecisionOut:
+    """验收失败终态：保留原版本 / 手动修复 / 带风险发布（必须显式确认并写审计）。
+
+    只有 ``acceptance_status=failed`` 的草稿可以走本入口；``unverified`` /
+    ``not_applicable`` 仍走重新提交时的 ``confirm_acceptance``。
+    """
+    project = await _load_project(db, project_id, current_user.id)
+    version = await db.scalar(
+        select(Studio_versions).where(
+            Studio_versions.id == version_id,
+            Studio_versions.project_id == project_id,
+            Studio_versions.user_id == current_user.id,
+        )
+    )
+    if version is None:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    if version.acceptance_status != acceptance.STATUS_FAILED:
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": "acceptance_decision_not_allowed", "status": version.acceptance_status},
+        )
+
+    latest = await db.scalar(
+        select(AcceptanceReport)
+        .where(
+            AcceptanceReport.user_id == current_user.id,
+            AcceptanceReport.project_id == project_id,
+            AcceptanceReport.version_id == version_id,
+        )
+        .order_by(AcceptanceReport.id.desc())
+        .limit(1)
+    )
+    report_id = data.report_id if data.report_id is not None else (latest.id if latest else None)
+    if data.report_id is not None:
+        owned = await db.scalar(
+            select(AcceptanceReport).where(
+                AcceptanceReport.id == data.report_id,
+                AcceptanceReport.user_id == current_user.id,
+                AcceptanceReport.project_id == project_id,
+                AcceptanceReport.version_id == version_id,
+            )
+        )
+        if owned is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+
+    if data.action == "risk_publish":
+        if not data.confirm:
+            raise ValidationError(
+                error_codes.INTERNAL_VALIDATION_FAILED,
+                details={"reason": "risk_publish_requires_confirmation"},
+            )
+        project.current_version = version.version_no
+        project.preview_ready = True
+
+    decision = AcceptanceDecision(
+        user_id=current_user.id,
+        project_id=project_id,
+        version_id=version_id,
+        report_id=report_id,
+        action=data.action,
+        reason=data.reason,
+    )
+    db.add(decision)
+    await db.flush()
+    await _commit(db)
+    return AcceptanceDecisionOut(
+        id=decision.id,
+        action=decision.action,
+        version_id=version.id,
+        version_no=version.version_no,
+        project_current_version=project.current_version,
+        created_at=decision.created_at,
+    )
+
+
+def _acceptance_report_out(row: AcceptanceReport) -> AcceptanceReportOut:
+    return AcceptanceReportOut(
+        id=row.id,
+        project_id=row.project_id,
+        version_id=row.version_id,
+        iteration_id=row.iteration_id,
+        status=row.status,
+        attempt=row.attempt,
+        retry_of_report_id=row.retry_of_report_id,
+        assertions=_json_list(row.assertions_json),
+        results=_json_list(row.results_json),
+        deleted_assertions=_json_list(row.deleted_assertions_json),
+        runner=row.runner,
+        duration_ms=row.duration_ms,
+        created_at=row.created_at,
+    )
+
+
+def _json_list(raw: Optional[str]) -> List[Dict[str, Any]]:
+    payload = loads_json(raw)
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
 
 
 @router.post("/versions/{version_id}/run", response_model=ExecutionResponse)

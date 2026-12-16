@@ -565,6 +565,22 @@ export default function StudioPage() {
         busy={busy}
         onClose={() => setVersionsOpen(false)}
         onRestore={version => { setVersionsOpen(false); restoreVersion(version); }}
+        onRiskPublished={() => {
+          const projectId = activeProject?.id;
+          if (!projectId) return;
+          void operation.run(async () => {
+            setStageLabel('正在刷新项目版本…');
+            try { applyDetail(await studioApi.getProject(projectId)); }
+            finally { setStageLabel(''); }
+          });
+        }}
+        onManualFix={detail => {
+          setArtifactHtml(detail.artifact_html);
+          setActiveVersion(detail.version_no);
+          setPreviewUrl(null);
+          setVersionsOpen(false);
+          setEditing(true);
+        }}
       />
     </main>
   </div>;

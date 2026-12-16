@@ -189,13 +189,18 @@ async def test_acceptance_failure_keeps_draft_and_returns_409(client, monkeypatc
     assert error["code"] == "STUDIO_ACCEPTANCE_FAILED"
     assert error["details"]["acceptance"]["failed"][0]["id"] == "tiles_initial"
     assert error["details"]["confirmable"] is False
+    # 首轮失败后自动回注证据重试一次；重试仍失败才返回 409。
+    assert error["details"]["acceptance"]["attempts"] == 2
+    assert error["details"]["acceptance"]["retried"] is True
 
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
     assert detail["project"]["current_version"] in (None, 0)
     assert len(detail["versions"]) == 1
     assert detail["versions"][0]["acceptance_status"] == "failed"
     reports = await _reports(detail["versions"][0]["id"])
-    assert [row.status for row in reports] == ["failed"]
+    assert [row.status for row in reports] == ["failed", "failed"]
+    assert [row.attempt for row in reports] == [2, 1]
+    assert reports[0].retry_of_report_id == reports[1].id
 
 
 async def test_acceptance_unavailable_returns_409_and_unverified(client, monkeypatch):

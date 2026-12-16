@@ -14,13 +14,15 @@ import { RequirementComposer } from '../src/components/studio/RequirementCompose
 import { VersionHistoryDialog } from '../src/components/studio/VersionHistoryDialog';
 import { injectPreviewStorageShim } from '../src/lib/previewSandbox';
 import { StudioOperation } from '../src/lib/studio-operation';
-import type {
+import {
   ModelOption,
   PlanPayload,
   ProjectSummary,
+  studioApi,
   StudioMessage,
   VersionDetail,
   VersionSummary,
+  type AcceptanceReport,
 } from '../src/lib/studio';
 
 // jsdom 没有 CodeMirror 需要的布局能力；单元测试只验证受控属性与回调，不渲染真实编辑器
@@ -756,6 +758,7 @@ describe('版本', () => {
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={loadDetail}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
       />
     );
 
@@ -786,6 +789,7 @@ describe('版本', () => {
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={loadDetail}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
       />
     );
 
@@ -808,6 +812,7 @@ describe('版本', () => {
         onClose={vi.fn()}
         onRestore={onRestore}
         loadDetail={loadDetail}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
       />
     );
 
@@ -821,7 +826,129 @@ describe('版本', () => {
     });
   });
 
-  it('版本-单元-07：预览区提供版本详情入口', async () => {
+  it('版本-单元-07：展示验收报告状态、重试轮次与最小证据', async () => {
+    const report: AcceptanceReport = {
+      id: 9,
+      project_id: 101,
+      version_id: 202,
+      status: 'failed',
+      attempt: 2,
+      retry_of_report_id: 8,
+      assertions: [{ id: 'score_expected', primitive: 'text_value', target: '#score' }],
+      results: [
+        {
+          assertion_id: 'score_expected',
+          primitive: 'text_value',
+          origin: 'new',
+          passed: false,
+          selector: '#score',
+          expected: '100',
+          actual: '0',
+          error: 'number_mismatch',
+        },
+        {
+          assertion_id: 'tiles_initial',
+          primitive: 'initial_state',
+          origin: 'regression',
+          passed: true,
+          selector: '.tile',
+        },
+      ],
+      deleted_assertions: [{ id: 'restart_resets', reason: '用户请求删除回归断言' }],
+      runner: 'playwright',
+      duration_ms: 1200,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+      />
+    );
+
+    expect(await screen.findByText('验收失败')).toBeInTheDocument();
+    expect(screen.getByText(/第 2 次/)).toBeInTheDocument();
+    expect(screen.getByText('score_expected')).toBeInTheDocument();
+    expect(screen.getByText(/期望 100；实际 0；错误 number_mismatch/)).toBeInTheDocument();
+    expect(screen.getByText(/已确认删除回归断言：restart_resets/)).toBeInTheDocument();
+    expect(screen.queryByText(/<html/i)).toBeNull();
+  });
+
+  it('版本-单元-08：failed 版本提供保留、手动修复与带风险发布入口', async () => {
+    const user = userEvent.setup();
+    const onManualFix = vi.fn();
+    const onRiskPublished = vi.fn();
+    const decision = vi.spyOn(studioApi, 'acceptanceDecision').mockResolvedValue({
+      id: 1,
+      action: 'risk_publish',
+      version_id: 202,
+      version_no: 2,
+      project_current_version: 2,
+    });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const report: AcceptanceReport = {
+      id: 9,
+      project_id: 101,
+      version_id: 202,
+      status: 'failed',
+      attempt: 1,
+      retry_of_report_id: null,
+      assertions: [],
+      results: [
+        {
+          assertion_id: 'score_expected',
+          primitive: 'text_value',
+          origin: 'new',
+          passed: false,
+          selector: '#score',
+          expected: '100',
+          actual: '0',
+          error: 'number_mismatch',
+        },
+      ],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 800,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        activeVersion={2}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        onRiskPublished={onRiskPublished}
+        onManualFix={onManualFix}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+      />
+    );
+
+    expect(await screen.findByText('验收失败')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '手动修复' }));
+    expect(onManualFix).toHaveBeenCalledWith(detail);
+
+    await user.click(screen.getByRole('button', { name: '带风险发布' }));
+    await waitFor(() =>
+      expect(decision).toHaveBeenCalledWith(101, 202, {
+        action: 'risk_publish',
+        confirm: true,
+        reason: '版本详情中确认带风险发布',
+        report_id: 9,
+      })
+    );
+    await waitFor(() => expect(onRiskPublished).toHaveBeenCalled());
+  });
+
+  it('版本-单元-09：预览区提供版本详情入口', async () => {
     const user = userEvent.setup();
     const onShowVersions = vi.fn();
     render(<ArtifactPreview {...previewProps({ html, versions, onShowVersions })} />);

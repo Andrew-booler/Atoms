@@ -12,6 +12,7 @@ from sqlalchemy.pool import NullPool
 from core.database import get_db
 from core.exception_handlers import register_exception_handlers
 from core.middleware import configure_app_middlewares
+from models.acceptance_decision import AcceptanceDecision
 from models.acceptance_report import AcceptanceReport
 from models.agent_handoffs import AgentHandoff
 from models.ai_usage import AiUsageRecord
@@ -171,6 +172,7 @@ TABLES = [
     StudioIterationStep.__table__,
     ToolConfirmation.__table__,
     AcceptanceReport.__table__,
+    AcceptanceDecision.__table__,
 ]
 
 
@@ -245,7 +247,7 @@ async def reset():
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 

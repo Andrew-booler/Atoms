@@ -28,5 +28,11 @@ class AcceptanceReport(Base):
     results_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     runner: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: 第几次执行：1 为首轮，2 为回注失败证据后的唯一一次自动重试。
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    #: 重试报告指回首轮报告 id；首轮为空。
+    retry_of_report_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    #: 用户显式确认删除的回归断言（含删除原因），用于审计；空数组表示未删除。
+    deleted_assertions_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     created_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now)
     updated_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now, onupdate=PyDateTime.now)

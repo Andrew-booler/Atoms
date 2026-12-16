@@ -23,7 +23,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin
 
 # 安装 Docker Engine（dockerd + containerd + docker CLI）
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl gnupg \
+        ca-certificates curl gnupg libatomic1 \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
     && chmod a+r /etc/apt/keyrings/docker.asc \
@@ -45,6 +45,8 @@ COPY app/backend/requirements.txt ./
 # Phase 19：安装 Playwright 与 Chromium（含系统依赖）。安装后浏览器目录约
 # 1 GB（Chromium + headless shell + ffmpeg），下载包约 440 MB；每次验收在
 # 独立子进程中启动一个无头浏览器，默认并发上限 1。
+# 注意：python:3.12-slim 缺少 libatomic1 时，playwright 驱动的 node 无法启动
+# （`python -m playwright install` 直接 exit 127），因此上面 apt 步骤已补装。
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install --with-deps chromium
 
