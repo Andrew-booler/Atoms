@@ -101,6 +101,7 @@ from services import (
     agent_tool_calling,
     ai_usage,
     ai_usage_store,
+    artifact_contract,
     artifact_patching,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
     feature_contract,
@@ -577,6 +578,42 @@ def _needs_confirmation(
     return ConflictError(error_codes.STUDIO_CHANGE_NEEDS_CONFIRMATION, details=details)
 
 
+def _contract_error(exc: Exception) -> AppError:
+    """把契约领域异常映射为统一错误响应，保留最小冲突/缺失详情。"""
+    if isinstance(exc, artifact_contract.ContractConflictError):
+        return ConflictError(
+            error_codes.STUDIO_CONTRACT_CONFLICT,
+            details={"conflicts": exc.conflicts},
+        )
+    if isinstance(exc, artifact_contract.ContractIncompleteError):
+        return ConflictError(
+            error_codes.STUDIO_CONTRACT_INCOMPLETE,
+            details={"missing": exc.missing},
+        )
+    return ValidationError(
+        error_codes.STUDIO_CONTRACT_INVALID,
+        details={"reason": str(exc) or "contract_invalid"},
+    )
+
+
+def _attach_contract_audit(
+    manifest: Optional[Dict[str, Any]],
+    contract: Optional[Any],
+    outcome: Optional[acceptance.GateOutcome] = None,
+) -> Dict[str, Any]:
+    """把契约与被取代断言写进 context_manifest，不新增数据库列。"""
+    result = dict(manifest or {})
+    parsed = artifact_contract.contract_from_payload(contract) if contract is not None else None
+    if parsed is not None:
+        audit = dict(result.get("contract") or artifact_contract.contract_manifest(parsed))
+        if outcome is not None and outcome.superseded_assertions:
+            audit["superseded_assertions"] = [
+                item.get("id") for item in outcome.superseded_assertions if item.get("id")
+            ]
+        result["contract"] = audit
+    return result
+
+
 def _resolve_change_kind(data: Any, **kwargs: Any) -> str:
     """兼容旧 generation_mode 字段：只有值属于变更类型时才回退使用。"""
     raw = getattr(data, "change_kind", None)
@@ -704,6 +741,7 @@ async def _generate_artifact(
     requested_mode: Optional[str] = None,
     tool_results: str = "",
     revision_note: Optional[str] = None,
+    contract: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """revision 优先分节替换；失败自动带完整旧页重试，仍失败则要求用户确认。
 
@@ -737,6 +775,12 @@ async def _generate_artifact(
             "pending_confirmation": {"type": "full_rebuild", "reason": reason},
         }
 
+    contract_payload = (
+        contract.to_payload()
+        if hasattr(contract, "to_payload")
+        else (contract if isinstance(contract, dict) else None)
+    )
+
     async def full(reason: Optional[str]) -> Dict[str, Any]:
         html = await orchestrator.artifact(
             requirement, plan, outline,
@@ -744,6 +788,7 @@ async def _generate_artifact(
             context=parent_html_raw,
             base_version_id=base_version.id if base_version else None,
             change_inputs=context_inputs(),
+            artifact_contract=contract_payload,
         )
         return {
             "html": html,
@@ -753,6 +798,22 @@ async def _generate_artifact(
             "pending_confirmation": None,
         }
 
+    current_contract = (
+        contract
+        if hasattr(contract, "app")
+        else artifact_contract.contract_from_payload(contract)
+    )
+    if (
+        requested_mode != "fallback"
+        and current_contract is not None
+        and base_version is not None
+        and artifact_contract.core_state_changed(
+            artifact_contract.contract_from_version(base_version),
+            current_contract,
+        )
+    ):
+        # 初始状态是运行时语义，不能靠区块补丁改；走整页生成但不是“回退”。
+        return await full(None)
     if change_kind != "revision" or base_version is None or requested_mode == "full":
         return await full(None)
     if requested_mode == "fallback":
@@ -1986,6 +2047,26 @@ async def plan(
             ) from exc
         text = _plan_to_text(payload)
         model = provider.model if provider is not None else studio_ai.resolve_model(data.profile)
+        change_kind = _resolve_change_kind(
+            data, base_version_id=data.base_version_id
+        )
+        parent_contract = artifact_contract.contract_from_version(base_version)
+        try:
+            plan_contract = artifact_contract.build_contract(
+                data.requirement,
+                revision_note=data.requirement if change_kind == "revision" else "",
+                base_version_id=base_version.id if base_version else None,
+                parent=parent_contract,
+                plan=payload,
+            )
+            payload = payload.model_copy(update={"contract": plan_contract.to_payload()})
+            context_manifest = _attach_contract_audit(context_manifest, plan_contract)
+        except (
+            artifact_contract.ContractValidationError,
+            artifact_contract.ContractConflictError,
+            artifact_contract.ContractIncompleteError,
+        ) as exc:
+            raise _contract_error(exc) from exc
 
         project = await _load_project(db, project_id, current_user.id)
         existing = (await db.execute(select(Studio_messages).where(
@@ -2006,9 +2087,6 @@ async def plan(
                 iteration_id=_parse_meta(existing.meta).get("iteration_id"),
             )
         else:
-            change_kind = _resolve_change_kind(
-                data, base_version_id=data.base_version_id
-            )
             iteration_service = StudioIterationsService(db)
             if checkpoint_iteration is not None:
                 iteration = await iteration_service.update_iteration(
@@ -2106,12 +2184,14 @@ async def outline(
         if base_version is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     iteration_id = data.iteration_id
+    iteration_obj: Optional[StudioIteration] = None
     if data.iteration_id is not None:
         iteration = await StudioIterationsService(db).get_iteration(
             data.iteration_id, user_id=current_user.id, project_id=project_id
         )
         if iteration is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+        iteration_obj = iteration
     elif studio_checkpoints.is_checkpoint_enabled():
         checkpoint_iteration = await _ensure_checkpoint_iteration(
             db,
@@ -2126,11 +2206,31 @@ async def outline(
             parent_version_id=base_version.id if base_version else None,
         )
         iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
+        iteration_obj = checkpoint_iteration
     ctx = await _build_ctx(
         db, project_id=project_id, user_id=current_user.id, build_id=build_id
     )
     await _commit(db)
     run_id = _run_id(build_id)
+    parent_contract = artifact_contract.contract_from_version(base_version)
+    desired_contract = artifact_contract.contract_from_iteration(iteration_obj)
+    if desired_contract is None:
+        try:
+            desired_contract = artifact_contract.build_contract(
+                data.requirement,
+                revision_note=data.requirement if data.change_kind in (None, "revision") else "",
+                base_version_id=base_version.id if base_version else None,
+                parent=parent_contract,
+            )
+        except (
+            artifact_contract.ContractValidationError,
+            artifact_contract.ContractIncompleteError,
+        ) as exc:
+            raise _contract_error(exc) from exc
+    try:
+        artifact_contract.validate_final_contract(desired_contract)
+    except artifact_contract.ContractIncompleteError as exc:
+        raise _contract_error(exc) from exc
 
     async with _BuildStage(
         ctx, "outline", *_STAGE_TEXT["outline"],
@@ -2203,6 +2303,7 @@ async def outline(
                                 # 第一次允许按名称/标题唯一匹配；失败后第二次要求逐字复用父 key。
                                 strict_keys=attempt == 2,
                                 failure_reason=str(last_patch_error or ""),
+                                artifact_contract=desired_contract.to_payload(),
                             )
                             operations = artifact_patching.validate_outline_patch(
                                 parent_outline, raw_patch, data.requirement, audit=mappings
@@ -2269,6 +2370,7 @@ async def outline(
                             parent_html=base_version.artifact_html if base_version else None,
                             feature_contract_labels=_parent_contract_labels(base_version),
                         ),
+                        artifact_contract=desired_contract.to_payload(),
                     )
                     context_manifest = orchestrator.last_context_manifest
             except AppError:
@@ -2289,6 +2391,30 @@ async def outline(
                 raise ProviderError(
                     error_codes.STUDIO_OUTLINE_INVALID, details={"reason": str(exc)}
                 ) from exc
+        allow_core_update = False
+        if parent_contract is not None:
+            for entry in desired_contract.initial_state:
+                before = parent_contract.state_entry(entry.key)
+                if before is not None and before.value != entry.value and entry.source == "user_explicit":
+                    allow_core_update = True
+                    break
+        try:
+            reconciled, _, contract_report = artifact_contract.reconcile_outline_contract(
+                payload.model_dump(),
+                desired_contract,
+                allow_core_update=allow_core_update,
+            )
+            payload = validate_outline_payload(reconciled)
+            context_manifest = dict(context_manifest or {})
+            context_manifest["contract"] = artifact_contract.contract_manifest(desired_contract)
+            if contract_report.get("overridden"):
+                context_manifest["contract"]["overridden_keys"] = contract_report["overridden"]
+        except (
+            artifact_contract.ContractConflictError,
+            artifact_contract.ContractValidationError,
+            artifact_contract.ContractIncompleteError,
+        ) as exc:
+            raise _contract_error(exc) from exc
         if base_version is not None and outline_mode != "outline_patch":
             # 全量重建后把父版本功能并入新 Outline：未明确要求删除的旧功能默认保留。
             before = payload.model_dump()
@@ -2391,6 +2517,7 @@ async def _run_acceptance_gate(
     preview_url: Optional[str],
     confirm: bool,
     outline: Optional[Dict[str, Any]] = None,
+    contract: Optional[Any] = None,
     attempt: int = 1,
     retry_of_report_id: Optional[int] = None,
     remove_assertion_ids: Optional[List[str]] = None,
@@ -2415,6 +2542,7 @@ async def _run_acceptance_gate(
         parent_preview_loader=parent_loader,
         confirm=confirm,
         outline=outline,
+        contract=contract,
         attempt=attempt,
         retry_of_report_id=retry_of_report_id,
         remove_assertion_ids=remove_assertion_ids or [],
@@ -2457,6 +2585,7 @@ async def _retry_acceptance_with_evidence(
     remove_assertion_ids: Optional[List[str]] = None,
     confirm_assertion_removal: bool = False,
     assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
+    contract: Optional[Any] = None,
 ) -> acceptance.GateOutcome:
     """失败后把最小证据回注生成链路并重试一次；重试不改变失败语义。
 
@@ -2514,6 +2643,7 @@ async def _retry_acceptance_with_evidence(
         preview_url=preview_url,
         confirm=False,
         outline=outline,
+        contract=contract,
         attempt=outcome.attempts + 1,
         retry_of_report_id=outcome.report_id,
         remove_assertion_ids=remove_assertion_ids,
@@ -2586,6 +2716,7 @@ async def _repair_acceptance_with_directed_patches(
     remove_assertion_ids: Optional[List[str]] = None,
     confirm_assertion_removal: bool = False,
     assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
+    contract: Optional[Any] = None,
 ) -> acceptance.GateOutcome:
     """Phase 20：失败后先做有限轮定向样式/脚本/区块修复，每轮重跑 Phase 19 验收。
 
@@ -2695,6 +2826,7 @@ async def _repair_acceptance_with_directed_patches(
             preview_url=preview_url,
             confirm=False,
             outline=outline,
+            contract=contract,
             attempt=current.attempts + 1,
             retry_of_report_id=current.report_id,
             remove_assertion_ids=remove_assertion_ids,
@@ -2769,6 +2901,53 @@ async def artifact(
     )
     generation_mode = requested_mode or "full"
     fallback_reason: Optional[str] = None
+    parent_contract = artifact_contract.contract_from_version(base_version)
+    outline_dict = data.outline.model_dump()
+    desired_contract = artifact_contract.contract_from_payload(data.contract)
+    if desired_contract is None:
+        try:
+            built_contract = artifact_contract.build_contract(
+                data.requirement,
+                revision_note=data.revision_note or "",
+                base_version_id=base_version.id if base_version else None,
+                parent=parent_contract,
+            )
+            # 需求本身能识别应用类型时以需求为准；否则沿用页面结构里的契约，
+            # 兼容“只改文案/只改布局”的旧请求。
+            desired_contract = (
+                built_contract
+                if built_contract.app.type != "generic" or built_contract.initial_state
+                else (
+                    artifact_contract.contract_from_outline(outline_dict)
+                    or built_contract
+                )
+            )
+        except (
+            artifact_contract.ContractValidationError,
+            artifact_contract.ContractIncompleteError,
+        ) as exc:
+            raise _contract_error(exc) from exc
+    try:
+        artifact_contract.validate_final_contract(desired_contract)
+        allow_core_update = False
+        if parent_contract is not None:
+            for entry in desired_contract.initial_state:
+                before = parent_contract.state_entry(entry.key)
+                if before is not None and before.value != entry.value and entry.source == "user_explicit":
+                    allow_core_update = True
+                    break
+        reconciled, _, contract_report = artifact_contract.reconcile_outline_contract(
+            outline_dict,
+            desired_contract,
+            allow_core_update=allow_core_update,
+        )
+        data.outline = data.outline.model_copy(update={"contract": reconciled["contract"]})
+    except (
+        artifact_contract.ContractConflictError,
+        artifact_contract.ContractValidationError,
+        artifact_contract.ContractIncompleteError,
+    ) as exc:
+        raise _contract_error(exc) from exc
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
@@ -2810,6 +2989,7 @@ async def artifact(
                     change_kind=change_kind,
                     requested_mode=requested_mode,
                     revision_note=data.revision_note,
+                    contract=desired_contract,
                 )
             except AppError:
                 raise
@@ -2824,7 +3004,10 @@ async def artifact(
             artifact_html = generated["html"]
             generation_mode = generated["generation_mode"]
             fallback_reason = generated["fallback_reason"]
-            context_manifest = generated["context_manifest"]
+            context_manifest = dict(generated["context_manifest"] or {})
+            context_manifest["contract"] = artifact_contract.contract_manifest(desired_contract)
+            if contract_report.get("overridden"):
+                context_manifest["contract"]["overridden_keys"] = contract_report["overridden"]
             pending_confirmation = generated["pending_confirmation"]
             model = provider.model if provider is not None else "mock-fixed-v1"
             if pending_confirmation is None:
@@ -3058,6 +3241,7 @@ async def artifact(
                         change_kind=change_kind,
                         requested_mode=requested_mode,
                         revision_note=data.revision_note,
+                        contract=desired_contract,
                     )
                 if regenerated["pending_confirmation"] is not None:
                     return None
@@ -3113,6 +3297,7 @@ async def artifact(
                     preview_url=preview_url,
                     confirm=data.confirm_acceptance,
                     outline=data.outline.model_dump(),
+                    contract=desired_contract,
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
                     assertion_completer=complete_assertions,
@@ -3133,6 +3318,7 @@ async def artifact(
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
                     assertion_completer=complete_assertions,
+                    contract=desired_contract,
                 )
                 gate_outcome = await _retry_acceptance_with_evidence(
                     db,
@@ -3150,6 +3336,10 @@ async def artifact(
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
                     assertion_completer=complete_assertions,
+                    contract=desired_contract,
+                )
+                context_manifest = _attach_contract_audit(
+                    context_manifest, desired_contract, gate_outcome
                 )
                 if gate_outcome.blocked:
                     await _commit(db)
@@ -3237,6 +3427,7 @@ async def edit_artifact(
                 Studio_versions.version_no == project.current_version,
             ))).scalar_one_or_none()
 
+        desired_contract = artifact_contract.contract_from_version(base_version)
         current_title = "手动编辑"
         if base_version and base_version.label:
             tail = base_version.label.split("·", 1)[-1].strip() if "·" in base_version.label else base_version.label
@@ -3266,6 +3457,7 @@ async def edit_artifact(
             requirement=note or "手动编辑源码",
             revision_note=note or None,
             plan={"summary": base_version.plan_summary if base_version else "", "steps": []},
+            outline=loads_json(base_version.outline_json) if base_version else None,
             parent_version_id=base_version.id if base_version else None,
             summary=label,
         )
@@ -3320,6 +3512,7 @@ async def edit_artifact(
                 revision_note=note or None,
                 preview_url=preview_url,
                 confirm=data.confirm_acceptance,
+                contract=desired_contract,
             )
             if gate_outcome.blocked:
                 await _commit(db)
@@ -3453,6 +3646,56 @@ async def change(
             )
             iteration_id = checkpoint_iteration.id if checkpoint_iteration else None
 
+    parent_contract = artifact_contract.contract_from_version(base_version)
+    contract_report: Dict[str, Any] = {}
+    if is_manual:
+        desired_contract = artifact_contract.build_contract(
+            data.requirement,
+            revision_note=data.revision_note or data.note or data.requirement,
+            base_version_id=base_version.id if base_version else None,
+            parent=parent_contract,
+        )
+    else:
+        assert data.outline is not None
+        outline_dict = data.outline.model_dump()
+        desired_contract = artifact_contract.contract_from_payload(data.contract)
+        if desired_contract is None:
+            built_contract = artifact_contract.build_contract(
+                data.requirement,
+                revision_note=data.revision_note or "",
+                base_version_id=base_version.id if base_version else None,
+                parent=parent_contract,
+            )
+            desired_contract = (
+                built_contract
+                if built_contract.app.type != "generic" or built_contract.initial_state
+                else (
+                    artifact_contract.contract_from_outline(outline_dict)
+                    or built_contract
+                )
+            )
+        try:
+            artifact_contract.validate_final_contract(desired_contract)
+            allow_core_update = False
+            if parent_contract is not None:
+                for entry in desired_contract.initial_state:
+                    before = parent_contract.state_entry(entry.key)
+                    if before is not None and before.value != entry.value and entry.source == "user_explicit":
+                        allow_core_update = True
+                        break
+            reconciled, _, contract_report = artifact_contract.reconcile_outline_contract(
+                outline_dict,
+                desired_contract,
+                allow_core_update=allow_core_update,
+            )
+            data.outline = data.outline.model_copy(update={"contract": reconciled["contract"]})
+        except (
+            artifact_contract.ContractConflictError,
+            artifact_contract.ContractValidationError,
+            artifact_contract.ContractIncompleteError,
+        ) as exc:
+            raise _contract_error(exc) from exc
+
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
     version_no: Optional[int] = None
@@ -3510,6 +3753,7 @@ async def change(
                         change_kind=change_kind,
                         requested_mode=requested_mode,
                         revision_note=data.revision_note,
+                        contract=desired_contract,
                     )
                 except AppError:
                     raise
@@ -3524,7 +3768,10 @@ async def change(
                 artifact_html = generated["html"]
                 generation_mode = generated["generation_mode"]
                 fallback_reason = generated["fallback_reason"]
-                context_manifest = generated["context_manifest"]
+                context_manifest = dict(generated["context_manifest"] or {})
+                context_manifest["contract"] = artifact_contract.contract_manifest(desired_contract)
+                if contract_report.get("overridden"):
+                    context_manifest["contract"]["overridden_keys"] = contract_report["overridden"]
                 pending_confirmation = generated["pending_confirmation"]
                 model = provider.model if provider is not None else "mock-fixed-v1"
                 if generated["pending_confirmation"] is None:
@@ -3613,7 +3860,12 @@ async def change(
             requirement = note or "手动编辑源码"
             revision_note = note or None
             plan_summary = base_version.plan_summary if base_version else ""
-            outline_payload = None
+            # 手动编辑不改结构，但必须把父版本/请求里的契约快照带到新版本，避免契约丢失。
+            outline_payload = (
+                loads_json(base_version.outline_json)
+                if base_version is not None
+                else (data.outline.model_dump() if data.outline is not None else None)
+            )
         else:
             assert data.outline is not None
             current_title = data.outline.title or "原型"
@@ -3624,6 +3876,10 @@ async def change(
             revision_note = data.revision_note
             plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
             outline_payload = data.outline.model_dump()
+
+        if outline_payload is not None:
+            outline_payload = dict(outline_payload)
+            outline_payload["contract"] = desired_contract.to_payload()
 
         iterations = StudioIterationsService(db)
         iteration_fields: Dict[str, Any] = {
@@ -3748,6 +4004,7 @@ async def change(
                     change_kind=change_kind,
                     requested_mode=requested_mode,
                     revision_note=data.revision_note,
+                    contract=desired_contract,
                 )
             if regenerated["pending_confirmation"] is not None:
                 return None
@@ -3807,6 +4064,7 @@ async def change(
                 preview_url=preview_url,
                 confirm=data.confirm_acceptance,
                 outline=data.outline.model_dump() if data.outline else None,
+                contract=desired_contract,
                 remove_assertion_ids=data.remove_assertion_ids,
                 confirm_assertion_removal=data.confirm_assertion_removal,
                 assertion_completer=complete_assertions,
@@ -3829,6 +4087,7 @@ async def change(
                     remove_assertion_ids=data.remove_assertion_ids,
                     confirm_assertion_removal=data.confirm_assertion_removal,
                     assertion_completer=complete_assertions,
+                    contract=desired_contract,
                 )
             gate_outcome = await _retry_acceptance_with_evidence(
                 db,
@@ -3846,6 +4105,10 @@ async def change(
                 remove_assertion_ids=data.remove_assertion_ids,
                 confirm_assertion_removal=data.confirm_assertion_removal,
                 assertion_completer=complete_assertions,
+                contract=desired_contract,
+            )
+            context_manifest = _attach_contract_audit(
+                context_manifest, desired_contract, gate_outcome
             )
             if gate_outcome.blocked:
                 await _commit(db)

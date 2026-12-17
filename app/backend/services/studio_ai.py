@@ -443,12 +443,14 @@ def _normalize_outline(payload: Dict[str, Any]) -> Dict[str, Any]:
     ]
     features = [str(item).strip() for item in (payload.get("features") or []) if str(item).strip()]
 
+    contract = payload.get("contract")
     return {
         "title": str(payload.get("title") or "Prototype").strip(),
         "sections": sections[:8],
         "features": features[:12],
         "interactions": interactions[:8],
         "seed_data": seed_data[:10],
+        "contract": contract if isinstance(contract, dict) else None,
     }
 
 
@@ -524,6 +526,7 @@ async def generate_outline(
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
     change_context: Optional[str] = None,
+    artifact_contract: Optional[Dict[str, Any]] = None,
     role_instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     tools_block = ""
@@ -535,11 +538,20 @@ async def generate_outline(
     change_block = ""
     if change_context:
         change_block = f"\n分层上下文（L0–L3，已按预算裁剪）：\n{change_context}\n"
+    contract_block = ""
+    if artifact_contract:
+        contract_block = (
+            "\n产物契约（只读；initial_state 是运行时初始值，"
+            "display_samples 仅展示且 runtime=false，不得写入运行状态）：\n"
+            + json.dumps(artifact_contract, ensure_ascii=False)[:2400]
+            + "\n"
+        )
     user = f"""根据需求和计划，设计这个原型的界面结构与示例数据。
 
 需求：{requirement}
 计划摘要：{plan.get("summary", "")}
 计划步骤：{json.dumps(plan.get("steps", []), ensure_ascii=False)}
+{contract_block}
 {change_block}
 {tools_block}
 {project_block}
@@ -550,6 +562,7 @@ async def generate_outline(
 - features: 数组，列出这个版本必须具备的用户功能（每项一句短句，3-8 个）
 - interactions: 数组，列出必须真正可用的交互（如“新增一条记录后列表立即更新”）
 - seed_data: 数组，3-8 条可直接展示的真实示例数据文案
+- contract: 原样回传输入契约；不得修改 initial_state 与 display_samples 的 runtime 标记
 
 要求：sections 为 3-5 个；内容要具体，能直接写成界面，不要抽象占位。"""
     payload = await _gentxt_json(
@@ -835,6 +848,7 @@ async def generate_artifact(
     tools_context: Optional[str] = None,
     project_context: Optional[str] = None,
     change_context: Optional[str] = None,
+    artifact_contract: Optional[Dict[str, Any]] = None,
     role_instruction: Optional[str] = None,
 ) -> str:
     context_block = ""
@@ -868,6 +882,19 @@ async def generate_artifact(
         for index, section in enumerate(outline.get("sections") or [], start=1)
         if isinstance(section, dict)
     ]
+    if artifact_contract:
+        initial_block = json.dumps(
+            artifact_contract.get("initial_state", []), ensure_ascii=False
+        )
+        sample_block = json.dumps(
+            artifact_contract.get("display_samples", []), ensure_ascii=False
+        )
+        contract_block = f"""
+运行初始状态（唯一来源，所有运行时初值必须来自这里）：{initial_block}
+展示样例（不得写入运行状态；每项 runtime 必须为 false，只能用于静态占位、说明或演示面板）：{sample_block}
+"""
+    else:
+        contract_block = f"示例数据：{json.dumps(outline.get('seed_data', []), ensure_ascii=False)}\n"
     user = f"""实现下面这个原型，输出完整的单文件 HTML 应用。
 
 需求：{requirement}
@@ -876,8 +903,7 @@ async def generate_artifact(
 界面结构：{json.dumps(outline.get("sections", []), ensure_ascii=False)}
 区块标记 key（标记 id 必须逐字使用这些 key）：{json.dumps(section_keys, ensure_ascii=False)}
 必须可用的交互：{json.dumps(outline.get("interactions", []), ensure_ascii=False)}
-示例数据：{json.dumps(outline.get("seed_data", []), ensure_ascii=False)}
-{change_block}
+{contract_block}{change_block}
 {tools_block}
 {project_block}
 {context_block}

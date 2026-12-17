@@ -95,6 +95,8 @@ class GateOutcome:
     retried: bool = False
     #: 用户显式确认删除的回归断言（含删除原因），仅用于审计与展示。
     deleted_assertions: List[Dict[str, Any]] = field(default_factory=list)
+    #: 因契约值变化而被取代的父断言；不执行，但必须写入审计，不能静默删除。
+    superseded_assertions: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def allow(self) -> bool:
@@ -308,6 +310,7 @@ async def evaluate(
     confirm: bool = False,
     runner: Optional[acceptance_runner.AcceptanceRunner] = None,
     outline: Optional[Dict[str, Any]] = None,
+    contract: Any = None,
     attempt: int = 1,
     retry_of_report_id: Optional[int] = None,
     remove_assertion_ids: Sequence[str] = (),
@@ -331,6 +334,7 @@ async def evaluate(
         revision_note=revision_note,
         parent_version=base_version,
         outline=outline,
+        contract=contract,
     )
     parent_accepted = await load_parent_assertions(
         db, user_id=user_id, version_id=getattr(base_version, "id", None)
@@ -367,7 +371,19 @@ async def evaluate(
         if not derived:
             logger.info("模型断言补全为空或无效，回退确定性规则")
 
-    fresh, regression = acceptance_assertions.classify_assertions(derived, parent_accepted)
+    fresh, regression, superseded = acceptance_assertions.classify_assertions_with_superseded(
+        derived, parent_accepted
+    )
+    superseded_payload = [
+        {
+            "id": item.id,
+            "primitive": item.primitive,
+            "target": item.target,
+            "expectation": item.expectation.model_dump(mode="json"),
+            "reason": "superseded_by_contract",
+        }
+        for item in superseded
+    ]
     combined = fresh + regression
 
     if deleted_assertions and not confirm_assertion_removal:
@@ -397,6 +413,7 @@ async def evaluate(
             reason=REASON_ASSERTION_REMOVAL,
             attempts=attempt,
             deleted_assertions=deleted_assertions,
+            superseded_assertions=superseded_payload,
         )
 
     if not derived and not parent_accepted:
@@ -425,6 +442,7 @@ async def evaluate(
             reason="not_applicable",
             attempts=attempt,
             deleted_assertions=deleted_assertions,
+            superseded_assertions=superseded_payload,
         )
 
     if not acceptance_runner.is_local_url(preview_url):
@@ -454,6 +472,7 @@ async def evaluate(
             reason="preview_unavailable",
             attempts=attempt,
             deleted_assertions=deleted_assertions,
+            superseded_assertions=superseded_payload,
         )
 
     active_runner = runner or acceptance_runner.get_runner()
@@ -541,6 +560,7 @@ async def evaluate(
             reason=unverified_reason,
             attempts=attempt,
             deleted_assertions=deleted_assertions,
+            superseded_assertions=superseded_payload,
         )
 
     failed = [item for item in results if not item.passed]
@@ -579,6 +599,7 @@ async def evaluate(
         ),
         attempts=attempt,
         deleted_assertions=deleted_assertions,
+        superseded_assertions=superseded_payload,
     )
 
 
@@ -597,6 +618,7 @@ def gate_error(outcome: GateOutcome) -> Optional[ConflictError]:
             "attempts": outcome.attempts,
             "retried": outcome.retried,
             "deleted": outcome.deleted_assertions,
+            "superseded": outcome.superseded_assertions,
         },
         "confirmable": outcome.status in (STATUS_UNVERIFIED, STATUS_NOT_APPLICABLE),
     }

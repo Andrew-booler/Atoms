@@ -194,8 +194,13 @@ class RealOutputProvider:
         role_instruction = _role_instruction(kwargs, "outline")
         if role_instruction:
             extra["role_instruction"] = role_instruction
+        if kwargs.get("artifact_contract") is not None:
+            extra["artifact_contract"] = kwargs["artifact_contract"]
         return await studio_ai.generate_outline(
-            requirement, plan, profile=kwargs.get("profile"), **extra
+            requirement,
+            plan,
+            profile=kwargs.get("profile"),
+            **extra,
         )
 
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str:
@@ -210,6 +215,8 @@ class RealOutputProvider:
         role_instruction = _role_instruction(kwargs, "artifact")
         if role_instruction:
             extra["role_instruction"] = role_instruction
+        if kwargs.get("artifact_contract") is not None:
+            extra["artifact_contract"] = kwargs["artifact_contract"]
         return await studio_ai.generate_artifact(
             requirement,
             plan,

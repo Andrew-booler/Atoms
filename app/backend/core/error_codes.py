@@ -17,6 +17,12 @@ STUDIO_DB_COMMIT_FAILED = "STUDIO_DB_COMMIT_FAILED"
 STUDIO_KNOWLEDGE_NOT_FOUND = "STUDIO_KNOWLEDGE_NOT_FOUND"
 #: 修改类需求需要用户确认后才能发布（整页重做或移除未解释的旧功能）。
 STUDIO_CHANGE_NEEDS_CONFIRMATION = "STUDIO_CHANGE_NEEDS_CONFIRMATION"
+#: 产物契约字段不合法（422）。
+STUDIO_CONTRACT_INVALID = "STUDIO_CONTRACT_INVALID"
+#: 页面结构回填的核心值与契约冲突（409）。
+STUDIO_CONTRACT_CONFLICT = "STUDIO_CONTRACT_CONFLICT"
+#: 契约缺少核心字段且模板无法安全补全（409）。
+STUDIO_CONTRACT_INCOMPLETE = "STUDIO_CONTRACT_INCOMPLETE"
 #: Phase 19：行为验收未通过（断言失败 / 差分无区分度）。
 STUDIO_ACCEPTANCE_FAILED = "STUDIO_ACCEPTANCE_FAILED"
 #: Phase 19：验收未执行或没有可执行断言（沙箱/执行器不可用、纯样式变更）。
@@ -99,6 +105,9 @@ ERROR_MESSAGES: dict[str, str] = {
     STUDIO_DB_COMMIT_FAILED: "保存数据失败，请稍后重试。",
     STUDIO_KNOWLEDGE_NOT_FOUND: "知识条目不存在或已被删除。",
     STUDIO_CHANGE_NEEDS_CONFIRMATION: "本次变更需要你确认后才能发布，请确认后重试。",
+    STUDIO_CONTRACT_INVALID: "产物契约不合法，请检查运行初始状态与展示样例。",
+    STUDIO_CONTRACT_CONFLICT: "页面结构中的初始状态与计划契约不一致，请确认后重试。",
+    STUDIO_CONTRACT_INCOMPLETE: "产物契约缺少核心字段，请补充后再生成。",
     STUDIO_ACCEPTANCE_FAILED: "本次改动未通过行为验收，新版本已保存为草稿。",
     STUDIO_ACCEPTANCE_UNAVAILABLE: "行为验收未能执行，新版本已保存为草稿，需要你确认后才能继续。",
     STUDIO_ACCEPTANCE_ASSERTION_FAILED: "生成验收断言失败，已回退确定性规则。",

@@ -20,7 +20,7 @@ from schemas.acceptance import (
     AcceptanceCheck,
     AcceptanceExpectation,
 )
-from services import feature_contract
+from services import artifact_contract, feature_contract
 
 MAX_ASSERTIONS = 5
 DEFAULT_TILES = 2
@@ -206,8 +206,16 @@ def derive_assertions(
     revision_note: str = "",
     parent_version: Any = None,
     outline: Optional[dict] = None,
+    contract: Any = None,
 ) -> List[AcceptanceAssertion]:
-    """确定性推导 1–5 条断言；无法推导时返回空列表（进入 not_applicable）。"""
+    """确定性推导 1–5 条断言；有契约时优先按契约生成。"""
+    parsed_contract = artifact_contract.contract_from_payload(contract)
+    if parsed_contract is None:
+        parsed_contract = artifact_contract.contract_from_outline(outline)
+    if parsed_contract is not None:
+        contract_assertions = artifact_contract.assertions_from_contract(parsed_contract)
+        if contract_assertions:
+            return contract_assertions[:MAX_ASSERTIONS]
     combined = f"{requirement}\n{revision_note}"
     profile = _profile(parent_version, outline=outline)
     if not any(profile[key] for key in ("score", "tiles", "board", "restart", "move")):
@@ -402,15 +410,14 @@ def _supersede_key(assertion: AcceptanceAssertion) -> tuple:
     )
 
 
-def classify_assertions(
+def classify_assertions_with_superseded(
     derived: Sequence[AcceptanceAssertion],
     parent_accepted: Sequence[AcceptanceAssertion],
-) -> tuple[List[AcceptanceAssertion], List[AcceptanceAssertion]]:
-    """把本轮断言分成“新增”和“回归”，并继承父版本已验收断言。
+) -> tuple[List[AcceptanceAssertion], List[AcceptanceAssertion], List[AcceptanceAssertion]]:
+    """把本轮断言分成新增、回归与被取代三组。
 
-    回归集 = 父版本已验收且签名与派生断言一致的条目 + 父版本已验收但本轮
-    未派生的条目；后者用于防止“修好新问题、弄坏旧功能”。同一行为被本轮
-    改写（如把分数从 0 改成 100）时，旧断言由新断言取代，不再作为回归集。
+    同一原语、同一目标、同一判定类型但期望值变化的父断言视为“被取代”：
+    它不再是回归集，也不会被静默删除；调用方必须把被取代项写入审计。
     """
     parent_signatures = {assertion_signature(item) for item in parent_accepted}
     fresh: List[AcceptanceAssertion] = []
@@ -422,15 +429,26 @@ def classify_assertions(
             fresh.append(assertion.model_copy(update={"origin": "new"}))
     derived_signatures = {assertion_signature(item) for item in derived}
     derived_keys = {_supersede_key(item) for item in derived}
+    superseded: List[AcceptanceAssertion] = []
     for assertion in parent_accepted:
         signature = assertion_signature(assertion)
         if signature in derived_signatures:
             continue
         if _supersede_key(assertion) in derived_keys:
+            superseded.append(assertion.model_copy(update={"origin": "regression"}))
             continue
         regression.append(assertion.model_copy(update={"origin": "regression"}))
     # 回归集不受“新增断言最多 5 条”限制；父版本已验收的断言全部重跑。
-    return fresh, merge_assertions(regression, limit=MAX_ASSERTIONS * 4)
+    return fresh, merge_assertions(regression, limit=MAX_ASSERTIONS * 4), superseded
+
+
+def classify_assertions(
+    derived: Sequence[AcceptanceAssertion],
+    parent_accepted: Sequence[AcceptanceAssertion],
+) -> tuple[List[AcceptanceAssertion], List[AcceptanceAssertion]]:
+    """兼容旧调用：只返回新增与回归，被取代项由审计入口单独读取。"""
+    fresh, regression, _ = classify_assertions_with_superseded(derived, parent_accepted)
+    return fresh, regression
 
 
 def differential_verdict(

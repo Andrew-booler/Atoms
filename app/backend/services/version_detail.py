@@ -6,6 +6,7 @@
 from typing import Any, Dict, Optional, Tuple
 
 from models.studio_iterations import loads_json
+from services import artifact_contract
 from services.feature_contract import diff_features
 
 SNAPSHOT_STORED = "stored"
@@ -62,6 +63,7 @@ def build_version_detail(
 ) -> Dict[str, Any]:
     """组装版本详情响应；所有字段都来自版本、变更单或快照的原始记录。"""
     snapshot = stored_snapshot(version)
+    contract = artifact_contract.contract_from_version(version)
     diff, diff_reason = build_feature_diff(version, previous)
 
     manifest = iteration.context_manifest_dict() if iteration is not None else None
@@ -90,6 +92,13 @@ def build_version_detail(
         "requirement": iteration.requirement if iteration is not None else None,
         "revision_note": version.revision_note,
         "outline": stored_outline(version),
+        # 历史版本没有契约时显式 missing，不回溯推导。
+        "contract": contract.to_payload() if contract is not None else None,
+        "contract_status": (
+            artifact_contract.CONTRACT_STATUS_STORED
+            if contract is not None
+            else artifact_contract.CONTRACT_STATUS_MISSING
+        ),
         "feature_snapshot": snapshot,
         "feature_snapshot_status": SNAPSHOT_STORED if snapshot else SNAPSHOT_MISSING,
         "previous_version": (

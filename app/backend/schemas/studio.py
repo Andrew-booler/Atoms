@@ -75,6 +75,9 @@ class VersionDetail(VersionSummary):
     requirement: Optional[str] = None
     revision_note: Optional[str] = None
     outline: Optional[Dict[str, Any]] = None
+    #: 契约快照；历史版本没有契约时为空，status 显式标记 missing。
+    contract: Optional[Dict[str, Any]] = None
+    contract_status: str = "missing"
     feature_snapshot: Optional[Dict[str, Any]] = None
     #: stored=有落库快照；missing=历史版本没有快照，不临时推导或调用模型。
     feature_snapshot_status: str = "missing"
@@ -113,6 +116,8 @@ class PlanPayload(BaseModel):
     stack: List[str] = []
     steps: List[Dict[str, str]] = []
     files: List[Dict[str, str]] = []
+    #: 产物契约草稿；旧客户端/旧计划没有该字段时为空，下游按缺失处理。
+    contract: Optional[Dict[str, Any]] = None
 
 
 class PlanResponse(BaseModel):
@@ -181,6 +186,8 @@ class OutlinePayload(BaseModel):
     features: List[str] = []
     interactions: List[str] = []
     seed_data: List[str] = []
+    #: 产物契约：运行初始状态与展示样例的分界；计划阶段回填。
+    contract: Optional[Dict[str, Any]] = None
 
 
 class OutlineResponse(BaseModel):
@@ -198,6 +205,8 @@ class ArtifactRequest(BaseModel):
     requirement: str = Field(min_length=1)
     plan_summary: str = ""
     outline: OutlinePayload
+    #: 页面结构阶段回填的契约；为空时由服务端按需求/父版本补建。
+    contract: Optional[Dict[str, Any]] = None
     profile: Optional[str] = None
     base_version_id: Optional[int] = None
     revision_note: Optional[str] = None
@@ -231,6 +240,8 @@ class ChangeRequest(BaseModel):
     requirement: str = Field(min_length=1)
     plan_summary: str = ""
     outline: Optional[OutlinePayload] = None
+    #: 变更契约；为空时由服务端按需求/父版本补建。
+    contract: Optional[Dict[str, Any]] = None
     profile: Optional[str] = None
     base_version_id: Optional[int] = None
     revision_note: Optional[str] = None
