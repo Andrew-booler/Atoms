@@ -93,6 +93,19 @@ def test_outline_conflict_blocks_but_explicit_update_can_override():
     assert reconciled["contract"]["initial_state"][3]["value"] == 2
 
 
+def test_invalid_inline_contract_is_replaced_by_plan_contract():
+    desired = _contract_2()
+    outline = {"title": "2048", "sections": [{"key": "board"}], "contract": {"bad": "shape"}}
+
+    reconciled, contract, report = artifact_contract.reconcile_outline_contract(
+        outline, desired
+    )
+
+    assert contract.contract_id == desired.contract_id
+    assert reconciled["contract"]["initial_state"]
+    assert report["replaced_invalid_contract"] is True
+
+
 def test_classify_assertions_marks_old_contract_assertions_superseded():
     parent = _contract_2()
     changed = artifact_contract.build_contract(

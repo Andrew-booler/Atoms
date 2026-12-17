@@ -902,12 +902,15 @@ def reconcile_outline_contract(
                             "reason": "value_mismatch",
                         }
                     )
-    elif updated.get("contract") is not None:
-        raise ContractValidationError("页面结构携带的契约不合法")
     if conflicts:
         raise ContractConflictError(conflicts)
+    replaced_invalid = existing is None and updated.get("contract") is not None
     updated["contract"] = desired.to_payload()
-    return updated, desired, {"overridden": overridden, "source": "plan" if existing is None else "outline"}
+    return updated, desired, {
+        "overridden": overridden,
+        "source": "plan" if existing is None else "outline",
+        "replaced_invalid_contract": replaced_invalid,
+    }
 
 
 def contract_prompt_blocks(contract: ArtifactContract) -> Dict[str, str]:
