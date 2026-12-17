@@ -24,7 +24,13 @@ def test_2048_contract_separates_initial_state_and_display_samples():
     by_id = {item.id: item for item in assertions}
     assert by_id["tiles_initial"].expectation.checks[0].equals == 2
     assert by_id["score_initial"].expectation.checks[0].equals == 0
-    assert by_id["restart_resets"].expectation.checks[0].equals == 2
+    assert by_id["board_cells"].expectation.checks[0].equals == 16
+    assert by_id["board_cells"].missing_target == "not_applicable"
+    restart_checks = {
+        check.selector: check.equals for check in by_id["restart_resets"].expectation.checks
+    }
+    assert restart_checks[".tile"] == 2
+    assert restart_checks["#score"] == 0
     assert by_id["restart_resets"].expectation.steps[0].selector == "#restart"
 
 
@@ -43,8 +49,11 @@ def test_contract_change_2_to_4_updates_restart_and_assertions_but_not_parent():
     assertions = artifact_contract.assertions_from_contract(changed)
     by_id = {item.id: item for item in assertions}
     assert by_id["tiles_initial"].expectation.checks[0].equals == 4
-    assert by_id["restart_resets"].expectation.checks[0].equals == 4
-    assert by_id["restart_resets"].expectation.checks[1].equals == 0
+    restart_checks = {
+        check.selector: check.equals for check in by_id["restart_resets"].expectation.checks
+    }
+    assert restart_checks[".tile"] == 4
+    assert restart_checks["#score"] == 0
 
 
 def test_display_samples_are_not_in_runtime_initial_state_prompt():
@@ -117,6 +126,145 @@ def test_score_display_change_adds_target_assertion():
 
     assert changed.state_value("score") == 100
     assert "score_expected" in {item.id for item in assertions}
+
+
+def _generic_3x3_contract():
+    return artifact_contract.ArtifactContract.model_validate(
+        {
+            "contract_version": 1,
+            "contract_id": "fixture-3x3",
+            "app": {
+                "type": "grid3x3",
+                "label": "3×3 网格",
+                "runtime_kind": "interactive",
+                "source": "user_explicit",
+                "confidence": "high",
+            },
+            "invariants": [
+                {
+                    "id": "inv.grid",
+                    "statement": "3×3 网格共 9 格",
+                    "kind": "grid",
+                    "component_id": "grid",
+                    "selector_id": "sel.cell",
+                    "params": {"rows": 3, "cols": 3, "assertion_id": "grid_cells"},
+                    "source": "user_explicit",
+                    "evidence": "3×3 网格",
+                }
+            ],
+            "initial_state": [
+                {
+                    "key": "items.count",
+                    "value": 3,
+                    "value_type": "int",
+                    "apply_on": "launch_and_restart",
+                    "source": "user_explicit",
+                    "evidence": "开局 3 个",
+                    "required": True,
+                    "component_id": "grid",
+                    "selector_id": "sel.filled",
+                    "assertion": "count",
+                    "assertion_id": "items_initial",
+                },
+                {
+                    "key": "counter",
+                    "value": 0,
+                    "value_type": "int",
+                    "apply_on": "launch_and_restart",
+                    "source": "user_explicit",
+                    "evidence": "初始计数 0",
+                    "required": True,
+                    "component_id": "counter",
+                    "selector_id": "sel.counter",
+                    "assertion": "value",
+                    "assertion_id": "counter_initial",
+                },
+            ],
+            "display_samples": [],
+            "components": [
+                {"id": "grid", "name": "网格", "role": "board", "source": "user_explicit"},
+                {"id": "counter", "name": "计数", "role": "score", "source": "user_explicit"},
+                {"id": "reset", "name": "重开", "role": "control", "source": "user_explicit"},
+            ],
+            "selectors": [
+                {"id": "sel.grid", "component_id": "grid", "selector": ".grid", "source": "user_explicit"},
+                {"id": "sel.cell", "component_id": "grid", "selector": ".grid .cell", "source": "user_explicit"},
+                {"id": "sel.filled", "component_id": "grid", "selector": ".grid .filled", "source": "user_explicit"},
+                {"id": "sel.counter", "component_id": "counter", "selector": "#counter", "source": "user_explicit"},
+                {"id": "sel.reset", "component_id": "reset", "selector": "#reset", "source": "user_explicit"},
+            ],
+            "features": [
+                {"id": "f.reset", "statement": "重开后回到 3 个和 0", "source": "user_explicit"}
+            ],
+            "storage_keys": [
+                {
+                    "key": "fixture.counter",
+                    "purpose": "刷新后计数保持",
+                    "scope": "local",
+                    "on_missing": "zero",
+                    "selector_id": "sel.counter",
+                    "assertion": "value",
+                    "expected": 0,
+                    "source": "user_explicit",
+                }
+            ],
+            "events": [
+                {
+                    "id": "ev.restart",
+                    "kind": "restart",
+                    "trigger": "click",
+                    "target": "reset",
+                    "handler": "重开",
+                    "params": {"assertion_id": "restart_resets"},
+                    "source": "user_explicit",
+                }
+            ],
+            "dependencies": [],
+            "acceptance": [],
+            "open_questions": [],
+            "provenance": {
+                "requirement_digest": "sha256:fixture-3x3",
+                "requirement_quote": "做一个 3×3 网格，开局 3 个，计数 0，可重开",
+                "created_by": "rules",
+                "base_contract_id": None,
+            },
+        }
+    )
+
+
+def test_generic_assertion_engine_works_for_non_2048_grid():
+    contract = _generic_3x3_contract()
+    assertions = artifact_contract.assertions_from_contract(contract)
+    by_id = {item.id: item for item in assertions}
+
+    assert set(by_id) == {
+        "items_initial",
+        "counter_initial",
+        "grid_cells",
+        "restart_resets",
+        "persist_fixture_counter",
+    }
+    assert by_id["grid_cells"].expectation.checks[0].equals == 9
+    assert by_id["grid_cells"].target == ".grid .cell"
+    assert by_id["grid_cells"].missing_target == "not_applicable"
+    assert by_id["items_initial"].expectation.checks[0].equals == 3
+    assert by_id["counter_initial"].expectation.checks[0].equals == 0
+    restart_checks = {
+        check.selector: check.equals for check in by_id["restart_resets"].expectation.checks
+    }
+    assert restart_checks[".grid .filled"] == 3
+    assert restart_checks["#counter"] == 0
+    assert by_id["persist_fixture_counter"].primitive == "persistence"
+    assert by_id["persist_fixture_counter"].expectation.reload is True
+    assert all("2048" not in item.id for item in assertions)
+
+
+def test_generic_engine_skips_grid_when_contract_has_no_selector():
+    contract = _generic_3x3_contract()
+    contract.invariants[0].selector_id = None
+    assertions = artifact_contract.assertions_from_contract(contract)
+
+    assert "grid_cells" not in {item.id for item in assertions}
 
 
 def test_generic_contract_does_not_invent_2048_defaults():

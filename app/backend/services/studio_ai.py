@@ -889,9 +889,17 @@ async def generate_artifact(
         sample_block = json.dumps(
             artifact_contract.get("display_samples", []), ensure_ascii=False
         )
+        selector_block = json.dumps(
+            artifact_contract.get("selectors", []), ensure_ascii=False
+        )
+        invariant_block = json.dumps(
+            artifact_contract.get("invariants", []), ensure_ascii=False
+        )
         contract_block = f"""
 运行初始状态（唯一来源，所有运行时初值必须来自这里）：{initial_block}
 展示样例（不得写入运行状态；每项 runtime 必须为 false，只能用于静态占位、说明或演示面板）：{sample_block}
+验收选择器（页面必须提供这些选择器，供验收定位）：{selector_block}
+核心不变量（不得违反）：{invariant_block}
 """
     else:
         contract_block = f"示例数据：{json.dumps(outline.get('seed_data', []), ensure_ascii=False)}\n"

@@ -42,7 +42,7 @@ HTML_2048 = """<!DOCTYPE html><html><head><style>
 .board { position: relative; width: 400px; height: 400px; }
 .tile { position: absolute; width: 80px; height: 80px; }
 </style></head><body>
-<div class="board" id="board"><div class="tile" style="left:0;top:0">2</div><div class="tile" style="left:80px;top:0">2</div></div>
+<div class="board" id="board"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="tile" style="left:0;top:0">2</div><div class="tile" style="left:80px;top:0">2</div></div>
 <p>分数 <span id="score">0</span></p>
 <button id="restart">重新开始</button>
 </body></html>"""

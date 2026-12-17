@@ -61,8 +61,9 @@ class ParentVersion:
 class FakeRunner:
     name = "fake"
 
-    def __init__(self, *, fail_ids=()):
+    def __init__(self, *, fail_ids=(), not_applicable_ids=()):
         self.fail_ids = set(fail_ids)
+        self.not_applicable_ids = set(not_applicable_ids)
 
     def run(self, url, assertions, **_kwargs):
         return RunnerOutcome(
@@ -72,7 +73,8 @@ class FakeRunner:
                     assertion_id=item.id,
                     primitive=item.primitive,
                     origin=item.origin,
-                    passed=item.id not in self.fail_ids,
+                    passed=item.id not in self.fail_ids and item.id not in self.not_applicable_ids,
+                    not_applicable=item.id in self.not_applicable_ids,
                     selector=item.target or None,
                 )
                 for item in assertions
@@ -102,6 +104,17 @@ async def _evaluate(db, *, note="", preview="http://127.0.0.1:4321/", confirm=Fa
         confirm=confirm,
         runner=runner or FakeRunner(),
     )
+
+
+async def test_missing_selector_is_not_applicable_and_unverified():
+    db = FakeDb()
+    outcome = await _evaluate(
+        db, runner=FakeRunner(not_applicable_ids={"tiles_initial"})
+    )
+    assert outcome.status == acceptance.STATUS_UNVERIFIED
+    assert outcome.allow is False
+    assert outcome.reason == "assertions_not_applicable"
+    assert any(item.not_applicable for item in outcome.results)
 
 
 async def test_mode_off_skips_without_report(monkeypatch):

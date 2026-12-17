@@ -258,6 +258,10 @@ def _build_2048(
             ContractInvariant(
                 id="inv.board.size",
                 statement=f"棋盘固定为 {rows}×{cols}，共 {rows * cols} 格",
+                kind="grid",
+                component_id="board",
+                selector_id="sel.cell",
+                params={"rows": rows, "cols": cols, "assertion_id": "board_cells"},
                 source=board_source,  # type: ignore[arg-type]
                 evidence=f"{rows}×{cols}" if board_explicit else "template:game.2048",
             ),
@@ -313,6 +317,10 @@ def _build_2048(
                 source=score_source,  # type: ignore[arg-type]
                 evidence=score_evidence,
                 required=True,
+                component_id="score",
+                selector_id="sel.score",
+                assertion="value",
+                assertion_id="score_initial",
             ),
             InitialStateEntry(
                 key="tiles.count",
@@ -322,6 +330,10 @@ def _build_2048(
                 source=count_source,  # type: ignore[arg-type]
                 evidence=count_evidence,
                 required=True,
+                component_id="board",
+                selector_id="sel.tile",
+                assertion="count",
+                assertion_id="tiles_initial",
             ),
             InitialStateEntry(
                 key="tiles.spawn_values",
@@ -410,17 +422,26 @@ def _build_2048(
         events=[
             ContractEvent(
                 id="ev.move",
+                kind="move",
                 trigger="keydown:ArrowUp|ArrowDown|ArrowLeft|ArrowRight",
                 target="board",
                 handler="按行列移动并合并同值棋子",
+                params={
+                    "selector_id": "sel.tile",
+                    "container_selector_id": "sel.board",
+                    "keys": ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"],
+                    "assertion_id": "tiles_move_within_board",
+                },
                 source="domain_default",
             ),
             ContractEvent(
                 id="ev.restart",
+                kind="restart",
                 trigger="click",
                 target="restart",
                 handler="清空棋盘，按 initial_state 重新开始",
                 depends_on=["ev.move"],
+                params={"assertion_id": "restart_resets"},
                 source="user_explicit",
             ),
         ],
@@ -435,12 +456,14 @@ def _build_2048(
     contract.acceptance = assertions_from_contract(contract)
     target_score = _target_score(text)
     if target_score is not None and all(item.id != "score_expected" for item in contract.acceptance):
-        contract.acceptance.append(
+        contract.acceptance.insert(
+            min(2, len(contract.acceptance)),
             AcceptanceAssertion(
                 id="score_expected",
                 source_quote=_SCORE_TARGET_RE.search(text).group(0).strip()[:200],
                 primitive="text_value",
                 target=_selector(contract, "sel.score", "#score"),
+                missing_target="not_applicable",
                 expectation=AcceptanceExpectation(
                     checks=[
                         _check(
@@ -544,89 +567,237 @@ def _selector(contract: ArtifactContract, selector_id: str, fallback: str) -> st
     return contract.selector(selector_id, fallback)
 
 
-def assertions_from_contract(contract: ArtifactContract) -> List[AcceptanceAssertion]:
-    """从契约确定性生成断言；只生成能直接观测的初始状态与重开检查。"""
-    if contract.app.type != GAME_2048:
-        return list(contract.acceptance)
+def _sanitize_assertion_id(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "_", (value or "").lower()).strip("_")
+    return (cleaned or fallback)[:32]
 
-    tile_selector = _selector(contract, "sel.tile", ".tile")
-    board_selector = _selector(contract, "sel.board", ".board")
-    score_selector = _selector(contract, "sel.score", "#score")
-    restart_selector = _selector(contract, "sel.restart", "#restart")
 
-    count_entry = contract.state_entry("tiles.count")
-    score_entry = contract.state_entry("score")
-    tile_count = int(count_entry.value) if count_entry else 2
-    score = int(score_entry.value) if score_entry else 0
-    tile_quote = (count_entry.evidence if count_entry else "开局 2 枚棋子")[:200]
-    score_quote = (score_entry.evidence if score_entry else "初始 0 分")[:200]
+def _component_selector(contract: ArtifactContract, component_id: Optional[str]) -> str:
+    if not component_id:
+        return ""
+    for selector in contract.selectors:
+        if selector.component_id == component_id:
+            return selector.selector
+    return ""
 
-    assertions: List[AcceptanceAssertion] = [
-        AcceptanceAssertion(
-            id="tiles_initial",
-            source_quote=tile_quote,
-            primitive="initial_state",
-            target=tile_selector,
-            expectation=AcceptanceExpectation(
-                checks=[_check("count", tile_selector, equals=tile_count)]
-            ),
-        ),
-        AcceptanceAssertion(
-            id="score_initial",
-            source_quote=score_quote,
-            primitive="initial_state",
-            target=score_selector,
-            expectation=AcceptanceExpectation(
-                checks=[_check("number", score_selector, equals=score)]
-            ),
-        ),
-        AcceptanceAssertion(
-            id="restart_resets",
-            source_quote=tile_quote,
-            primitive="post_interaction",
-            target=restart_selector,
-            expectation=AcceptanceExpectation(
-                steps=[
-                    AcceptanceAction(type="click", selector=restart_selector),
-                    AcceptanceAction(type="wait", millis=120),
-                ],
-                checks=[
-                    _check("count", tile_selector, equals=tile_count),
-                    _check("number", score_selector, equals=score),
-                ],
-            ),
-        ),
-    ]
-    if any(feature.id == "f.move" for feature in contract.features):
+
+def _resolve_target(
+    contract: ArtifactContract,
+    selector_id: Optional[str],
+    component_id: Optional[str],
+) -> str:
+    if selector_id:
+        resolved = contract.selector(selector_id, "")
+        if resolved:
+            return resolved
+    return _component_selector(contract, component_id)
+
+
+def _state_check(entry: InitialStateEntry, selector: str) -> Optional[AcceptanceCheck]:
+    if not entry.assertion or not selector:
+        return None
+    if entry.assertion == "count":
+        return _check("count", selector, equals=int(entry.value))
+    if entry.assertion == "value":
+        return _check("number", selector, equals=entry.value)
+    if entry.assertion == "text_value":
+        return _check("text", selector, equals=str(entry.value))
+    return _check("count", selector, minimum=1)
+
+
+def _state_assertions(contract: ArtifactContract) -> List[AcceptanceAssertion]:
+    assertions: List[AcceptanceAssertion] = []
+    for entry in contract.initial_state:
+        if not entry.required or entry.apply_on == "restart":
+            continue
+        selector = _resolve_target(contract, entry.selector_id, entry.component_id)
+        check = _state_check(entry, selector)
+        if check is None:
+            continue
+        assertion_id = entry.assertion_id or _sanitize_assertion_id(
+            f"state_{entry.key}", "state_initial"
+        )
         assertions.append(
             AcceptanceAssertion(
-                id="tiles_move_within_board",
-                source_quote="方向键移动棋子",
-                primitive="post_interaction",
-                target=tile_selector,
+                id=assertion_id,
+                source_quote=entry.evidence[:200],
+                primitive="initial_state",
+                target=selector,
+                missing_target="not_applicable",
+                expectation=AcceptanceExpectation(checks=[check]),
+            )
+        )
+    return assertions
+
+
+def _grid_assertions(contract: ArtifactContract) -> List[AcceptanceAssertion]:
+    assertions: List[AcceptanceAssertion] = []
+    for invariant in contract.invariants:
+        if invariant.kind != "grid" or not invariant.selector_id:
+            continue
+        selector = contract.selector(invariant.selector_id, "")
+        rows = invariant.params.get("rows")
+        cols = invariant.params.get("cols")
+        if not selector or not isinstance(rows, int) or not isinstance(cols, int):
+            continue
+        assertion_id = str(
+            invariant.params.get("assertion_id")
+            or _sanitize_assertion_id(f"grid_{invariant.id}", "grid")
+        )
+        assertions.append(
+            AcceptanceAssertion(
+                id=assertion_id,
+                source_quote=invariant.evidence[:200],
+                primitive="count",
+                target=selector,
+                missing_target="not_applicable",
                 expectation=AcceptanceExpectation(
-                    steps=[
-                        AcceptanceAction(type="key", key="ArrowLeft"),
-                        AcceptanceAction(type="wait", millis=120),
-                        AcceptanceAction(type="key", key="ArrowUp"),
-                        AcceptanceAction(type="wait", millis=120),
-                        AcceptanceAction(type="key", key="ArrowRight"),
-                        AcceptanceAction(type="wait", millis=120),
-                        AcceptanceAction(type="key", key="ArrowDown"),
-                        AcceptanceAction(type="wait", millis=120),
-                    ],
-                    checks=[
-                        _check("count", tile_selector, minimum=1),
-                        _check("geometry", tile_selector, container=board_selector, relation="inside"),
-                    ],
+                    checks=[_check("count", selector, equals=rows * cols)]
                 ),
             )
         )
-    known = {item.id for item in assertions}
-    for item in contract.acceptance:
-        if item.id not in known:
+    return assertions
+
+
+def _restart_assertion(contract: ArtifactContract) -> Optional[AcceptanceAssertion]:
+    event = next((item for item in contract.events if item.kind == "restart"), None)
+    if event is None:
+        return None
+    selector = _resolve_target(
+        contract,
+        str(event.params.get("selector_id") or ""),
+        event.target,
+    )
+    if not selector:
+        return None
+    checks: List[AcceptanceCheck] = []
+    quote = event.handler[:200]
+    for entry in contract.initial_state:
+        if entry.apply_on not in ("restart", "launch_and_restart"):
+            continue
+        check = _state_check(
+            entry, _resolve_target(contract, entry.selector_id, entry.component_id)
+        )
+        if check is not None:
+            checks.append(check)
+    if not checks:
+        return None
+    assertion_id = str(
+        event.params.get("assertion_id")
+        or _sanitize_assertion_id(f"{event.id}_restart", "restart_resets")
+    )
+    return AcceptanceAssertion(
+        id=assertion_id,
+        source_quote=quote,
+        primitive="post_interaction",
+        target=selector,
+        missing_target="not_applicable",
+        expectation=AcceptanceExpectation(
+            steps=[
+                AcceptanceAction(type="click", selector=selector),
+                AcceptanceAction(type="wait", millis=120),
+            ],
+            checks=checks[:5],
+        ),
+    )
+
+
+def _move_assertion(contract: ArtifactContract) -> Optional[AcceptanceAssertion]:
+    event = next((item for item in contract.events if item.kind == "move"), None)
+    if event is None:
+        return None
+    selector = _resolve_target(
+        contract,
+        str(event.params.get("selector_id") or ""),
+        event.target,
+    )
+    container = contract.selector(
+        str(event.params.get("container_selector_id") or ""), ""
+    )
+    keys = event.params.get("keys") or []
+    if not selector or not isinstance(keys, list) or not keys:
+        return None
+    steps: List[AcceptanceAction] = []
+    for key in keys[:4]:
+        steps.append(AcceptanceAction(type="key", key=str(key)))
+        steps.append(AcceptanceAction(type="wait", millis=120))
+    checks = [
+        _check(
+            "count",
+            selector,
+            minimum=float(event.params.get("minimum_count") or 1),
+        )
+    ]
+    if container:
+        checks.append(
+            _check("geometry", selector, container=container, relation="inside")
+        )
+    assertion_id = str(
+        event.params.get("assertion_id")
+        or _sanitize_assertion_id(f"{event.id}_move", "move_within")
+    )
+    return AcceptanceAssertion(
+        id=assertion_id,
+        source_quote=event.handler[:200],
+        primitive="post_interaction",
+        target=selector,
+        missing_target="not_applicable",
+        expectation=AcceptanceExpectation(steps=steps, checks=checks),
+    )
+
+
+def _persistence_assertions(contract: ArtifactContract) -> List[AcceptanceAssertion]:
+    assertions: List[AcceptanceAssertion] = []
+    for storage in contract.storage_keys:
+        selector = contract.selector(storage.selector_id or "", "")
+        if not selector or not storage.assertion or storage.expected is None:
+            continue
+        if storage.assertion == "count":
+            check = _check("count", selector, equals=storage.expected)
+        elif storage.assertion == "text_value":
+            check = _check("text", selector, equals=str(storage.expected))
+        else:
+            check = _check("number", selector, equals=storage.expected)
+        assertions.append(
+            AcceptanceAssertion(
+                id=_sanitize_assertion_id(f"persist_{storage.key}", "persist"),
+                source_quote=storage.purpose[:200],
+                primitive="persistence",
+                target=selector,
+                missing_target="not_applicable",
+                expectation=AcceptanceExpectation(reload=True, checks=[check]),
+            )
+        )
+    return assertions
+
+
+def assertions_from_contract(contract: ArtifactContract) -> List[AcceptanceAssertion]:
+    """通用断言引擎：只消费契约字段，不出现应用类型分支。
+
+    - 初始状态：entries 自己声明 assertion/selector 才生成；
+    - 网格：invariant.kind=grid + rows/cols + selector；
+    - 重开/移动：event.kind=restart/move + params；
+    - 持久化：storage_key 自己声明 selector/assertion/expected。
+
+    缺少字段或选择器时跳过，不猜默认值；跳过项由调用方在契约审计中体现。
+    """
+    assertions: List[AcceptanceAssertion] = []
+    known: set[str] = set()
+
+    def add(items: Iterable[Optional[AcceptanceAssertion]]) -> None:
+        for item in items:
+            if item is None or item.id in known:
+                continue
             assertions.append(item)
             known.add(item.id)
+
+    add(_state_assertions(contract))
+    # 预声明/派生出的补充断言（如“分数显示改为 100”）优先于低优先级交互。
+    add(contract.acceptance)
+    add(_grid_assertions(contract))
+    add([_restart_assertion(contract)])
+    add([_move_assertion(contract)])
+    add(_persistence_assertions(contract))
     return assertions[:5]
 
 

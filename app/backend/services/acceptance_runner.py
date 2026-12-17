@@ -121,6 +121,7 @@ def _results_from_payload(payload: dict, assertions: Sequence[AcceptanceAssertio
                 primitive=assertion.primitive,
                 origin=assertion.origin,
                 passed=bool(raw.get("passed")),
+                not_applicable=bool(raw.get("not_applicable")),
                 selector=str(raw.get("selector") or "")[:200] or None,
                 expected=_evidence_text(raw.get("expected")) if raw.get("expected") is not None else None,
                 actual=_evidence_text(raw.get("actual")) if raw.get("actual") is not None else None,

@@ -203,6 +203,7 @@ def _run_assertion(browser: Any, url: str, assertion: Dict[str, Any], timeout_ms
     result: Dict[str, Any] = {
         "assertion_id": assertion_id,
         "passed": False,
+        "not_applicable": False,
         "selector": target or None,
         "expected": None,
         "actual": None,
@@ -227,6 +228,15 @@ def _run_assertion(browser: Any, url: str, assertion: Dict[str, Any], timeout_ms
         page.on("console", on_console)
         page.goto(url, wait_until="load", timeout=timeout_ms)
         page.wait_for_timeout(120)
+
+        if (
+            assertion.get("missing_target") == "not_applicable"
+            and target
+            and page.locator(target).count() == 0
+        ):
+            result["not_applicable"] = True
+            result["error"] = "not_applicable:target_missing"
+            return result
 
         for step in expectation.get("steps") or []:
             action = step.get("type")

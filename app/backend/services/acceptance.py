@@ -531,6 +531,14 @@ async def evaluate(
                                     else ("父版本通过" if parent_result.passed else "子版本失败")
                                 )
 
+    not_applicable = [item for item in results if getattr(item, "not_applicable", False)]
+    hard_failures = [
+        item for item in results if not item.passed and not getattr(item, "not_applicable", False)
+    ]
+    if not_applicable and not hard_failures:
+        # 契约声明的选择器在页面上不存在：不猜、不判通过，按未验证处理。
+        unverified_reason = "assertions_not_applicable"
+
     duration_ms = int((time.monotonic() - started) * 1000)
     if unverified_reason is not None:
         report_id = await _persist_report(

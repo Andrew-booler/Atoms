@@ -120,6 +120,8 @@ class AcceptanceAssertion(BaseModel):
     tolerance: float = Field(default=0, ge=0, le=1000)
     #: new：本轮新增；regression：父版本已验收的回归断言。
     origin: Literal["new", "regression"] = "new"
+    #: 目标选择器不存在时的处理；契约驱动断言默认记 not_applicable 而不是猜。
+    missing_target: Literal["fail", "not_applicable"] = "fail"
 
     @model_validator(mode="after")
     def _check_primitive_contract(self) -> "AcceptanceAssertion":
@@ -147,6 +149,7 @@ class AcceptanceResult(BaseModel):
     primitive: str
     origin: str = "new"
     passed: bool
+    not_applicable: bool = False
     selector: Optional[str] = None
     expected: Optional[Any] = None
     actual: Optional[Any] = None

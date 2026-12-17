@@ -32,6 +32,12 @@ class ContractInvariant(BaseModel):
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")
     statement: str = Field(min_length=1, max_length=200)
+    #: 机器可读的不变量类型；验收引擎只认这些原语，不认应用名。
+    kind: Literal["grid", "containment", "value", "state", "persistence"] = "state"
+    component_id: Optional[str] = Field(default=None, max_length=64)
+    selector_id: Optional[str] = Field(default=None, max_length=64)
+    #: grid: rows/cols；containment: container_selector_id；其它原语按需扩展。
+    params: Dict[str, Any] = Field(default_factory=dict)
     source: Source
     evidence: str = Field(min_length=1, max_length=240)
 
@@ -46,6 +52,13 @@ class InitialStateEntry(BaseModel):
     source: Source
     evidence: str = Field(min_length=1, max_length=240)
     required: bool = True
+    #: 可选的验收定位信息；没有定位信息就不猜测，不生成断言。
+    component_id: Optional[str] = Field(default=None, max_length=64)
+    selector_id: Optional[str] = Field(default=None, max_length=64)
+    assertion: Optional[Literal["count", "value", "text_value", "presence"]] = None
+    assertion_id: Optional[str] = Field(
+        default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$"
+    )
     description: str = Field(default="", max_length=120)
 
 
@@ -101,6 +114,10 @@ class ContractStorageKey(BaseModel):
     purpose: str = Field(min_length=1, max_length=120)
     scope: Literal["local", "session"] = "local"
     on_missing: Literal["zero", "empty", "preserve", "prompt"] = "zero"
+    #: 可选：刷新后校验的展示选择器与期望值；缺省表示只声明存储键，不生成断言。
+    selector_id: Optional[str] = Field(default=None, max_length=64)
+    assertion: Optional[Literal["value", "text_value", "count"]] = None
+    expected: Optional[Any] = None
     source: Source
 
 
@@ -108,10 +125,14 @@ class ContractEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")
+    #: restart/move 可被通用验收引擎识别；action 只作为说明。
+    kind: Literal["restart", "move", "action", "persistence"] = "action"
     trigger: str = Field(min_length=1, max_length=160)
     target: str = Field(min_length=1, max_length=64)
     handler: str = Field(min_length=1, max_length=200)
     depends_on: List[str] = Field(default_factory=list, max_length=8)
+    #: move: selector_id/container_selector_id/keys；其它动作按需扩展。
+    params: Dict[str, Any] = Field(default_factory=dict)
     source: Source
 
 
