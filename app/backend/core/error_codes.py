@@ -23,6 +23,8 @@ STUDIO_CONTRACT_INVALID = "STUDIO_CONTRACT_INVALID"
 STUDIO_CONTRACT_CONFLICT = "STUDIO_CONTRACT_CONFLICT"
 #: 契约缺少核心字段且模板无法安全补全（409）。
 STUDIO_CONTRACT_INCOMPLETE = "STUDIO_CONTRACT_INCOMPLETE"
+#: 本次验证的模型 token 预算已耗尽（409/422，调用前硬拦截）。
+STUDIO_AI_BUDGET_EXCEEDED = "STUDIO_AI_BUDGET_EXCEEDED"
 #: Phase 19：行为验收未通过（断言失败 / 差分无区分度）。
 STUDIO_ACCEPTANCE_FAILED = "STUDIO_ACCEPTANCE_FAILED"
 #: Phase 19：验收未执行或没有可执行断言（沙箱/执行器不可用、纯样式变更）。
@@ -108,6 +110,7 @@ ERROR_MESSAGES: dict[str, str] = {
     STUDIO_CONTRACT_INVALID: "产物契约不合法，请检查运行初始状态与展示样例。",
     STUDIO_CONTRACT_CONFLICT: "页面结构中的初始状态与计划契约不一致，请确认后重试。",
     STUDIO_CONTRACT_INCOMPLETE: "产物契约缺少核心字段，请补充后再生成。",
+    STUDIO_AI_BUDGET_EXCEEDED: "本次验证的模型 token 预算已耗尽，已停止后续调用。",
     STUDIO_ACCEPTANCE_FAILED: "本次改动未通过行为验收，新版本已保存为草稿。",
     STUDIO_ACCEPTANCE_UNAVAILABLE: "行为验收未能执行，新版本已保存为草稿，需要你确认后才能继续。",
     STUDIO_ACCEPTANCE_ASSERTION_FAILED: "生成验收断言失败，已回退确定性规则。",

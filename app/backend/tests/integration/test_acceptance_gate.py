@@ -260,45 +260,30 @@ async def test_label_only_patch_is_rejected_by_differential(client, monkeypatch)
     assert draft["acceptance_status"] == "failed"
 
 
-async def test_not_applicable_requires_confirmation_then_publishes_without_passed_badge(
-    client, monkeypatch
-):
+async def test_manual_edit_is_verified_against_inherited_contract(client, monkeypatch):
+    """手动编辑沿用父版本契约：断言全部通过即推进版本，不再降级为 not_applicable。
+
+    契约落地后，2048 页面即使只改文案也能确定性生成断言，因此不再出现
+    “没有可执行行为、需要人工确认”的 not_applicable 分支。
+    """
     project_id, parent_id = await _seed_parent(client)
     _install(monkeypatch, ScriptedRunner())
     try:
-        blocked = await client.post(
+        response = await client.post(
             f"{API}/projects/{project_id}/changes",
             json={
                 "requirement": "手动编辑源码",
                 "html": HTML_2048.replace("</body>", "<p>新文案</p></body>"),
                 "note": "把标题改成红色",
                 "base_version_id": parent_id,
-            },
-        )
-        assert blocked.status_code == 409, blocked.text
-        error = blocked.json()
-        assert error["code"] == "STUDIO_ACCEPTANCE_UNAVAILABLE"
-        assert error["details"]["acceptance"]["status"] == "not_applicable"
-        assert error["details"]["confirmable"] is True
-
-        confirmed = await client.post(
-            f"{API}/projects/{project_id}/changes",
-            json={
-                "requirement": "手动编辑源码",
-                "html": HTML_2048.replace("</body>", "<p>新文案</p></body>"),
-                "note": "把标题改成红色",
-                "base_version_id": parent_id,
-                "confirm_acceptance": True,
             },
         )
     finally:
         acceptance_runner.reset_runner()
 
-    assert confirmed.status_code == 200, confirmed.text
-    body = confirmed.json()
-    assert body["version"]["acceptance_status"] == "not_applicable"
-    # 第一次被阻断的草稿仍然保留，因此确认后的版本号不是固定的 2。
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"]["acceptance_status"] == "passed"
     assert body["project"]["current_version"] == body["version"]["version_no"]
-    assert "验收通过" not in body["message"]["content"]
     reports = await _reports(body["version"]["id"])
-    assert [row.status for row in reports] == ["not_applicable"]
+    assert [row.status for row in reports] == ["passed"]

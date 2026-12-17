@@ -200,6 +200,43 @@ def is_style_only(text: str) -> bool:
     return has_style and not has_behavior
 
 
+def selector_preflight_assertions(contract: Any) -> List[AcceptanceAssertion]:
+    """契约声明的必需选择器必须先存在；缺失直接失败，不降级为 not_applicable。"""
+    parsed = artifact_contract.contract_from_payload(contract)
+    if parsed is None:
+        return []
+    assertions: List[AcceptanceAssertion] = []
+    seen: set[str] = set()
+    for selector in parsed.selectors:
+        if not selector.required:
+            continue
+        assertion_id = ("selector_" + acceptance_assertions_sanitize(selector.id))[:32]
+        if assertion_id in seen:
+            continue
+        seen.add(assertion_id)
+        assertions.append(
+            AcceptanceAssertion(
+                id=assertion_id,
+                source_quote=f"契约选择器 {selector.id} 必须存在"[:200],
+                primitive="count",
+                target=selector.selector,
+                expectation=AcceptanceExpectation(
+                    checks=[
+                        AcceptanceCheck(
+                            kind="count", selector=selector.selector, minimum=1
+                        )
+                    ]
+                ),
+            )
+        )
+    return assertions
+
+
+def acceptance_assertions_sanitize(value: str) -> str:
+    cleaned = "".join(char if char.isalnum() or char in "_-" else "_" for char in value.lower())
+    return cleaned.strip("_") or "selector"
+
+
 def derive_assertions(
     *,
     requirement: str = "",

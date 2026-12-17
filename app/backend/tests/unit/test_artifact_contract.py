@@ -272,6 +272,39 @@ def test_generic_assertion_engine_works_for_non_2048_grid():
     assert all("2048" not in item.id for item in assertions)
 
 
+def test_selector_preflight_is_generic_and_includes_2048_tile():
+    generic = _generic_3x3_contract()
+    generic_targets = {
+        item.target
+        for item in acceptance_assertions.selector_preflight_assertions(generic)
+    }
+    assert ".grid .cell" in generic_targets
+    assert "#counter" in generic_targets
+
+    game = _contract_2()
+    game_targets = {
+        item.target
+        for item in acceptance_assertions.selector_preflight_assertions(game)
+    }
+    assert ".tile" in game_targets
+    assert ".board .cell" in game_targets
+    assert all("2048" not in item.id for item in acceptance_assertions.selector_preflight_assertions(game))
+
+
+def test_selector_preflight_skips_optional_selector():
+    contract = _generic_3x3_contract()
+    for selector in contract.selectors:
+        if selector.id == "sel.reset":
+            selector.required = False
+
+    targets = {
+        item.target for item in acceptance_assertions.selector_preflight_assertions(contract)
+    }
+
+    assert "#reset" not in targets
+    assert "#counter" in targets
+
+
 def test_generic_engine_skips_grid_when_contract_has_no_selector():
     contract = _generic_3x3_contract()
     contract.invariants[0].selector_id = None

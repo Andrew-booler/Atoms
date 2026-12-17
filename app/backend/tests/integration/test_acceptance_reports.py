@@ -42,12 +42,19 @@ HTML_2048 = """<!DOCTYPE html><html><head><style>
 .board { position: relative; width: 400px; height: 400px; }
 .tile { position: absolute; width: 80px; height: 80px; }
 </style></head><body>
-<div class="board" id="board"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="tile" style="left:0;top:0">2</div><div class="tile" style="left:80px;top:0">2</div></div>
+<div id="best-score">0</div><div class="board" id="board"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="tile" style="left:0;top:0">2</div><div class="tile" style="left:80px;top:0">2</div></div>
 <p>分数 <span id="score">0</span></p>
 <button id="restart">重新开始</button>
 </body></html>"""
 
 HTML_2048_SCORE_100 = HTML_2048.replace('id="score">0<', 'id="score">100<')
+
+#: 契约声明 .tile，但产物没有渲染棋子：必须判定失败，不允许记 not_applicable。
+HTML_2048_NO_TILES = HTML_2048.replace(
+    '<div class="tile" style="left:0;top:0">2</div>'
+    '<div class="tile" style="left:80px;top:0">2</div>',
+    "",
+)
 
 #: 简单非 2048 页面：只有静态标题与一条记录，不含计分/棋盘/棋子等可推导语义。
 HTML_LEDGER = (
@@ -443,6 +450,39 @@ async def test_model_completion_invalid_output_falls_back_to_not_applicable(clie
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
     reports = await _reports(detail["versions"][0]["id"])
     assert [row.status for row in reports] == ["not_applicable"]
+
+
+async def test_missing_contract_selector_fails_with_409_and_keeps_draft(client, monkeypatch):
+    """契约声明的选择器缺失时必须直接失败，409 写明缺哪个选择器且不推进版本。"""
+    project_id = await _create_project(client)
+    monkeypatch.setenv("STUDIO_ACCEPTANCE_RETRY_LIMIT", "0")
+    _install(monkeypatch, ScriptedRunner(fail_ids={"selector_sel_tile"}))
+
+    response = await client.post(
+        f"{API}/projects/{project_id}/changes",
+        json={
+            "requirement": "做一个 2048 游戏",
+            "html": HTML_2048_NO_TILES,
+            "note": "做一个 2048 游戏",
+            "outline": OUTLINE_2048,
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    error = response.json()
+    assert error["code"] == "STUDIO_ACCEPTANCE_FAILED"
+    assert ".tile" in error["message"]
+    acceptance = error["details"]["acceptance"]
+    assert acceptance["status"] == "failed"
+    assert acceptance["missing_selectors"] == [".tile"]
+    assert "selector_sel_tile" in {item["id"] for item in acceptance["failed"]}
+
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    draft = detail["versions"][0]
+    assert draft["acceptance_status"] == "failed"
+    assert detail["project"]["current_version"] in (None, 0)
+    reports = await _reports(draft["id"])
+    assert [row.status for row in reports] == ["failed"]
 
 
 def _docker_ready() -> bool:

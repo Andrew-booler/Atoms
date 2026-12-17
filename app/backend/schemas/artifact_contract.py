@@ -95,6 +95,8 @@ class ContractSelector(BaseModel):
     component_id: str = Field(min_length=1, max_length=64)
     selector: str = Field(min_length=1, max_length=200)
     stability: Literal["stable", "best_effort"] = "stable"
+    #: 稳定选择器默认必须在产物中存在；可选组件显式设 false。
+    required: bool = True
     source: Source
 
 

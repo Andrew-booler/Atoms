@@ -263,7 +263,18 @@ async def _chat_turn(
         tools=tools,
         tool_choice="auto" if tools else None,
     )
+    prompt_chars = sum(len(str(getattr(message, "content", "") or "")) for message in messages)
     for attempt in range(AI_MAX_RETRIES + 1):
+        try:
+            ai_usage.ensure_budget(
+                stage=stage,
+                max_completion_tokens=max_completion_tokens,
+                prompt_chars=prompt_chars,
+            )
+        except ai_usage.BudgetExceededError as exc:
+            raise ProviderError(
+                error_codes.STUDIO_AI_BUDGET_EXCEEDED, details=exc.details
+            ) from exc
         response = await service.gentxt(request, timeout=request_timeout)
         # 阶段级 token 用量：模拟提供者没有 usage 时不会累加，最终为 None。
         ai_usage.record_usage(getattr(response, "usage", None))

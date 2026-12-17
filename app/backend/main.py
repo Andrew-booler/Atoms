@@ -104,7 +104,13 @@ async def lifespan(app: FastAPI):
 
     # 沙箱回收器：启动时清理残留容器，后台定期回收过期执行
     from core.environment import get_env_int
+    from services import ai_usage
     from services.execution import ExecutionService
+
+    # 单次真实验证可设置进程级 token 预算；未设置时不影响普通使用。
+    validation_budget = get_env_int("STUDIO_VALIDATION_TOKEN_BUDGET", default=0)
+    if validation_budget > 0:
+        ai_usage.start_process_budget(validation_budget)
 
     ExecutionService.cleanup_orphan_containers()
     cleanup_interval = get_env_int("SANDBOX_CLEANUP_INTERVAL", default=60)

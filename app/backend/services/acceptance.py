@@ -97,6 +97,8 @@ class GateOutcome:
     deleted_assertions: List[Dict[str, Any]] = field(default_factory=list)
     #: 因契约值变化而被取代的父断言；不执行，但必须写入审计，不能静默删除。
     superseded_assertions: List[Dict[str, Any]] = field(default_factory=list)
+    #: 产物缺失的契约必需选择器；用于 409 明确告知缺哪个选择器。
+    missing_selectors: List[str] = field(default_factory=list)
 
     @property
     def allow(self) -> bool:
@@ -336,6 +338,10 @@ async def evaluate(
         outline=outline,
         contract=contract,
     )
+    # 契约选择器是生成前置条件：缺失直接失败，不允许退化成 not_applicable。
+    preflight = acceptance_assertions.selector_preflight_assertions(contract)
+    derived = preflight + derived
+    preflight_ids = {item.id for item in preflight}
     parent_accepted = await load_parent_assertions(
         db, user_id=user_id, version_id=getattr(base_version, "id", None)
     )
@@ -513,6 +519,9 @@ async def evaluate(
                         parent_map = _as_map(parent_outcome.results)
                         child_map = _as_map(results)
                         for assertion in fresh:
+                            # 契约选择器是生成前置条件，与父版本无关，不参与差分判定。
+                            if assertion.id in preflight_ids:
+                                continue
                             child_result = child_map.get(assertion.id)
                             parent_result = parent_map.get(assertion.id)
                             if child_result is None:
@@ -572,6 +581,11 @@ async def evaluate(
         )
 
     failed = [item for item in results if not item.passed]
+    missing_selectors = [
+        item.selector
+        for item in failed
+        if item.assertion_id in preflight_ids and item.selector
+    ]
     if failed:
         status = STATUS_FAILED
     elif derived:
@@ -608,6 +622,7 @@ async def evaluate(
         attempts=attempt,
         deleted_assertions=deleted_assertions,
         superseded_assertions=superseded_payload,
+        missing_selectors=missing_selectors,
     )
 
 
@@ -627,13 +642,20 @@ def gate_error(outcome: GateOutcome) -> Optional[ConflictError]:
             "retried": outcome.retried,
             "deleted": outcome.deleted_assertions,
             "superseded": outcome.superseded_assertions,
+            "missing_selectors": outcome.missing_selectors,
         },
         "confirmable": outcome.status in (STATUS_UNVERIFIED, STATUS_NOT_APPLICABLE),
     }
     if outcome.status == STATUS_FAILED:
+        if outcome.missing_selectors:
+            message = "生成产物缺少契约声明的选择器：{}，新版本已保存为草稿。".format(
+                "、".join(outcome.missing_selectors)
+            )
+        else:
+            message = "本次改动未通过行为验收，新版本已保存为草稿。"
         return ConflictError(
             error_codes.STUDIO_ACCEPTANCE_FAILED,
-            message="本次改动未通过行为验收，新版本已保存为草稿。",
+            message=message,
             details=details,
         )
     if outcome.reason == REASON_ASSERTION_REMOVAL:
