@@ -67,7 +67,8 @@ class VersionSummary(BaseModel):
 class VersionDetail(VersionSummary):
     project_id: int
     plan_summary: Optional[str] = None
-    artifact_html: str
+    #: 2.0：正文以 Git 仓库为权威；快照缺失/损坏时为 None，前端显式处理空值。
+    artifact_html: Optional[str] = None
     # Phase 18 范围 7：版本详情只读字段；旧版本没有对应记录时显式为空。
     change_kind: Optional[str] = None
     generation_mode: Optional[str] = None

@@ -16,7 +16,7 @@ from core import error_codes
 from core.exceptions import NotFoundError
 from models.projects import Projects
 from models.studio_versions import Studio_versions
-from services import security_scan
+from services import security_scan, version_detail
 from services.tool_executor import ARTIFACT_READ, PROJECT_READ, ToolContext
 from services.tool_registry import TOOL_SOURCE_BUILTIN, ToolInput, ToolSpec, register_tool
 
@@ -101,7 +101,10 @@ async def artifact_digest(ctx: ToolContext, _payload: EmptyInput) -> dict:
     row = await _load_current_version(ctx, project)
     if row is None:
         return {"available": False}
-    html = row.artifact_html or ""
+    # 2.0：正文以 Git 仓库为权威，从该版本 tag 读回入口文件（数据库不存正文）。
+    html = version_detail.read_version_artifact(row)
+    if html is None:
+        return {"available": False}
     encoded = html.encode("utf-8")
     lowered = html.lower()
     return {
@@ -120,7 +123,10 @@ async def security_scan_artifact(ctx: ToolContext, _payload: EmptyInput) -> dict
     row = await _load_current_version(ctx, project)
     if row is None:
         return {"available": False}
-    html = row.artifact_html or ""
+    # 2.0：正文以 Git 仓库为权威，从该版本 tag 读回入口文件（数据库不存正文）。
+    html = version_detail.read_version_artifact(row)
+    if html is None:
+        return {"available": False}
     report = security_scan.scan_artifact(html, source=f"version:{row.version_no}")
     report.update(
         {

@@ -225,7 +225,8 @@ export interface FeatureSnapshot {
 export interface VersionDetail extends VersionSummary {
   project_id: number;
   plan_summary?: string | null;
-  artifact_html: string;
+  /** 2.0：正文以 Git 仓库为权威；快照缺失/损坏时为 null，前端需处理空值。 */
+  artifact_html?: string | null;
   change_kind?: GenerationMode | null;
   generation_mode?: 'full' | 'outline_patch' | 'section_patch' | 'fallback' | null;
   fallback_reason?: string | null;

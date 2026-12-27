@@ -372,7 +372,7 @@ export default function StudioPage() {
           setArtifactHtml(null); setPreviewUrl(null);
         }
         const detail = await studioApi.getVersion(version.id);
-        setArtifactHtml(detail.artifact_html); setPreviewUrl(null); setActiveVersion(detail.version_no);
+        setArtifactHtml(detail.artifact_html ?? null); setPreviewUrl(null); setActiveVersion(detail.version_no);
         applyDetail(await studioApi.getProject(projectId));
       } catch (failure) {
         if (restored) throw new Error(`已恢复到v${version.version_no}，但读取页面失败；重试仅重新读取。${describeError(failure)}`);
@@ -579,7 +579,7 @@ export default function StudioPage() {
           });
         }}
         onManualFix={detail => {
-          setArtifactHtml(detail.artifact_html);
+          setArtifactHtml(detail.artifact_html ?? null);
           setActiveVersion(detail.version_no);
           setPreviewUrl(null);
           setVersionsOpen(false);
@@ -599,7 +599,7 @@ export default function StudioPage() {
                 baseVersionId: detail.previous_version?.id,
                 revisionNote: detail.revision_note || undefined,
                 generationMode: 'manual_edit',
-                html: detail.artifact_html,
+                html: detail.artifact_html ?? undefined,
                 note: '删除回归断言后重新验收',
                 removeAssertionIds: assertionIds,
                 confirmAssertionRemoval: true,
