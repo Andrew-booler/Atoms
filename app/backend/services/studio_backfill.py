@@ -15,7 +15,7 @@ from models.studio_versions import Studio_versions
 
 def infer_change_kind(version: Any) -> str:
     """按可观察字段确定性归类：首版 initial，有修改意见 revision，其余 feature。"""
-    if version.version_no == 1:
+    if version.internal_version_no == 1:
         return "initial"
     if (version.revision_note or "").strip():
         return "revision"
@@ -60,7 +60,7 @@ class StudioBackfillService:
                     Studio_versions.user_id == user_id,
                     Studio_versions.project_id == project_id,
                 )
-                .order_by(Studio_versions.version_no.asc())
+                .order_by(Studio_versions.internal_version_no.asc())
             )
         ).scalars().all()
         missing = [version for version in versions if version.iteration_id is None]

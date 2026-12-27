@@ -165,6 +165,8 @@ class AcceptanceReportOut(BaseModel):
     version_id: Optional[int] = None
     iteration_id: Optional[int] = None
     status: str
+    #: 报告执行时的产物内容指纹；与版本行 content_sha256 对不上即视为不匹配。
+    content_sha256: Optional[str] = None
     #: 1 为首轮验收，2 为回注失败证据后的自动重试。
     attempt: int = 1
     retry_of_report_id: Optional[int] = None
@@ -231,6 +233,8 @@ class AcceptanceDecisionOut(BaseModel):
     id: int
     action: str
     version_id: int
-    version_no: int
-    project_current_version: Optional[int] = None
+    #: 对外只给版本 tag；未存为版本时为 None（草稿），不回传内部行号。
+    version_tag: Optional[str] = None
+    #: 当前指针指向版本的 tag；指向草稿时为空。
+    project_current_version_tag: Optional[str] = None
     created_at: Optional[datetime] = None

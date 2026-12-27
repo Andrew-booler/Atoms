@@ -33,7 +33,10 @@ class ProjectSummary(BaseModel):
     name: str
     description: Optional[str] = None
     status: Optional[str] = None
+    #: 当前指针指向的版本行号（仅内部排序用，不作为用户可见版本号）。
     current_version: Optional[int] = None
+    #: 当前指针指向版本的 tag（v1、v5）；指向未存为版本的草稿时为空。
+    current_version_tag: Optional[str] = None
     preview_ready: Optional[bool] = None
     version_count: int = 0
     updated_at: Optional[datetime] = None
@@ -57,15 +60,16 @@ class MessageCreate(BaseModel):
 
 class VersionSummary(BaseModel):
     id: int
-    version_no: int
-    #: 2.0 版本号：按“存为版本”的确认顺序递增；草稿为空。
-    confirmed_no: Optional[int] = None
+    #: 内部草稿行号（动作序），只用于排序；用户可见版本标识只认 tag。
+    internal_version_no: Optional[int] = None
     label: Optional[str] = None
     created_at: Optional[datetime] = None
     #: Phase 19：最近一次行为验收结论；为空表示验收未启用或尚未验收。
     acceptance_status: Optional[str] = None
     #: 2.0 版本层：只有显式“存为版本”才有的不可变 tag；未存为版本时为空（仍是草稿）。
     tag: Optional[str] = None
+    #: 变更类型（initial/revision/feature/manual_edit）；旧版本可能为空。
+    change_kind: Optional[str] = None
     #: 该版本提交是否为当前指针的祖先（即是否在当前主线上）；旁支为 False。
     on_mainline: bool = False
 
@@ -83,6 +87,13 @@ class DraftCommitOut(BaseModel):
 class DraftListResponse(BaseModel):
     project_id: int
     drafts: List[DraftCommitOut] = []
+
+
+class VersionListResponse(BaseModel):
+    """版本卡列表：只含已显式“存为版本”的 tag；草稿仍走 /drafts。"""
+
+    project_id: int
+    versions: List[VersionSummary] = []
 
 
 class WorkspaceReconcileOut(BaseModel):
@@ -104,7 +115,6 @@ class VersionDetail(VersionSummary):
     #: 2.0：正文以 Git 仓库为权威；快照缺失/损坏时为 None，前端显式处理空值。
     artifact_html: Optional[str] = None
     # Phase 18 范围 7：版本详情只读字段；旧版本没有对应记录时显式为空。
-    change_kind: Optional[str] = None
     generation_mode: Optional[str] = None
     fallback_reason: Optional[str] = None
     requirement: Optional[str] = None

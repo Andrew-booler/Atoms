@@ -16,6 +16,8 @@ MAX_FEATURES = 12
 #: 否则模型整页重写时，同名区块/同义交互会被误判成「移除」。
 MAX_SECTION_FEATURES = 8
 MAX_INTERACTION_FEATURES = 8
+#: 契约 features 是版本级功能清单的来源之一，单独设上限，避免挤掉结构契约。
+MAX_CONTRACT_FEATURES = 8
 
 _REMOVAL_WORDS = (
     "删除",
@@ -106,11 +108,35 @@ def _collect(
         features.append({"key": dedupe_key, "label": entry["label"], "source": source})
 
 
-def build_snapshot(outline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """把 Outline 收敛为版本级功能快照。
+def _contract_feature_entries(contract: Any) -> List[Dict[str, str]]:
+    """把契约 features 归一成快照条目；只读 statement/id，不推导其它字段。"""
+    if contract is None:
+        return []
+    raw_entries = contract.get("features") if isinstance(contract, dict) else getattr(
+        contract, "features", None
+    )
+    entries: List[Dict[str, str]] = []
+    for index, item in enumerate(raw_entries or [], start=1):
+        if isinstance(item, dict):
+            label = str(item.get("statement") or item.get("label") or "").strip()
+            key = str(item.get("id") or "").strip()
+        else:
+            label = str(getattr(item, "statement", "") or "").strip()
+            key = str(getattr(item, "id", "") or "").strip()
+        if not label:
+            continue
+        entries.append({"key": f"contract:{key or index}", "label": label})
+    return entries
 
-    显式 ``outline.features`` 优先；同时补入分节与交互作为确定性契约补充，
-    这样区块被删除时即使模型没有更新 features 也能被发现。
+
+def build_snapshot(
+    outline: Optional[Dict[str, Any]], contract: Optional[Any] = None
+) -> Dict[str, Any]:
+    """把 Outline 与契约收敛为版本级功能快照。
+
+    显式 ``outline.features`` 优先；同时补入分节、交互与契约 features，作为确定性
+    契约补充。快照是版本与快照一一对应的落库内容（``feature_snapshot``），读取方
+    只认这份清单，不临时推导。
     """
     source = "outline.features"
     features: List[Dict[str, str]] = []
@@ -146,6 +172,21 @@ def build_snapshot(outline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             max_added=MAX_INTERACTION_FEATURES,
         )
 
+    _collect(
+        _contract_feature_entries(contract),
+        source="contract",
+        features=features,
+        seen_keys=seen_keys,
+        seen_labels=seen_labels,
+        limit=(
+            MAX_FEATURES
+            + MAX_SECTION_FEATURES
+            + MAX_INTERACTION_FEATURES
+            + MAX_CONTRACT_FEATURES
+        ),
+        max_added=MAX_CONTRACT_FEATURES,
+    )
+
     snapshot: Dict[str, Any] = {
         "version": SNAPSHOT_VERSION,
         "source": source,
@@ -153,6 +194,13 @@ def build_snapshot(outline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
     if isinstance(outline, dict):
         snapshot["title"] = str(outline.get("title") or "")
+    contract_id = (
+        contract.get("contract_id")
+        if isinstance(contract, dict)
+        else getattr(contract, "contract_id", None)
+    )
+    if contract_id:
+        snapshot["contract_id"] = str(contract_id)
     return snapshot
 
 
@@ -163,7 +211,10 @@ def snapshot_from_version(version: Any) -> Optional[Dict[str, Any]]:
         return raw
     outline = loads_json(getattr(version, "outline_json", None))
     if isinstance(outline, dict):
-        return build_snapshot(outline)
+        contract_payload = outline.get("contract")
+        return build_snapshot(
+            outline, contract_payload if isinstance(contract_payload, dict) else None
+        )
     return None
 
 

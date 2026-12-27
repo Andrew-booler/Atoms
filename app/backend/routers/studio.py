@@ -92,6 +92,7 @@ from schemas.studio import (
     ToolsResponse,
     VersionBackfillResponse,
     VersionDetail,
+    VersionListResponse,
     VersionSummary,
     WorkspaceReconcileOut,
 )
@@ -238,6 +239,12 @@ def _write_version_html(version: Studio_versions, html: str) -> None:
     version.snapshot_reused = reused
 
 
+def _public_version_ref(version: Optional[Studio_versions]) -> str:
+    """用户可见的版本标识：只给 tag；没有 tag 的草稿统一显示为“草稿”。"""
+    tag = getattr(version, "tag", None)
+    return tag or "草稿"
+
+
 def _config_id(profile: Optional[str]) -> Optional[int]:
     """前端把用户自选配置的 id 作为 profile 传入；非法值按未指定处理。"""
     if not profile:
@@ -349,7 +356,7 @@ async def _load_previous_version(
                 )
             )
         ).scalar_one_or_none()
-        if parent is not None and parent.version_no < version.version_no:
+        if parent is not None and parent.internal_version_no < version.internal_version_no:
             return parent
     return (
         await db.execute(
@@ -357,12 +364,25 @@ async def _load_previous_version(
             .where(
                 Studio_versions.user_id == user_id,
                 Studio_versions.project_id == version.project_id,
-                Studio_versions.version_no < version.version_no,
+                Studio_versions.internal_version_no < version.internal_version_no,
             )
-            .order_by(Studio_versions.version_no.desc())
+            .order_by(Studio_versions.internal_version_no.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+async def _current_version_tag(db: AsyncSession, project: Projects) -> Optional[str]:
+    """当前指针指向版本的 tag；指向未存为版本的草稿时为空。"""
+    if not project.current_version:
+        return None
+    return await db.scalar(
+        select(Studio_versions.tag).where(
+            Studio_versions.project_id == project.id,
+            Studio_versions.user_id == project.user_id,
+            Studio_versions.internal_version_no == project.current_version,
+        )
+    )
 
 
 async def _summary(db: AsyncSession, project: Projects) -> ProjectSummary:
@@ -378,6 +398,7 @@ async def _summary(db: AsyncSession, project: Projects) -> ProjectSummary:
         description=project.description,
         status=project.status,
         current_version=project.current_version,
+        current_version_tag=await _current_version_tag(db, project),
         preview_ready=bool(project.preview_ready),
         version_count=int(count or 0),
         updated_at=project.updated_at,
@@ -720,12 +741,16 @@ async def _check_feature_contract(
     revision_note: Optional[str],
     outline: Optional[Dict[str, Any]],
     base_version: Optional[Studio_versions],
+    contract: Optional[Any] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """生成版本功能快照并对比父契约；疑似静默移除时才调用小模型确认。"""
+    """生成版本功能快照并对比父契约；疑似静默移除时才调用小模型确认。
+
+    快照清单同时收 Outline 与契约 features；契约是版本元数据，不参与正文生成。
+    """
     if not isinstance(outline, dict):
         snapshot = feature_contract.snapshot_from_version(base_version) if base_version else None
         return snapshot, None
-    current = feature_contract.build_snapshot(outline)
+    current = feature_contract.build_snapshot(outline, contract)
     parent = feature_contract.snapshot_from_version(base_version) if base_version else None
     if parent is None:
         return current, None
@@ -1113,9 +1138,9 @@ async def _emit_delivery(
     html: str,
     preview_url: Optional[str],
     preview_details: Dict[str, Any],
-    version_no: Optional[int],
+    version_tag: Optional[str],
 ) -> None:
-    """构建交付事件：写入 index.html → 沙箱摘要 → 完成。"""
+    """构建交付事件：写入 index.html → 沙箱摘要 → 完成（版本标识只给 tag）。"""
     if ctx is None:
         return
     size = len(html.encode("utf-8"))
@@ -1144,7 +1169,7 @@ async def _emit_delivery(
         ctx,
         build_log.DONE,
         message="构建完成",
-        data={"version_no": version_no, "preview_url": preview_url},
+        data={"tag": version_tag, "preview_url": preview_url},
     )
 
 
@@ -1316,7 +1341,7 @@ def _artifact_task_payload(kwargs: Dict[str, Any]) -> Dict[str, Any]:
 def _artifact_task_summary(_kwargs: Dict[str, Any], result: Any) -> Dict[str, Any]:
     return {
         "version_id": result.version.id,
-        "version_no": result.version.version_no,
+        "tag": result.version.tag,
         "preview_url": result.preview_url,
     }
 
@@ -1416,7 +1441,7 @@ async def get_project(
                 Studio_versions.project_id == project_id,
                 Studio_versions.user_id == current_user.id,
             )
-            .order_by(Studio_versions.version_no.desc())
+            .order_by(Studio_versions.internal_version_no.desc())
         )
     ).scalars().all()
 
@@ -1427,7 +1452,7 @@ async def get_project(
     current_artifact: Optional[str] = None
     if versions and project.current_version:
         for row in versions:
-            if row.version_no == project.current_version:
+            if row.internal_version_no == project.current_version:
                 current_artifact = version_detail.read_version_artifact(row)
                 break
 
@@ -1437,12 +1462,12 @@ async def get_project(
         versions=[
             VersionSummary(
                 id=row.id,
-                version_no=row.version_no,
-                confirmed_no=row.confirmed_no,
+                internal_version_no=row.internal_version_no,
                 label=row.label,
                 created_at=row.created_at,
                 acceptance_status=row.acceptance_status,
                 tag=row.tag,
+                change_kind=row.change_kind,
                 on_mainline=_on_mainline(snapshot, row, current_sha),
             )
             for row in versions
@@ -3054,7 +3079,7 @@ async def artifact(
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
-    version_no: Optional[int] = None
+    version_tag: Optional[str] = None
     response: Optional[BuildResponse] = None
     replay_response: Optional[BuildResponse] = None
     feature_snapshot: Optional[Dict[str, Any]] = None
@@ -3122,6 +3147,7 @@ async def artifact(
                     revision_note=data.revision_note,
                     outline=data.outline.model_dump(),
                     base_version=base_version,
+                    contract=desired_contract,
                 )
 
         if pending_confirmation is not None or feature_contract.requires_confirmation(
@@ -3201,11 +3227,18 @@ async def artifact(
             preview_url, preview_details = await _try_run_preview(
                 db, _version_html(saved) or "", saved.id, current_user.id
             )
-            version_no = saved.version_no
+            version_tag = saved.tag
             await orchestrator.attach_version(saved.id)
             replay_response = BuildResponse(
                 project=await _summary(db, project),
-                version=VersionSummary(id=saved.id, version_no=saved.version_no, label=saved.label, created_at=saved.created_at),
+                version=VersionSummary(
+                    id=saved.id,
+                    internal_version_no=saved.internal_version_no,
+                    label=saved.label,
+                    created_at=saved.created_at,
+                    tag=saved.tag,
+                    change_kind=saved.change_kind,
+                ),
                 message=_message_out(saved_message),
                 outline_title=data.outline.title,
                 artifact_html=_version_html(saved) or "",
@@ -3214,16 +3247,16 @@ async def artifact(
             )
         else:
             latest = await db.scalar(
-                select(func.max(Studio_versions.version_no)).where(
+                select(func.max(Studio_versions.internal_version_no)).where(
                     Studio_versions.project_id == project_id,
                     Studio_versions.user_id == current_user.id,
                 )
             )
             next_no = int(latest or 0) + 1
             title = data.outline.title or "原型"
-            label = f"v{next_no} · {title}"
+            label = title
             if base_version:
-                label += f"（迭代自 v{base_version.version_no}）"
+                label += f"（迭代自 {_public_version_ref(base_version)}）"
             plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
             iterations = StudioIterationsService(db)
             iteration_fields = {
@@ -3276,7 +3309,7 @@ async def artifact(
             version = Studio_versions(
                 user_id=current_user.id,
                 project_id=project_id,
-                version_no=next_no,
+                internal_version_no=next_no,
                 label=label,
                 plan_summary=plan_summary,
                 **version_fields(iteration),
@@ -3306,11 +3339,11 @@ async def artifact(
                 user_id=current_user.id,
                 role="assistant",
                 kind="build",
-                content=f"已生成「{title}」的可运行版本 v{next_no}。"
+                content=f"已生成「{title}」的可运行内容（草稿，存为版本后才有版本标识）。"
                 + feature_contract.warning_text(feature_coverage),
                 meta={
                     "version_id": version.id,
-                    "version_no": next_no,
+                    "tag": version.tag,
                     "title": title,
                     "sections": [section.get("name") for section in data.outline.sections],
                     "interactions": data.outline.interactions,
@@ -3467,15 +3500,17 @@ async def artifact(
                 preview_url, preview_details = await _try_run_preview(
                     db, artifact_html, version.id, current_user.id
                 )
-            version_no = version.version_no
+            version_tag = version.tag
             response = BuildResponse(
                 project=await _summary(db, project),
                 version=VersionSummary(
                     id=version.id,
-                    version_no=version.version_no,
+                    internal_version_no=version.internal_version_no,
                     label=version.label,
                     created_at=version.created_at,
                     acceptance_status=version.acceptance_status,
+                    tag=version.tag,
+                    change_kind=version.change_kind,
                 ),
                 message=_message_out(message),
                 outline_title=title,
@@ -3492,7 +3527,7 @@ async def artifact(
         html=final.artifact_html,
         preview_url=preview_url,
         preview_details=preview_details,
-        version_no=version_no,
+        version_tag=version_tag,
     )
     return final
 
@@ -3514,7 +3549,7 @@ async def edit_artifact(
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
-    version_no: Optional[int] = None
+    version_tag: Optional[str] = None
     response: Optional[BuildResponse] = None
 
     async with _BuildStage(
@@ -3533,7 +3568,7 @@ async def edit_artifact(
             base_version = (await db.execute(select(Studio_versions).where(
                 Studio_versions.project_id == project_id,
                 Studio_versions.user_id == current_user.id,
-                Studio_versions.version_no == project.current_version,
+                Studio_versions.internal_version_no == project.current_version,
             ))).scalar_one_or_none()
 
         desired_contract = artifact_contract.contract_from_version(base_version)
@@ -3544,7 +3579,7 @@ async def edit_artifact(
             current_title = tail or current_title
 
         latest_no = await db.scalar(
-            select(func.max(Studio_versions.version_no)).where(
+            select(func.max(Studio_versions.internal_version_no)).where(
                 Studio_versions.project_id == project_id,
                 Studio_versions.user_id == current_user.id,
             )
@@ -3552,11 +3587,17 @@ async def edit_artifact(
         next_no = int(latest_no or 0) + 1
 
         note = data.note.strip()
-        label = f"v{next_no} · {current_title}"
+        label = current_title
         if note:
             label += f" · {note}"
 
         change_kind = "manual_edit"
+        manual_outline = loads_json(base_version.outline_json) if base_version else None
+        manual_snapshot = (
+            feature_contract.build_snapshot(manual_outline, desired_contract)
+            if isinstance(manual_outline, dict)
+            else None
+        )
         iterations = StudioIterationsService(db)
         iteration = await iterations.create_iteration(
             user_id=current_user.id,
@@ -3566,19 +3607,26 @@ async def edit_artifact(
             requirement=note or "手动编辑源码",
             revision_note=note or None,
             plan={"summary": base_version.plan_summary if base_version else "", "steps": []},
-            outline=loads_json(base_version.outline_json) if base_version else None,
+            outline=manual_outline,
             parent_version_id=base_version.id if base_version else None,
             summary=label,
+            feature_snapshot=(
+                {"snapshot": manual_snapshot, "coverage": None}
+                if manual_snapshot is not None
+                else None
+            ),
         )
 
         version = Studio_versions(
             user_id=current_user.id,
             project_id=project_id,
-            version_no=next_no,
+            internal_version_no=next_no,
             label=label,
             plan_summary=base_version.plan_summary if base_version else "",
             **version_fields(iteration),
         )
+        # 版本行存原始快照清单；Iteration 存 {"snapshot","coverage"} 包装。
+        version.feature_snapshot = dumps_json(manual_snapshot)
         # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
         snapshot_fields = _commit_artifact_to_git(
             current_user.id, project_id, html
@@ -3601,7 +3649,7 @@ async def edit_artifact(
             content=f"已手动编辑产物并保存为 {label}。",
             meta={
                 "version_id": version.id,
-                "version_no": next_no,
+                "tag": version.tag,
                 "title": current_title,
                 "model": "manual-edit",
                 "iteration_id": iteration.id,
@@ -3641,15 +3689,17 @@ async def edit_artifact(
             preview_url, preview_details = await _try_run_preview(
                 db, html, version.id, current_user.id
             )
-        version_no = version.version_no
+        version_tag = version.tag
         response = BuildResponse(
             project=await _summary(db, project),
             version=VersionSummary(
                 id=version.id,
-                version_no=version.version_no,
+                internal_version_no=version.internal_version_no,
                 label=version.label,
                 created_at=version.created_at,
                 acceptance_status=version.acceptance_status,
+                tag=version.tag,
+                change_kind=version.change_kind,
             ),
             message=_message_out(message),
             outline_title=current_title,
@@ -3664,7 +3714,7 @@ async def edit_artifact(
         html=response.artifact_html,
         preview_url=preview_url,
         preview_details=preview_details,
-        version_no=version_no,
+        version_tag=version_tag,
     )
     return response
 
@@ -3700,7 +3750,7 @@ async def change(
                     select(Studio_versions).where(
                         Studio_versions.project_id == project_id,
                         Studio_versions.user_id == current_user.id,
-                        Studio_versions.version_no == project.current_version,
+                        Studio_versions.internal_version_no == project.current_version,
                     )
                 )
             ).scalar_one_or_none()
@@ -3813,7 +3863,7 @@ async def change(
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
-    version_no: Optional[int] = None
+    version_tag: Optional[str] = None
     response: Optional[BuildResponse] = None
     context_manifest: Optional[Dict[str, Any]] = None
     fallback_reason: Optional[str] = None
@@ -3897,6 +3947,7 @@ async def change(
                         revision_note=data.revision_note,
                         outline=data.outline.model_dump(),
                         base_version=base_version,
+                        contract=desired_contract,
                     )
 
             # 未解释的旧功能移除必须由用户确认后才能发布，不能只追加警告。
@@ -3955,7 +4006,7 @@ async def change(
         await _emit_review(ctx, orchestrator, artifact_html, source="change")
         project = await _load_project(db, project_id, current_user.id)
         latest_no = await db.scalar(
-            select(func.max(Studio_versions.version_no)).where(
+            select(func.max(Studio_versions.internal_version_no)).where(
                 Studio_versions.project_id == project_id,
                 Studio_versions.user_id == current_user.id,
             )
@@ -3969,7 +4020,7 @@ async def change(
                 tail = tail.split("（")[0].strip()
                 current_title = tail or current_title
             note = data.note.strip()
-            label = f"v{next_no} · {current_title}"
+            label = current_title
             if note:
                 label += f" · {note}"
             requirement = note or "手动编辑源码"
@@ -3984,9 +4035,9 @@ async def change(
         else:
             assert data.outline is not None
             current_title = data.outline.title or "原型"
-            label = f"v{next_no} · {current_title}"
+            label = current_title
             if base_version:
-                label += f"（迭代自 v{base_version.version_no}）"
+                label += f"（迭代自 {_public_version_ref(base_version)}）"
             requirement = data.requirement
             revision_note = data.revision_note
             plan_summary = data.plan_summary or (base_version.plan_summary if base_version else "")
@@ -3995,6 +4046,11 @@ async def change(
         if outline_payload is not None:
             outline_payload = dict(outline_payload)
             outline_payload["contract"] = desired_contract.to_payload()
+        if is_manual and feature_snapshot is None and isinstance(outline_payload, dict):
+            # 手动编辑不跑生成链路，但快照仍要落库：从父 Outline 与契约确定性产出。
+            feature_snapshot = feature_contract.build_snapshot(
+                outline_payload, desired_contract
+            )
 
         iterations = StudioIterationsService(db)
         iteration_fields: Dict[str, Any] = {
@@ -4043,7 +4099,7 @@ async def change(
         version = Studio_versions(
             user_id=current_user.id,
             project_id=project_id,
-            version_no=next_no,
+            internal_version_no=next_no,
             label=label,
             plan_summary=plan_summary,
             **version_fields(iteration),
@@ -4079,12 +4135,12 @@ async def change(
             content=(
                 f"已手动编辑产物并保存为 {label}。"
                 if is_manual
-                else f"已生成「{current_title}」的可运行版本 v{next_no}。"
+                else f"已生成「{current_title}」的可运行内容（草稿，存为版本后才有版本标识）。"
                 + feature_contract.warning_text(feature_coverage)
             ),
             meta={
                 "version_id": version.id,
-                "version_no": next_no,
+                "tag": version.tag,
                 "title": current_title,
                 "model": model,
                 "base_version_id": base_version_id,
@@ -4271,15 +4327,17 @@ async def change(
             preview_url, preview_details = await _try_run_preview(
                 db, artifact_html, version.id, current_user.id
             )
-        version_no = version.version_no
+        version_tag = version.tag
         response = BuildResponse(
             project=await _summary(db, project),
             version=VersionSummary(
                 id=version.id,
-                version_no=version.version_no,
+                internal_version_no=version.internal_version_no,
                 label=version.label,
                 created_at=version.created_at,
                 acceptance_status=version.acceptance_status,
+                tag=version.tag,
+                change_kind=version.change_kind,
             ),
             message=_message_out(message),
             outline_title=current_title,
@@ -4296,7 +4354,7 @@ async def change(
         html=response.artifact_html,
         preview_url=preview_url,
         preview_details=preview_details,
-        version_no=version_no,
+        version_tag=version_tag,
     )
     return response
 
@@ -4486,17 +4544,17 @@ async def save_version(
     version.commit_sha = saved["commit_sha"]
     version.snapshot_state = "ready"
     project = await _load_project(db, version.project_id, current_user.id)
-    project.current_version = version.version_no
+    project.current_version = version.internal_version_no
     project.preview_ready = True
     await _commit(db)
     return VersionSummary(
         id=version.id,
-        version_no=version.version_no,
-        confirmed_no=version.confirmed_no,
+        internal_version_no=version.internal_version_no,
         label=version.label,
         created_at=version.created_at,
         acceptance_status=version.acceptance_status,
         tag=version.tag,
+        change_kind=version.change_kind,
         on_mainline=True,
     )
 
@@ -4522,6 +4580,50 @@ async def list_project_drafts(
                 on_mainline=snapshot.is_ancestor(item["sha"], current_sha),
             )
             for item in snapshot.list_commits(limit=limit)
+        ],
+    )
+
+
+@router.get(
+    "/projects/{project_id}/versions",
+    response_model=VersionListResponse,
+)
+async def list_project_versions(
+    project_id: int,
+    limit: int = Query(default=100, ge=1, le=200),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> VersionListResponse:
+    """版本卡列表：只列已显式“存为版本”的 tag（新→旧），草稿仍走 /drafts。"""
+    await _load_project(db, project_id, current_user.id)
+    rows = (
+        await db.execute(
+            select(Studio_versions)
+            .where(
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+                Studio_versions.tag.is_not(None),
+            )
+            .order_by(Studio_versions.internal_version_no.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    snapshot = _snapshot_for(current_user.id, project_id)
+    current_sha = snapshot.current_ref_sha()
+    return VersionListResponse(
+        project_id=project_id,
+        versions=[
+            VersionSummary(
+                id=row.id,
+                internal_version_no=row.internal_version_no,
+                label=row.label,
+                created_at=row.created_at,
+                acceptance_status=row.acceptance_status,
+                tag=row.tag,
+                change_kind=row.change_kind,
+                on_mainline=_on_mainline(snapshot, row, current_sha),
+            )
+            for row in rows
         ],
     )
 
@@ -4665,6 +4767,16 @@ async def decide_acceptance_failure(
         )
         if owned is None:
             raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+        latest = owned
+    # N1：报告必须绑定当前版本的内容指纹；对不上说明报告看的是别的产物，拒绝推进。
+    if latest is not None and (latest.content_sha256 or None) != (version.content_sha256 or None):
+        raise ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_REPORT_MISMATCH,
+            details={
+                "report_id": latest.id,
+                "acceptance_status": version.acceptance_status,
+            },
+        )
 
     if data.action == "risk_publish":
         if not data.confirm:
@@ -4672,7 +4784,7 @@ async def decide_acceptance_failure(
                 error_codes.INTERNAL_VALIDATION_FAILED,
                 details={"reason": "risk_publish_requires_confirmation"},
             )
-        project.current_version = version.version_no
+        project.current_version = version.internal_version_no
         project.preview_ready = True
 
     decision = AcceptanceDecision(
@@ -4690,8 +4802,8 @@ async def decide_acceptance_failure(
         id=decision.id,
         action=decision.action,
         version_id=version.id,
-        version_no=version.version_no,
-        project_current_version=project.current_version,
+        version_tag=version.tag,
+        project_current_version_tag=await _current_version_tag(db, project),
         created_at=decision.created_at,
     )
 
@@ -4703,6 +4815,7 @@ def _acceptance_report_out(row: AcceptanceReport) -> AcceptanceReportOut:
         version_id=row.version_id,
         iteration_id=row.iteration_id,
         status=row.status,
+        content_sha256=row.content_sha256,
         attempt=row.attempt,
         retry_of_report_id=row.retry_of_report_id,
         assertions=_json_list(row.assertions_json),
@@ -4797,7 +4910,10 @@ async def restore_version(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectSummary:
-    """恢复历史版本：把目标内容作为一次新草稿提交，并记录恢复前指针（可撤销）。"""
+    """恢复历史版本：草稿分支切到目标提交并移动指针，记录恢复前指针（可撤销）。
+
+    不新增版本卡、不改写任何 tag；被切走的提交挂在保留 ref 下成为旁支。
+    """
     project = await _load_project(db, project_id, current_user.id)
     result = await db.execute(
         select(Studio_versions).where(
@@ -4810,7 +4926,7 @@ async def restore_version(
     if version is None:
         raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
 
-    if project.current_version == version.version_no:
+    if project.current_version == version.internal_version_no:
         return await _summary(db, project)
 
     target_ref = version.commit_sha or version.tag
@@ -4820,8 +4936,19 @@ async def restore_version(
     snapshot = _snapshot_for(current_user.id, project_id)
     snapshot.init_repo()
     previous_sha = snapshot.current_ref_sha()
+    # 恢复前的指针指向哪个版本：用于审计与“再恢复回去”，对外只写 tag。
+    from_version = await db.scalar(
+        select(Studio_versions)
+        .where(
+            Studio_versions.project_id == project_id,
+            Studio_versions.user_id == current_user.id,
+            Studio_versions.internal_version_no == project.current_version,
+        )
+        .order_by(Studio_versions.id.desc())
+        .limit(1)
+    )
     restored_sha = snapshot.restore_to(target_ref)
-    # 只报告历史读取不到的情况；恢复本身已作为新草稿提交，旧提交仍在历史里。
+    # 只报告历史读取不到的情况；恢复本身是切提交，旧提交仍在历史与旁支 ref 里。
     workspace_reconcile.record_repair(
         db,
         user_id=current_user.id,
@@ -4830,16 +4957,18 @@ async def restore_version(
         version_id=version.id,
         details=json.dumps(
             {
-                "from_version_no": project.current_version,
+                "from_version_id": from_version.id if from_version is not None else None,
+                "from_version_tag": getattr(from_version, "tag", None),
                 "from_commit_sha": previous_sha,
-                "to_version_no": version.version_no,
+                "to_version_id": version.id,
+                "to_version_tag": version.tag,
                 "to_commit_sha": target_ref,
                 "restored_commit_sha": restored_sha,
             },
             ensure_ascii=False,
         ),
     )
-    project.current_version = version.version_no
+    project.current_version = version.internal_version_no
     project.preview_ready = True
     await _append_message(
         db,
@@ -4847,8 +4976,8 @@ async def restore_version(
         user_id=current_user.id,
         role="system",
         kind="note",
-        content=f"已回滚到 v{version.version_no}。",
-        meta={"version_id": version.id, "version_no": version.version_no},
+        content=f"已回滚到 {version.tag or '草稿'}。",
+        meta={"version_id": version.id, "tag": version.tag},
     )
     await _commit(db)
     return await _summary(db, project)
@@ -5164,6 +5293,9 @@ async def _resume_artifact(
     generation_mode = generated["generation_mode"]
     fallback_reason = generated["fallback_reason"]
     context_manifest = generated["context_manifest"]
+    # 恢复生成同样落库功能快照：从 Outline 与契约产出，不依赖事后推导。
+    resume_contract = artifact_contract.contract_from_outline(outline)
+    feature_snapshot = feature_contract.build_snapshot(outline, resume_contract)
     try:
         artifact_html = validate_artifact_html(artifact_html)
     except ValueError as exc:
@@ -5176,23 +5308,24 @@ async def _resume_artifact(
     await _emit_review(None, orchestrator, artifact_html, source="resume")
 
     latest_no = await db.scalar(
-        select(func.max(Studio_versions.version_no)).where(
+        select(func.max(Studio_versions.internal_version_no)).where(
             Studio_versions.project_id == project.id,
             Studio_versions.user_id == user.id,
         )
     )
     next_no = int(latest_no or 0) + 1
     title = str(outline.get("title") or "原型")
-    label = f"v{next_no} · {title}"
+    label = title
     version = Studio_versions(
         user_id=user.id,
         project_id=project.id,
-        version_no=next_no,
+        internal_version_no=next_no,
         label=label,
         plan_summary=str(plan.get("summary") or iteration.summary or ""),
         iteration_id=iteration.id,
         parent_version_id=iteration.parent_version_id,
         outline_json=dumps_json(outline),
+        feature_snapshot=dumps_json(feature_snapshot),
         change_kind=iteration.change_kind,
         generation_mode=generation_mode,
     )
@@ -5212,6 +5345,7 @@ async def _resume_artifact(
         user_id=user.id,
         project_id=project.id,
         summary=label,
+        feature_snapshot={"snapshot": feature_snapshot, "coverage": None},
         context_manifest=_mark_generation(
             context_manifest,
             generation_mode,

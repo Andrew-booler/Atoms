@@ -69,7 +69,7 @@ def build_feature_diff(
     return (
         {
             "previous_version_id": previous.id,
-            "previous_version_no": previous.version_no,
+            "previous_version_tag": getattr(previous, "tag", None),
             "added": diff["added"],
             "removed": diff["removed"],
             "kept_count": len(diff["kept"]),
@@ -101,9 +101,7 @@ def build_version_detail(
     return {
         "id": version.id,
         "project_id": version.project_id,
-        "version_no": version.version_no,
-        #: 2.0 版本号（确认序）；草稿为空。
-        "confirmed_no": getattr(version, "confirmed_no", None),
+        "internal_version_no": version.internal_version_no,
         "label": version.label,
         "created_at": version.created_at,
         #: 版本层 tag：只有显式“存为版本”才有；为空表示这条记录仍是草稿。
@@ -131,9 +129,10 @@ def build_version_detail(
         "previous_version": (
             {
                 "id": previous.id,
-                "version_no": previous.version_no,
-                "confirmed_no": getattr(previous, "confirmed_no", None),
+                "internal_version_no": previous.internal_version_no,
+                "tag": getattr(previous, "tag", None),
                 "label": previous.label,
+                "change_kind": getattr(previous, "change_kind", None),
                 "created_at": previous.created_at,
             }
             if previous is not None

@@ -22,6 +22,8 @@ class AcceptanceReport(Base):
     project_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
     iteration_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
     version_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
+    #: 执行验收时产物入口文件的 sha256；与版本行 content_sha256 对不上即不匹配。
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     #: passed / failed / unverified / not_applicable
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     assertions_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")

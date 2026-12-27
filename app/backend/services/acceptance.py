@@ -126,10 +126,16 @@ def _loads_assertions(raw: Optional[str]) -> List[AcceptanceAssertion]:
 
 
 async def load_parent_assertions(
-    db: AsyncSession, *, user_id: str, version_id: Optional[int]
+    db: AsyncSession, *, user_id: str, parent_version: Any
 ) -> List[AcceptanceAssertion]:
-    """读取父版本最近一次 passed 报告的断言，作为回归集来源。"""
-    if version_id is None:
+    """读取父版本最近一次 passed 报告的断言，作为回归集来源。
+
+    N1：报告必须绑定父版本当前内容的 ``content_sha256`` 才可复用；指纹缺失或
+    不一致说明报告对不上内容，返回空集（不重用旧断言，也不据此判通过）。
+    """
+    version_id = getattr(parent_version, "id", None)
+    parent_sha = getattr(parent_version, "content_sha256", None)
+    if version_id is None or not parent_sha:
         return []
     row = await db.scalar(
         select(AcceptanceReport)
@@ -141,7 +147,7 @@ async def load_parent_assertions(
         .order_by(AcceptanceReport.id.desc())
         .limit(1)
     )
-    if row is None:
+    if row is None or (row.content_sha256 or None) != parent_sha:
         return []
     return [item.model_copy(update={"origin": "regression"}) for item in _loads_assertions(row.assertions_json)]
 
@@ -244,6 +250,7 @@ async def _persist_report(
     project_id: int,
     iteration_id: Optional[int],
     version_id: Optional[int],
+    content_sha256: Optional[str],
     status: str,
     assertions: Sequence[AcceptanceAssertion],
     results: Sequence[AcceptanceResult],
@@ -258,6 +265,7 @@ async def _persist_report(
         project_id=project_id,
         iteration_id=iteration_id,
         version_id=version_id,
+        content_sha256=content_sha256,
         status=status,
         assertions_json=_dumps([item.model_dump() for item in assertions]),
         results_json=_dumps([item.model_dump() for item in results]),
@@ -331,6 +339,8 @@ async def evaluate(
 
     started = time.monotonic()
     attempt = max(1, int(attempt))
+    #: 报告绑定版本当前内容指纹；内容与报告对不上时不重用、不判通过。
+    content_sha256 = getattr(version, "content_sha256", None)
     derived = acceptance_assertions.derive_assertions(
         requirement=requirement,
         revision_note=revision_note,
@@ -343,7 +353,7 @@ async def evaluate(
     derived = preflight + derived
     preflight_ids = {item.id for item in preflight}
     parent_accepted = await load_parent_assertions(
-        db, user_id=user_id, version_id=getattr(base_version, "id", None)
+        db, user_id=user_id, parent_version=base_version
     )
     deleted_assertions: List[Dict[str, Any]] = []
     if remove_assertion_ids:
@@ -400,6 +410,7 @@ async def evaluate(
             project_id=project_id,
             iteration_id=iteration_id,
             version_id=getattr(version, "id", None),
+            content_sha256=content_sha256,
             status=STATUS_UNVERIFIED,
             assertions=combined,
             results=[],
@@ -430,6 +441,7 @@ async def evaluate(
             project_id=project_id,
             iteration_id=iteration_id,
             version_id=getattr(version, "id", None),
+            content_sha256=content_sha256,
             status=STATUS_NOT_APPLICABLE,
             assertions=[],
             results=[],
@@ -459,6 +471,7 @@ async def evaluate(
             project_id=project_id,
             iteration_id=iteration_id,
             version_id=getattr(version, "id", None),
+            content_sha256=content_sha256,
             status=STATUS_UNVERIFIED,
             assertions=combined,
             results=[],
@@ -556,6 +569,7 @@ async def evaluate(
             project_id=project_id,
             iteration_id=iteration_id,
             version_id=getattr(version, "id", None),
+            content_sha256=content_sha256,
             status=STATUS_UNVERIFIED,
             assertions=combined,
             results=results,
@@ -598,6 +612,7 @@ async def evaluate(
         project_id=project_id,
         iteration_id=iteration_id,
         version_id=getattr(version, "id", None),
+        content_sha256=content_sha256,
         status=status,
         assertions=combined,
         results=results,

@@ -74,11 +74,12 @@ def _truncate(text: str, max_chars: int, max_tokens: int) -> tuple[str, bool]:
 
 
 def format_artifact_summary(digest: Dict[str, Any]) -> str:
-    """把 artifact_digest 结果压成一行；永不包含 HTML 正文。"""
+    """把 artifact_digest 结果压成一行；永不包含 HTML 正文与内部行号。"""
     if not digest.get("available"):
         return ""
+    version = digest.get("version_tag") or "草稿"
     return (
-        f"当前版本 v{digest.get('version_no')}，"
+        f"当前版本 {version}，"
         f"{digest.get('bytes', 0)} 字节，"
         f"标题数 {digest.get('headings', 0)}，"
         f"摘要 {digest.get('sha256_16', '')}"

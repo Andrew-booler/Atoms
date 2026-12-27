@@ -44,7 +44,7 @@ async def _load_current_version(ctx: ToolContext, project: Projects) -> Studio_v
         return None
     return await ctx.db.scalar(
         select(Studio_versions).where(
-            Studio_versions.version_no == project.current_version,
+            Studio_versions.internal_version_no == project.current_version,
             Studio_versions.user_id == ctx.user_id,
             Studio_versions.project_id == ctx.project_id,
         )
@@ -59,12 +59,22 @@ async def project_overview(ctx: ToolContext, _payload: EmptyInput) -> dict:
             Studio_versions.user_id == ctx.user_id,
         )
     )
+    current_tag = None
+    if project.current_version:
+        current_tag = await ctx.db.scalar(
+            select(Studio_versions.tag).where(
+                Studio_versions.internal_version_no == project.current_version,
+                Studio_versions.user_id == ctx.user_id,
+                Studio_versions.project_id == ctx.project_id,
+            )
+        )
     return {
         "id": project.id,
         "name": project.name,
         "description": project.description or "",
         "status": project.status or "draft",
-        "current_version": project.current_version,
+        #: 只给版本 tag；当前指向草稿（未存为版本）时为空。
+        "current_version_tag": current_tag,
         "version_count": int(version_count or 0),
     }
 
@@ -78,7 +88,7 @@ async def version_history(ctx: ToolContext, payload: VersionHistoryInput) -> dic
                 Studio_versions.project_id == ctx.project_id,
                 Studio_versions.user_id == ctx.user_id,
             )
-            .order_by(Studio_versions.version_no.desc())
+            .order_by(Studio_versions.internal_version_no.desc())
             .limit(payload.limit)
         )
     ).scalars().all()
@@ -87,7 +97,9 @@ async def version_history(ctx: ToolContext, payload: VersionHistoryInput) -> dic
         "versions": [
             {
                 "id": row.id,
-                "version_no": row.version_no,
+                #: 版本标识只给 tag；为空表示仍是草稿。
+                "tag": row.tag,
+                "change_kind": row.change_kind,
                 "label": row.label or "",
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             }
@@ -109,7 +121,8 @@ async def artifact_digest(ctx: ToolContext, _payload: EmptyInput) -> dict:
     lowered = html.lower()
     return {
         "available": True,
-        "version_no": row.version_no,
+        #: 版本标识只给 tag；为空表示当前内容是草稿。
+        "version_tag": row.tag,
         "bytes": len(encoded),
         "sha256_16": hashlib.sha256(encoded).hexdigest()[:16],
         "has_doctype": lowered.lstrip().startswith("<!doctype"),
@@ -127,11 +140,12 @@ async def security_scan_artifact(ctx: ToolContext, _payload: EmptyInput) -> dict
     html = version_detail.read_version_artifact(row)
     if html is None:
         return {"available": False}
-    report = security_scan.scan_artifact(html, source=f"version:{row.version_no}")
+    report = security_scan.scan_artifact(html, source=f"version:{row.tag or 'draft'}")
     report.update(
         {
             "available": True,
-            "version_no": row.version_no,
+            #: 版本标识只给 tag；为空表示当前内容是草稿。
+            "version_tag": row.tag,
             "bytes": len(html.encode("utf-8")),
         }
     )

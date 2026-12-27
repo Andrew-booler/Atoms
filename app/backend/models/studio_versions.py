@@ -14,9 +14,10 @@ class Studio_versions(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
     user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
     project_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
-    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    #: 2.0：用户可见的版本号（确认序，1..N）。version_no 只是草稿行号（动作序），
-    #: 只有显式“存为版本”才分配 confirmed_no 并据此打不可变 tag `v<confirmed_no>`。
+    #: 内部草稿行号（动作序），只用于排序与上一版判定；不对外展示、不写进用户文案。
+    internal_version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 2.0：确认序（1..N），由“存为版本”分配，用于派生不可变 tag `v<confirmed_no>`；
+    #: 对外的版本标识只认 tag，确认序本身不出现在接口响应与错误信息里。
     confirmed_no: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
     label: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     plan_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
