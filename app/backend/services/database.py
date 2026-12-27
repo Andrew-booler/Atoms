@@ -61,15 +61,22 @@ async def _verify_release_isolation(session) -> None:
         pass
 
 
+async def verify_release_isolation() -> None:
+    """启动隔离：连接并校验 schema_meta 与当前配置一致（ADR-0050）。
+
+    与 initialize_database 分离：连接与校验是两个独立步骤，便于测试与单独关闭。
+    """
+    async with db_manager.session() as session:
+        await _verify_release_isolation(session)
+
+
 async def initialize_database():
-    """Eagerly initialize the runtime database connection and verify release isolation."""
+    """Eagerly initialize the runtime database connection when enabled."""
     # Legacy flag compatibility: only a true value skips startup; false or unset continues.
     if get_env_bool("MGX_IGNORE_INIT_DB", default=False):
         logger.info("Database startup initialization disabled")
         return
     await db_manager.ensure_connected()
-    async with db_manager.session() as session:
-        await _verify_release_isolation(session)
 
 
 async def close_database():

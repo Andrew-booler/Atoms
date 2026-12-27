@@ -94,11 +94,12 @@ async def lifespan(app: FastAPI):
 
     if not get_env_bool("MGX_IGNORE_MODULE_INIT", default=True):
         # MODULE_IMPORTS_START
-        from services.database import close_database, initialize_database
+        from services.database import close_database, initialize_database, verify_release_isolation
         # MODULE_IMPORTS_END
 
         # MODULE_STARTUP_START
         await initialize_database()
+        await verify_release_isolation()
         # MODULE_STARTUP_END
         pass
 
