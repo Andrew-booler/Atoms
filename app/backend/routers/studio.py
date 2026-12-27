@@ -56,6 +56,8 @@ from schemas.studio import (
     CheckpointOut,
     CheckpointResumeResponse,
     CheckpointStepOut,
+    DraftCommitOut,
+    DraftListResponse,
     EditArtifactRequest,
     ExecutionResponse,
     KnowledgeEntryCreate,
@@ -115,6 +117,8 @@ from services import (
     tool_executor,
     user_ai_config,
     version_detail,
+    version_store,
+    workspace_reconcile,
     write_tool_confirmations,
 )
 from services import build_events as build_log
@@ -152,28 +156,38 @@ _STAGE_TEXT: Dict[str, Tuple[str, str]] = {
 
 
 # ---------- Helpers ----------
-def _commit_artifact_to_git(
-    user_id: str, project_id: int, version_no: int, html: str
-) -> Dict[str, Any]:
-    """把产物写入项目 Git 仓库（commit + tag + 当前 ref），返回版本行的快照字段。
-
-    数据库只存目录/指针/审计元数据，正文以 Git 为权威。
-    """
+def _snapshot_for(user_id: str, project_id: int):
+    """构造项目仓库的 SnapshotService（只做读写，不负责建仓库）。"""
     from core.workspace import project_repo_dir, resolve_artifact_root
-    from services.snapshot import SnapshotService, content_sha256
+    from services.snapshot import SnapshotService
 
     repo = project_repo_dir(resolve_artifact_root(), user_id, project_id)
-    snapshot = SnapshotService(repo)
+    return SnapshotService(repo)
+
+
+def _commit_artifact_to_git(
+    user_id: str, project_id: int, html: str
+) -> Dict[str, Any]:
+    """把产物作为**一次草稿提交**写入项目仓库，返回版本行的快照字段。
+
+    2.0 版本模型：每次用户动作只产生一次草稿提交，不占版本号、不打 tag；
+    版本 tag 只在用户显式“存为版本”时创建（见 services/version_store）。
+    内容与当前提交一致时不产生空提交，``snapshot_reused`` 置 True。
+    """
+    from services.snapshot import content_sha256, tree_digest
+
+    snapshot = _snapshot_for(user_id, project_id)
     snapshot.init_repo()
-    tag = f"v{version_no}"
-    commit_sha, tree_digest = snapshot.commit_and_tag(html, tag)
+    commit_sha, reused = snapshot.commit(html)
+    snapshot.move_current_ref(commit_sha)
     return {
         "commit_sha": commit_sha,
-        "tag": tag,
-        "tree_digest": tree_digest,
+        "tag": None,
+        "tree_digest": tree_digest(snapshot.read_tree(commit_sha)),
         "snapshot_bytes": len(html.encode("utf-8")),
         "entry_path": "src/index.html",
         "content_sha256": content_sha256(html),
+        "snapshot_reused": reused,
     }
 
 
@@ -184,30 +198,31 @@ def _version_html(version: Optional[Studio_versions]) -> Optional[str]:
     return version_detail.read_version_artifact(version)
 
 
+def _on_mainline(snapshot: Any, version: Any, current_sha: Optional[str] = None) -> bool:
+    """版本提交是否为当前指针的祖先（即是否在当前主线上）；旁支返回 False。"""
+    ancestor = getattr(version, "commit_sha", None)
+    descendant = current_sha if current_sha is not None else snapshot.current_ref_sha()
+    return snapshot.is_ancestor(ancestor, descendant)
+
+
 def _write_version_html(version: Studio_versions, html: str) -> None:
-    """把修复后的正文写回该版本快照，并同步版本行的快照元数据。
+    """把新正文写成**一次新草稿提交**并移动当前指针，已有 tag 原样保留。
 
-    N0 桥接：验收修复发生在 current_version 推进之前，版本仍是草稿；
-    为保证版本详情与响应读到的正文一致，这里重写同一 tag。N1 会用正式的
-    草稿提交/新版本流程替换本实现。
+    版本 tag 一旦打出即不可改写：验收修复/失败重写的写回不重写 tag，只推进草稿，
+    旧 tag 仍指向它当初的提交（见设计 §1.7 与 ADR-0052）。
     """
-    from core.workspace import project_repo_dir, resolve_artifact_root
-    from services.snapshot import SnapshotService, content_sha256, tree_digest
+    from services.snapshot import content_sha256, tree_digest
 
-    repo = project_repo_dir(resolve_artifact_root(), version.user_id, version.project_id)
-    snapshot = SnapshotService(repo)
+    snapshot = _snapshot_for(version.user_id, version.project_id)
     snapshot.init_repo()
-    tag = version.tag or f"v{version.version_no}"
-    snapshot.write_entry(html)
-    snapshot.commit_draft()
-    snapshot.force_tag(tag)
-    snapshot.move_current_ref(tag)
-    version.tag = tag
-    version.commit_sha = snapshot.head_sha()
-    version.tree_digest = tree_digest(snapshot.read_tree(tag))
+    commit_sha, reused = snapshot.commit(html)
+    snapshot.move_current_ref(commit_sha)
+    version.commit_sha = commit_sha
+    version.tree_digest = tree_digest(snapshot.read_tree(commit_sha))
     version.snapshot_bytes = len(html.encode("utf-8"))
     version.entry_path = "src/index.html"
     version.content_sha256 = content_sha256(html)
+    version.snapshot_reused = reused
 
 
 def _config_id(profile: Optional[str]) -> Optional[int]:
@@ -1392,6 +1407,10 @@ async def get_project(
         )
     ).scalars().all()
 
+    # 主线判定：以当前指针为基准，版本提交是它的祖先即在主线上，否则是旁支。
+    snapshot = _snapshot_for(current_user.id, project_id)
+    current_sha = snapshot.current_ref_sha()
+
     current_artifact: Optional[str] = None
     if versions and project.current_version:
         for row in versions:
@@ -1409,6 +1428,8 @@ async def get_project(
                 label=row.label,
                 created_at=row.created_at,
                 acceptance_status=row.acceptance_status,
+                tag=row.tag,
+                on_mainline=_on_mainline(snapshot, row, current_sha),
             )
             for row in versions
         ],
@@ -3248,7 +3269,7 @@ async def artifact(
             )
             # 2.0：产物写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
             snapshot_fields = _commit_artifact_to_git(
-                current_user.id, project_id, next_no, artifact_html
+                current_user.id, project_id, artifact_html
             )
             for field, value in snapshot_fields.items():
                 setattr(version, field, value)
@@ -3546,7 +3567,7 @@ async def edit_artifact(
         )
         # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
         snapshot_fields = _commit_artifact_to_git(
-            current_user.id, project_id, next_no, html
+            current_user.id, project_id, html
         )
         for field, value in snapshot_fields.items():
             setattr(version, field, value)
@@ -4015,7 +4036,7 @@ async def change(
         )
         # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
         snapshot_fields = _commit_artifact_to_git(
-            current_user.id, project_id, next_no, artifact_html
+            current_user.id, project_id, artifact_html
         )
         for field, value in snapshot_fields.items():
             setattr(version, field, value)
@@ -4418,8 +4439,70 @@ async def get_version(
             project_id=version.project_id,
         )
     previous = await _load_previous_version(db, version, current_user.id)
-    return VersionDetail(
-        **version_detail.build_version_detail(version, iteration, previous)
+    detail = version_detail.build_version_detail(version, iteration, previous)
+    detail["on_mainline"] = _on_mainline(
+        _snapshot_for(current_user.id, version.project_id), version
+    )
+    return VersionDetail(**detail)
+
+
+@router.post("/versions/{version_id}/save", response_model=VersionSummary)
+async def save_version(
+    version_id: int,
+    project_id: Optional[int] = Query(default=None, description="可选的所属项目，用于双重隔离校验"),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> VersionSummary:
+    """显式“存为版本”：把版本行当前提交打成不可变 tag，并推进当前指针。
+
+    只有本入口创建版本 tag；已存在的 tag 不移动（指向别的提交时拒绝）。
+    """
+    version = await _load_version(db, version_id, current_user.id)
+    if project_id is not None and version.project_id != project_id:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    snapshot = _snapshot_for(current_user.id, version.project_id)
+    snapshot.init_repo()
+    saved = version_store.save_version(snapshot, version)
+    version.tag = saved["tag"]
+    version.commit_sha = saved["commit_sha"]
+    version.snapshot_state = "ready"
+    project = await _load_project(db, version.project_id, current_user.id)
+    project.current_version = version.version_no
+    project.preview_ready = True
+    await _commit(db)
+    return VersionSummary(
+        id=version.id,
+        version_no=version.version_no,
+        label=version.label,
+        created_at=version.created_at,
+        acceptance_status=version.acceptance_status,
+        tag=version.tag,
+        on_mainline=True,
+    )
+
+
+@router.get("/projects/{project_id}/drafts", response_model=DraftListResponse)
+async def list_project_drafts(
+    project_id: int,
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DraftListResponse:
+    """草稿层列表：草稿分支上的提交（新→旧），逐条标出是否在当前主线上。"""
+    await _load_project(db, project_id, current_user.id)
+    snapshot = _snapshot_for(current_user.id, project_id)
+    current_sha = snapshot.current_ref_sha()
+    return DraftListResponse(
+        project_id=project_id,
+        drafts=[
+            DraftCommitOut(
+                sha=item["sha"],
+                parent_sha=item["parent_sha"] or None,
+                committed_at=item["committed_at"] or None,
+                on_mainline=snapshot.is_ancestor(item["sha"], current_sha),
+            )
+            for item in snapshot.list_commits(limit=limit)
+        ],
     )
 
 
@@ -4661,6 +4744,7 @@ async def restore_version(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectSummary:
+    """恢复历史版本：把目标内容作为一次新草稿提交，并记录恢复前指针（可撤销）。"""
     project = await _load_project(db, project_id, current_user.id)
     result = await db.execute(
         select(Studio_versions).where(
@@ -4675,6 +4759,33 @@ async def restore_version(
 
     if project.current_version == version.version_no:
         return await _summary(db, project)
+
+    target_ref = version.commit_sha or version.tag
+    if not target_ref:
+        raise AppError(error_codes.ARTIFACT_SNAPSHOT_MISSING, details={"version_id": version.id})
+
+    snapshot = _snapshot_for(current_user.id, project_id)
+    snapshot.init_repo()
+    previous_sha = snapshot.current_ref_sha()
+    restored_sha = snapshot.restore_to(target_ref)
+    # 只报告历史读取不到的情况；恢复本身已作为新草稿提交，旧提交仍在历史里。
+    workspace_reconcile.record_repair(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action=workspace_reconcile.ACTION_RESTORE,
+        version_id=version.id,
+        details=json.dumps(
+            {
+                "from_version_no": project.current_version,
+                "from_commit_sha": previous_sha,
+                "to_version_no": version.version_no,
+                "to_commit_sha": target_ref,
+                "restored_commit_sha": restored_sha,
+            },
+            ensure_ascii=False,
+        ),
+    )
     project.current_version = version.version_no
     project.preview_ready = True
     await _append_message(
@@ -5033,7 +5144,7 @@ async def _resume_artifact(
         generation_mode=generation_mode,
     )
     # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
-    snapshot_fields = _commit_artifact_to_git(user.id, project.id, next_no, artifact_html)
+    snapshot_fields = _commit_artifact_to_git(user.id, project.id, artifact_html)
     for field, value in snapshot_fields.items():
         setattr(version, field, value)
     version.snapshot_state = "ready"

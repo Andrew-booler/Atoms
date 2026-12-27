@@ -1,6 +1,7 @@
 """Git 为权威的版本快照服务。
 
-版本 = 不可变 tag；当前版本 = 一条 ref；草稿 = 固定草稿分支。
+草稿 = 草稿分支上的提交（每次用户动作一次提交，内容未变时复用不产生空提交）；
+版本 = 显式“存为版本”打出的不可变 tag；当前指针 = 一条 ref。
 数据库只存目录、指针与审计元数据，正文从这里读回（见产物工作区与版本快照设计）。
 """
 
@@ -17,6 +18,8 @@ from core.exceptions import AppError
 
 DRAFT_BRANCH = "draft"
 CURRENT_REF = "refs/atoms/current"
+#: 恢复时被切走的历史提交挂在这条保留 ref 前缀下，避免被 git gc 静默清理。
+SIDE_REF_PREFIX = "refs/atoms/aside"
 ENTRY_PATH = "src/index.html"
 SITE_JSON_PATH = "site.json"
 COMMIT_MESSAGE = "atoms artifact"
@@ -100,17 +103,29 @@ class SnapshotService:
             _run_git(self.repo_dir, "init", "-q", "-b", DRAFT_BRANCH, timeout_ms=self.timeout_ms)
             _run_git(self.repo_dir, "config", "user.name", "atoms", timeout_ms=self.timeout_ms)
             _run_git(self.repo_dir, "config", "user.email", "atoms@local", timeout_ms=self.timeout_ms)
+            # 记录所有 ref 的 reflog：tag 一旦被强改即可从 reflog 发现（对账只报告，不自动修）。
+            _run_git(
+                self.repo_dir,
+                "config",
+                "core.logAllRefUpdates",
+                "always",
+                timeout_ms=self.timeout_ms,
+            )
         except AppError as exc:
             raise AppError(
                 error_codes.ARTIFACT_REPO_INIT_FAILED, details=exc.details
             ) from exc
 
     def write_entry(self, html: str) -> None:
-        """写唯一产物文件 src/index.html 与固定 site.json。"""
+        """写唯一产物文件 src/index.html 与固定 site.json。
+
+        用字节写入，避免 Windows 文本模式把 ``\\n`` 改写成 ``\\r\\n``：
+        树摘要与提交内容必须逐字节可复现。
+        """
         src_dir = self.repo_dir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
-        (src_dir / "index.html").write_text(html, encoding="utf-8")
-        (self.repo_dir / SITE_JSON_PATH).write_text(site_json(), encoding="utf-8")
+        (src_dir / "index.html").write_bytes(html.encode("utf-8"))
+        (self.repo_dir / SITE_JSON_PATH).write_bytes(site_json().encode("utf-8"))
 
     def _has_staged_changes(self) -> bool:
         """暂存区是否有变更（git diff --cached --quiet：0=无差异，1=有差异）。"""
@@ -141,38 +156,134 @@ class SnapshotService:
         )
         return result.returncode != 0
 
-    def commit_draft(self) -> str:
-        """把工作副本提交到草稿分支，返回 commit_sha。
+    def commit_draft(self) -> tuple[str, bool]:
+        """把工作副本提交到草稿分支，返回 ``(commit_sha, reused)``。
 
         内容与当前提交完全一致（同树）时不产生空提交，直接复用 HEAD 的提交，
-        由版本行通过 tag 绑定同一提交（见设计 §3.2 snapshot_reused）。
+        并把 ``reused`` 置 True（见设计 §3.2 snapshot_reused）。
         """
         _run_git(self.repo_dir, "add", "-A", timeout_ms=self.timeout_ms)
         if self._has_staged_changes():
             _run_git(self.repo_dir, "commit", "-q", "-m", COMMIT_MESSAGE, timeout_ms=self.timeout_ms)
-        return self.head_sha()
+            return self.head_sha(), False
+        return self.head_sha(), True
 
-    def create_tag(self, tag: str) -> None:
+    def commit(self, html: str) -> tuple[str, bool]:
+        """写入入口文件并提交草稿分支，返回 ``(commit_sha, reused)``；不打 tag。"""
+        self.write_entry(html)
+        return self.commit_draft()
+
+    def create_tag(self, tag: str) -> str:
+        """给当前提交打版本 tag，返回该提交 sha；tag 已存在时 git 直接失败（不可改写）。"""
         _run_git(self.repo_dir, "tag", tag, timeout_ms=self.timeout_ms)
+        return self.tag_sha(tag)
 
-    def force_tag(self, tag: str) -> None:
-        """把已存在的 tag 重写到 HEAD（仅用于验收修复在推进前重写草稿快照）。"""
-        _run_git(self.repo_dir, "tag", "-f", tag, timeout_ms=self.timeout_ms)
+    def restore_to(self, ref: str) -> str:
+        """切到 ``ref`` 的内容：保留被切走的提交、重置草稿分支并移动当前指针。
+
+        恢复不新建版本、不改写任何 tag；被切走的历史提交挂在保留 ref 下，
+        不会被 gc 静默清理（见设计 §1.5 与 ADR-0052）。
+        """
+        target = self.resolve(ref)
+        previous = self.head_sha()
+        if previous != target:
+            self.preserve_commit(previous)
+        _run_git(self.repo_dir, "reset", "--hard", target, timeout_ms=self.timeout_ms)
+        self.move_current_ref(target)
+        return target
+
+    def resolve(self, ref: str) -> str:
+        """把 tag/ref/提交号解析成提交 sha；不存在时抛 ARTIFACT_SNAPSHOT_MISSING。"""
+        result = subprocess.run(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if result.returncode != 0:
+            raise AppError(error_codes.ARTIFACT_SNAPSHOT_MISSING, details={"ref": ref})
+        return result.stdout.strip()
+
+    def preserve_commit(self, sha: str) -> None:
+        """给一个即将被切走的提交挂保留 ref，避免分支指针移走后被 gc 清理。"""
+        _run_git(self.repo_dir, "update-ref", f"{SIDE_REF_PREFIX}/{sha}", sha, timeout_ms=self.timeout_ms)
+
+    def side_branch_shas(self) -> list[str]:
+        """被恢复切走、仍保留在旁支 ref 下的提交（新→旧不保证，按引用输出）。"""
+        output = _run_git(
+            self.repo_dir, "for-each-ref", "--format=%(objectname)", SIDE_REF_PREFIX,
+            timeout_ms=self.timeout_ms,
+        )
+        return [line.strip() for line in output.splitlines() if line.strip()]
 
     def head_sha(self) -> str:
         return _run_git(self.repo_dir, "rev-parse", "HEAD", timeout_ms=self.timeout_ms)
 
-    def move_current_ref(self, tag: str) -> None:
-        _run_git(self.repo_dir, "update-ref", CURRENT_REF, tag, timeout_ms=self.timeout_ms)
+    def move_current_ref(self, ref: str) -> None:
+        """把当前指针移到 ``ref``；``ref`` 可以是 tag 名或提交 sha。"""
+        _run_git(self.repo_dir, "update-ref", CURRENT_REF, ref, timeout_ms=self.timeout_ms)
 
-    def commit_and_tag(self, html: str, tag: str) -> tuple[str, str]:
-        """写入 → 提交草稿分支 → 打 tag → 移当前 ref，返回 (commit_sha, tree_digest)。"""
-        self.write_entry(html)
-        commit_sha = self.commit_draft()
-        self.create_tag(tag)
-        self.move_current_ref(tag)
-        files = self.read_tree(tag)
-        return commit_sha, tree_digest(files)
+    def current_ref_sha(self) -> Optional[str]:
+        """当前指针指向的提交 sha；指针不存在（如空仓库）返回 None。"""
+        result = subprocess.run(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "-q", "--verify", CURRENT_REF],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip() or None
+
+    def is_ancestor(self, ancestor: Optional[str], descendant: Optional[str]) -> bool:
+        """``ancestor`` 是否为 ``descendant`` 的祖先（用于判断提交是否在当前主线）。
+
+        ``git merge-base --is-ancestor``：0=是祖先，1=不是，其它（引用缺失/非仓库）=False。
+        """
+        if not ancestor or not descendant:
+            return False
+        result = subprocess.run(
+            ["git", "-C", str(self.repo_dir), "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        return result.returncode == 0
+
+    def list_commits(self, ref: str = DRAFT_BRANCH, limit: int = 100) -> list[dict[str, str]]:
+        """列出某条线上的提交（新→旧）：``sha``/``parent_sha``/``committed_at``。
+
+        分支尚无提交（或 ref 不存在）时返回空列表，不把空仓库当成错误。
+        """
+        try:
+            output = _run_git(
+                self.repo_dir,
+                "log",
+                "--format=%H%x00%P%x00%cI",
+                "-n",
+                str(max(1, int(limit))),
+                ref,
+                timeout_ms=self.timeout_ms,
+            )
+        except AppError:
+            return []
+        commits: list[dict[str, str]] = []
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            sha, _, rest = line.partition("\x00")
+            parents, _, committed_at = rest.partition("\x00")
+            commits.append(
+                {
+                    "sha": sha,
+                    "parent_sha": parents.split(" ")[0] if parents else "",
+                    "committed_at": committed_at,
+                }
+            )
+        return commits
 
     def read_tree(self, ref: Optional[str] = None) -> dict[str, bytes]:
         """读取仓库内全部文件内容；ref 为空时读工作区，否则读该 tag/ref 的树。"""
@@ -221,18 +332,26 @@ class SnapshotService:
         output = _run_git(self.repo_dir, "tag", "--list", timeout_ms=self.timeout_ms)
         return [line.strip() for line in output.splitlines() if line.strip()]
 
-    def current_ref_points_to(self, tag: str) -> bool:
-        """当前 ref 是否指向给定 tag；ref 不存在或指向别处均返回 False。"""
+    def tag_reflog(self, tag: str) -> list[str]:
+        """tag ref 的 reflog 提交列表（新→旧）；未开启该 ref 的 reflog 时返回空列表。
+
+        对账用它判断 tag 是否被强改过：同一个 tag 的 reflog 里出现多个不同提交即视为被改写。
+        """
         result = subprocess.run(
-            ["git", "-C", str(self.repo_dir), "rev-parse", "-q", "--verify", CURRENT_REF],
+            ["git", "-C", str(self.repo_dir), "reflog", "show", "--format=%H", f"refs/tags/{tag}"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             check=False,
         )
         if result.returncode != 0:
-            return False
-        return result.stdout.strip() == self._tag_sha(tag)
+            return []
+        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
-    def _tag_sha(self, tag: str) -> str:
+    def current_ref_points_to(self, tag: str) -> bool:
+        """当前 ref 是否指向给定 tag；ref 不存在或指向别处均返回 False。"""
+        return self.current_ref_sha() == self.tag_sha(tag)
+
+    def tag_sha(self, tag: str) -> str:
+        """tag 指向的提交 sha；tag 不存在时抛 ARTIFACT_COMMIT_FAILED。"""
         return _run_git(self.repo_dir, "rev-parse", f"{tag}^{{commit}}", timeout_ms=self.timeout_ms)

@@ -62,6 +62,25 @@ class VersionSummary(BaseModel):
     created_at: Optional[datetime] = None
     #: Phase 19：最近一次行为验收结论；为空表示验收未启用或尚未验收。
     acceptance_status: Optional[str] = None
+    #: 2.0 版本层：只有显式“存为版本”才有的不可变 tag；未存为版本时为空（仍是草稿）。
+    tag: Optional[str] = None
+    #: 该版本提交是否为当前指针的祖先（即是否在当前主线上）；旁支为 False。
+    on_mainline: bool = False
+
+
+class DraftCommitOut(BaseModel):
+    """草稿层的一条提交：每次用户动作一次提交，不占版本号。"""
+
+    sha: str
+    parent_sha: Optional[str] = None
+    committed_at: Optional[str] = None
+    #: 该提交是否为当前指针的祖先（即是否在当前主线上）；旁支为 False。
+    on_mainline: bool = False
+
+
+class DraftListResponse(BaseModel):
+    project_id: int
+    drafts: List[DraftCommitOut] = []
 
 
 class VersionDetail(VersionSummary):

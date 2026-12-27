@@ -19,14 +19,23 @@ DIFF_CURRENT_MISSING = "current_snapshot_missing"
 DIFF_PREVIOUS_MISSING = "previous_snapshot_missing"
 
 
+def version_ref(version: Any) -> Optional[str]:
+    """版本正文的读取引用：优先版本行当前提交，其次版本 tag。
+
+    每次用户动作只产生一次草稿提交（行内 ``commit_sha`` 随之更新），只有显式
+    “存为版本”才打 tag；因此没有 tag 的草稿版本同样可读，二者都没有才算缺失。
+    """
+    return getattr(version, "commit_sha", None) or getattr(version, "tag", None)
+
+
 def read_version_artifact(version: Any) -> Optional[str]:
-    """从 Git 仓库读版本入口文件；无 tag 或读取失败返回 None（前端显式标记缺失）。"""
-    tag = getattr(version, "tag", None)
-    if not tag:
+    """从 Git 仓库读版本入口文件；无提交/tag 或读取失败返回 None（前端显式标记缺失）。"""
+    ref = version_ref(version)
+    if not ref:
         return None
     try:
         repo = project_repo_dir(resolve_artifact_root(), version.user_id, version.project_id)
-        return SnapshotService(repo).read_entry(tag)
+        return SnapshotService(repo).read_entry(ref)
     except Exception:  # noqa: BLE001 - 快照缺失/损坏按 missing 返回，不阻断版本详情
         return None
 
@@ -95,6 +104,8 @@ def build_version_detail(
         "version_no": version.version_no,
         "label": version.label,
         "created_at": version.created_at,
+        #: 版本层 tag：只有显式“存为版本”才有；为空表示这条记录仍是草稿。
+        "tag": getattr(version, "tag", None),
         "acceptance_status": getattr(version, "acceptance_status", None),
         "plan_summary": plan_summary,
         "artifact_html": read_version_artifact(version),

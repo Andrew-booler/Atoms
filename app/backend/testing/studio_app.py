@@ -29,6 +29,7 @@ from models.task_queue import TaskQueueItem
 from models.tool_confirmation import ToolConfirmation
 from models.user_ai_config import UserAIConfig
 from models.user_tool_setting import UserToolSetting
+from models.workspace_repairs import WorkspaceRepairs
 from routers import studio, tool_confirmations, user_ai, user_tools, user_usage
 from services import studio_output
 from services.execution import ExecutionService
@@ -249,6 +250,7 @@ TABLES = [
     AcceptanceReport.__table__,
     AcceptanceDecision.__table__,
     AcceptanceRepair.__table__,
+    WorkspaceRepairs.__table__,
 ]
 
 
