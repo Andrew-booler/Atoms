@@ -30,6 +30,9 @@
   --src-exclude       生产扫描排除 glob，逗号分隔
   --enforce           进入强制模式
   --enforce-rules     强制规则列表，逗号分隔（默认 missing,orphan,coverage）
+  --enforce-prefixes  强制范围收窄：逗号分隔的模块前缀（相对 src 根）。
+                      仅匹配前缀的模块参与强制，其余仍按警告；为空则不限范围。
+                      用于「新模块先强制、1.x 遗留先只警告」的渐进收编。
 
 退出码：0 = 通过；1 = 强制规则命中（仅 --enforce 时可能为 1）。
 """
@@ -93,6 +96,13 @@ def exempt_match(rel, exempt):
 def module_rel(py_rel):
     """core/calc.py -> core/calc（模块键，不含 .py）。"""
     return py_rel[:-3] if py_rel.endswith(".py") else py_rel
+
+
+def in_scope(rel, prefixes):
+    """rel 是否命中任一前缀（前缀可为目录或文件前缀）。空前缀视为不限范围。"""
+    if not prefixes:
+        return True
+    return any(rel == p or rel.startswith(p + "/") for p in prefixes)
 
 
 def mirror_test_rel(module_rel, category):
@@ -165,6 +175,7 @@ def main(argv=None):
     ap.add_argument("--src-exclude", default=".venv,alembic,lambda_handler.py,data_models,tests,testing")
     ap.add_argument("--enforce", action="store_true")
     ap.add_argument("--enforce-rules", default=None)
+    ap.add_argument("--enforce-prefixes", default=None)
     args = ap.parse_args(argv)
 
     src_root = os.path.abspath(args.src_root)
@@ -174,6 +185,7 @@ def main(argv=None):
     exclude_globs = [g for g in args.src_exclude.split(",") if g]
     enforce_rules = (args.enforce_rules or ",".join(DEFAULT_ENFORCE)).split(",")
     enforce_rules = [r for r in enforce_rules if r in RULES]
+    enforce_prefixes = [p for p in (args.enforce_prefixes or "").split(",") if p]
 
     findings = []  # (rule, message, is_enforced)
 
@@ -206,7 +218,7 @@ def main(argv=None):
                 if key not in prod_modules:
                     findings.append(("orphan",
                                      f"孤儿测试：{test_rel} 没有对应生产模块 {prod_rel}",
-                                     "orphan" in enforce_rules))
+                                     "orphan" in enforce_rules and in_scope(prod_rel, enforce_prefixes)))
 
     # 缺镜像测试
     for prod_rel in sorted(prod_files):
@@ -218,7 +230,7 @@ def main(argv=None):
         expected = mirror_test_rel(key, mirror_categories[0] if mirror_categories else "unit")
         findings.append(("missing",
                          f"缺镜像测试：生产模块 {prod_rel} 缺少 {expected}",
-                         "missing" in enforce_rules))
+                         "missing" in enforce_rules and in_scope(prod_rel, enforce_prefixes)))
 
     # 改了生产但没改镜像测试（只提示）
     changed = []

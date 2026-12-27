@@ -175,6 +175,11 @@ class SnapshotService:
         )
         return result.returncode == 0
 
+    def list_tags(self) -> list[str]:
+        """仓库内全部 tag（按名称排序），用于与数据库对账。"""
+        output = _run_git(self.repo_dir, "tag", "--list", timeout_ms=self.timeout_ms)
+        return [line.strip() for line in output.splitlines() if line.strip()]
+
     def current_ref_points_to(self, tag: str) -> bool:
         """当前 ref 是否指向给定 tag；ref 不存在或指向别处均返回 False。"""
         result = subprocess.run(

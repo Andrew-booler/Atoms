@@ -13,7 +13,6 @@ def _version(**overrides):
         label="第一版",
         created_at=None,
         plan_summary=None,
-        artifact_html="<html></html>",
         change_kind="initial",
         generation_mode="full",
         revision_note=None,
@@ -134,3 +133,12 @@ def test_build_version_detail_marks_legacy_missing_snapshot():
     assert detail["previous_version"] is None
     assert detail["feature_diff"] is None
     assert detail["feature_diff_reason"] == version_detail.DIFF_CURRENT_MISSING
+
+
+def test_read_version_artifact_returns_none_without_tag():
+    assert version_detail.read_version_artifact(_version()) is None
+
+
+def test_build_version_detail_artifact_html_defaults_to_none_without_tag():
+    detail = version_detail.build_version_detail(_version(), None, None)
+    assert detail["artifact_html"] is None
