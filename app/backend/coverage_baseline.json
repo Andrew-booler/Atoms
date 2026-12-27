@@ -1,0 +1,262 @@
+{
+  "core/auth.py": {
+    "branches": 100,
+    "lines": 93
+  },
+  "core/body_limit.py": {
+    "branches": 78,
+    "lines": 88
+  },
+  "core/database.py": {
+    "branches": 0,
+    "lines": 17
+  },
+  "core/environment.py": {
+    "branches": 37,
+    "lines": 56
+  },
+  "core/error_codes.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "core/exception_handlers.py": {
+    "branches": 29,
+    "lines": 62
+  },
+  "core/exceptions.py": {
+    "branches": 70,
+    "lines": 89
+  },
+  "core/log_redaction.py": {
+    "branches": 62,
+    "lines": 72
+  },
+  "core/middleware.py": {
+    "branches": 50,
+    "lines": 92
+  },
+  "core/password.py": {
+    "branches": 0,
+    "lines": 39
+  },
+  "core/rate_limit.py": {
+    "branches": 29,
+    "lines": 49
+  },
+  "core/security_headers.py": {
+    "branches": 87,
+    "lines": 89
+  },
+  "core/user_ai_crypto.py": {
+    "branches": 100,
+    "lines": 89
+  },
+  "routers/auth.py": {
+    "branches": 100,
+    "lines": 60
+  },
+  "routers/health.py": {
+    "branches": 100,
+    "lines": 71
+  },
+  "routers/settings.py": {
+    "branches": 0,
+    "lines": 21
+  },
+  "routers/studio.py": {
+    "branches": 1,
+    "lines": 11
+  },
+  "routers/tool_confirmations.py": {
+    "branches": 0,
+    "lines": 54
+  },
+  "routers/user_ai.py": {
+    "branches": 0,
+    "lines": 42
+  },
+  "routers/user_tools.py": {
+    "branches": 100,
+    "lines": 80
+  },
+  "routers/user_usage.py": {
+    "branches": 100,
+    "lines": 83
+  },
+  "services/acceptance.py": {
+    "branches": 71,
+    "lines": 81
+  },
+  "services/acceptance_assertions.py": {
+    "branches": 71,
+    "lines": 83
+  },
+  "services/acceptance_browser.py": {
+    "branches": 0,
+    "lines": 0
+  },
+  "services/acceptance_repair.py": {
+    "branches": 70,
+    "lines": 80
+  },
+  "services/acceptance_runner.py": {
+    "branches": 71,
+    "lines": 82
+  },
+  "services/agent_handoffs.py": {
+    "branches": 0,
+    "lines": 34
+  },
+  "services/agent_orchestrator.py": {
+    "branches": 73,
+    "lines": 74
+  },
+  "services/agent_prompts.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/agent_roles.py": {
+    "branches": 85,
+    "lines": 92
+  },
+  "services/agent_tool_calling.py": {
+    "branches": 79,
+    "lines": 85
+  },
+  "services/ai_usage.py": {
+    "branches": 88,
+    "lines": 90
+  },
+  "services/ai_usage_store.py": {
+    "branches": 70,
+    "lines": 76
+  },
+  "services/artifact_contract.py": {
+    "branches": 67,
+    "lines": 77
+  },
+  "services/artifact_patching.py": {
+    "branches": 81,
+    "lines": 86
+  },
+  "services/auth.py": {
+    "branches": 0,
+    "lines": 33
+  },
+  "services/build_events.py": {
+    "branches": 60,
+    "lines": 69
+  },
+  "services/builtin_tools.py": {
+    "branches": 20,
+    "lines": 45
+  },
+  "services/change_context.py": {
+    "branches": 76,
+    "lines": 86
+  },
+  "services/context_retrieval.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/database.py": {
+    "branches": 0,
+    "lines": 36
+  },
+  "services/execution.py": {
+    "branches": 70,
+    "lines": 83
+  },
+  "services/feature_contract.py": {
+    "branches": 81,
+    "lines": 86
+  },
+  "services/generation_tools.py": {
+    "branches": 0,
+    "lines": 48
+  },
+  "services/mcp_client.py": {
+    "branches": 87,
+    "lines": 91
+  },
+  "services/model_narrative.py": {
+    "branches": 91,
+    "lines": 96
+  },
+  "services/project_context.py": {
+    "branches": 93,
+    "lines": 88
+  },
+  "services/question_card.py": {
+    "branches": 85,
+    "lines": 89
+  },
+  "services/reviewer_gate.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/security_scan.py": {
+    "branches": 60,
+    "lines": 65
+  },
+  "services/studio_backfill.py": {
+    "branches": 25,
+    "lines": 32
+  },
+  "services/studio_checkpoints.py": {
+    "branches": 80,
+    "lines": 82
+  },
+  "services/studio_examples.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/studio_iterations.py": {
+    "branches": 59,
+    "lines": 75
+  },
+  "services/studio_output.py": {
+    "branches": 61,
+    "lines": 63
+  },
+  "services/studio_validation.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/studio_validation_run.py": {
+    "branches": 83,
+    "lines": 91
+  },
+  "services/task_queue.py": {
+    "branches": 0,
+    "lines": 19
+  },
+  "services/task_queue_state.py": {
+    "branches": 95,
+    "lines": 97
+  },
+  "services/tool_executor.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/tool_registry.py": {
+    "branches": 70,
+    "lines": 81
+  },
+  "services/user_ai_config.py": {
+    "branches": 40,
+    "lines": 49
+  },
+  "services/user_tool_settings.py": {
+    "branches": 87,
+    "lines": 94
+  },
+  "services/version_detail.py": {
+    "branches": 91,
+    "lines": 98
+  },
+  "services/write_tool_confirmations.py": {
+    "branches": 82,
+    "lines": 89
+  }
+}

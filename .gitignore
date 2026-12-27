@@ -9,6 +9,7 @@ playwright-report/
 coverage/
 htmlcov/
 .coverage
+coverage.json
 **/tests/results.json
 **/tests/tests/
 .pytest_cache/

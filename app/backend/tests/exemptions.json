@@ -1,0 +1,20 @@
+{
+  "models/*.py": "ORM 模型声明，无业务分支",
+  "schemas/*.py": "DTO / Pydantic schema，纯数据装配与校验声明",
+  "routers/*.py": "路由声明与参数校验，业务逻辑下沉 service 层",
+  "dependencies/*.py": "轻量依赖注入装配，纯声明",
+  "core/config.py": "环境配置装配，无业务分支",
+  "core/enums.py": "枚举常量声明，无分支",
+  "core/error_codes.py": "错误码常量声明，无分支",
+  "core/body_limit.py": "请求体上限常量与简单封装",
+  "core/telemetry/*.py": "可观测性装配，无业务分支",
+  "services/mock_data.py": "固定样例数据，无业务分支",
+  "services/studio_ai.py": "provider 编排粘合，断言推导逻辑已在 acceptance_assertions 覆盖",
+  "services/aihub.py": "外部服务适配，产品暂未使用（见 .coveragerc 豁免）",
+  "services/aihub_errors.py": "外部服务错误映射，产品暂未使用",
+  "services/user.py": "简单存取器，无业务分支",
+  "services/storage.py": "简单存取器，无业务分支",
+  "services/projects.py": "简单存取器，无业务分支",
+  "services/studio_messages.py": "简单存取器，无业务分支",
+  "services/studio_versions.py": "简单存取器，无业务分支"
+}

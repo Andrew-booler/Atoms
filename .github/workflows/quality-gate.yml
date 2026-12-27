@@ -1,0 +1,64 @@
+name: Quality Gate
+
+on:
+  push:
+    branches:
+      - main
+      - 2.0
+  pull_request:
+
+jobs:
+  quality-gate:
+    name: Docs / test mapping / backend tests / coverage baseline
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/backend/requirements.txt
+
+      - name: Docs consistency check
+        run: python scripts/check_docs.py docs --strict
+
+      - name: Test mapping check (report mode)
+        # 报告模式只提示，不阻断：2.0 仍处 1.x 平铺测试结构，镜像迁移完成前不设硬门禁。
+        run: python scripts/check_tests.py --src-root app/backend --tests-root app/backend/tests
+
+      - name: Backend full tests (PostgreSQL + coverage)
+        working-directory: app/backend
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+          APP_AUTH_SECRET: test-auth-secret
+        run: |
+          python -m pytest tests -q -o addopts="" \
+            --cov=routers --cov=services --cov=core \
+            --cov-report=json --cov-fail-under=0
+
+      - name: Coverage baseline comparison
+        # 覆盖率按文件比基线，低于基线即失败；不设单一全局数字。
+        run: |
+          python scripts/check_tests.py \
+            --src-root app/backend \
+            --coverage app/backend/coverage.json \
+            --baseline app/backend/coverage_baseline.json \
+            --enforce --enforce-rules coverage
