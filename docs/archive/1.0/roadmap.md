@@ -68,7 +68,7 @@
 | 孤儿沙箱容器 / 工作区回收 | 本文件 NFR P2「孤儿资源回收」 | ✅ 已覆盖（Phase 1 回收器 + 兜底守卫） |
 | 三阶段编排 + 产物校验（错误可独立定位） | 项目说明 §一「关键取舍」 | ✅ 已完成（Phase 1–4） |
 | 真实 AI 接入 + 限流指数退避 | 项目说明 §一、§二 | ✅ 已完成（Phase 4） |
-| 单镜像部署（Fly.io + Docker DinD） | 项目说明 §二/§三；需求说明 §2「部署仍为占位」 | ✅ 已落地：`Dockerfile` + `fly.toml`（app `atoms-services`、区域 `sin`）+ `.github/workflows/fly-deploy.yml`；产品内 `/deploy` 页面仍是占位（发布能力未实现） |
+| 单镜像部署（Fly.io + Docker DinD） | 项目说明 §二/§三；需求说明 §2「部署仍为占位」 | ⚠️ 部署配置保留（`Dockerfile` + `fly.toml`，app `atoms-services`、区域 `sin`），自动部署流水线（`.github/workflows/fly-deploy.yml`）已停用移除；产品内 `/deploy` 页面仍是占位（发布能力未实现） |
 
 ## Phase 顺序评估与调整说明
 
