@@ -139,6 +139,18 @@ def test_read_version_artifact_returns_none_without_tag():
     assert version_detail.read_version_artifact(_version()) is None
 
 
+def test_version_ref_prefers_commit_then_tag():
+    assert version_detail.version_ref(_version(commit_sha="sha-1", tag="v1")) == "sha-1"
+    assert version_detail.version_ref(_version(tag="v1")) == "v1"
+    assert version_detail.version_ref(_version(commit_sha=None, tag=None)) is None
+
+
 def test_build_version_detail_artifact_html_defaults_to_none_without_tag():
     detail = version_detail.build_version_detail(_version(), None, None)
     assert detail["artifact_html"] is None
+    assert detail["tag"] is None
+
+
+def test_build_version_detail_exposes_version_tag_when_saved():
+    detail = version_detail.build_version_detail(_version(tag="v2"), None, None)
+    assert detail["tag"] == "v2"
