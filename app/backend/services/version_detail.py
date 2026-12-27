@@ -102,6 +102,8 @@ def build_version_detail(
         "id": version.id,
         "project_id": version.project_id,
         "version_no": version.version_no,
+        #: 2.0 版本号（确认序）；草稿为空。
+        "confirmed_no": getattr(version, "confirmed_no", None),
         "label": version.label,
         "created_at": version.created_at,
         #: 版本层 tag：只有显式“存为版本”才有；为空表示这条记录仍是草稿。
@@ -130,6 +132,7 @@ def build_version_detail(
             {
                 "id": previous.id,
                 "version_no": previous.version_no,
+                "confirmed_no": getattr(previous, "confirmed_no", None),
                 "label": previous.label,
                 "created_at": previous.created_at,
             }

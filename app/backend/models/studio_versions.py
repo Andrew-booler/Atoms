@@ -15,6 +15,9 @@ class Studio_versions(Base):
     user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
     project_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 2.0：用户可见的版本号（确认序，1..N）。version_no 只是草稿行号（动作序），
+    #: 只有显式“存为版本”才分配 confirmed_no 并据此打不可变 tag `v<confirmed_no>`。
+    confirmed_no: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
     label: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     plan_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # 2.0：产物正文存于 Git 仓库，数据库只存目录、指针与审计元数据（不存 artifact_html）。

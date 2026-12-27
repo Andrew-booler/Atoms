@@ -58,6 +58,8 @@ class MessageCreate(BaseModel):
 class VersionSummary(BaseModel):
     id: int
     version_no: int
+    #: 2.0 版本号：按“存为版本”的确认顺序递增；草稿为空。
+    confirmed_no: Optional[int] = None
     label: Optional[str] = None
     created_at: Optional[datetime] = None
     #: Phase 19：最近一次行为验收结论；为空表示验收未启用或尚未验收。
@@ -81,6 +83,19 @@ class DraftCommitOut(BaseModel):
 class DraftListResponse(BaseModel):
     project_id: int
     drafts: List[DraftCommitOut] = []
+
+
+class WorkspaceReconcileOut(BaseModel):
+    """对账结果：只报告与登记审计，不删除、不改写任何 tag/提交。"""
+
+    project_id: int
+    tags_checked: int = 0
+    orphan_tags: List[str] = []
+    dangling_version_ids: List[int] = []
+    tag_drift_version_ids: List[int] = []
+    tag_rewritten: List[str] = []
+    audited: int = 0
+    issues: int = 0
 
 
 class VersionDetail(VersionSummary):

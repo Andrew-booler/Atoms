@@ -93,6 +93,7 @@ from schemas.studio import (
     VersionBackfillResponse,
     VersionDetail,
     VersionSummary,
+    WorkspaceReconcileOut,
 )
 from services import (
     acceptance,
@@ -119,6 +120,7 @@ from services import (
     version_detail,
     version_store,
     workspace_reconcile,
+    workspace_selfcheck,
     write_tool_confirmations,
 )
 from services import build_events as build_log
@@ -203,6 +205,17 @@ def _on_mainline(snapshot: Any, version: Any, current_sha: Optional[str] = None)
     ancestor = getattr(version, "commit_sha", None)
     descendant = current_sha if current_sha is not None else snapshot.current_ref_sha()
     return snapshot.is_ancestor(ancestor, descendant)
+
+
+async def _next_confirmed_no(db: AsyncSession, user_id: str, project_id: int) -> int:
+    """下一个版本号：按“存为版本”的确认顺序递增，与草稿行号无关。"""
+    latest = await db.scalar(
+        select(func.max(Studio_versions.confirmed_no)).where(
+            Studio_versions.project_id == project_id,
+            Studio_versions.user_id == user_id,
+        )
+    )
+    return int(latest or 0) + 1
 
 
 def _write_version_html(version: Studio_versions, html: str) -> None:
@@ -1425,6 +1438,7 @@ async def get_project(
             VersionSummary(
                 id=row.id,
                 version_no=row.version_no,
+                confirmed_no=row.confirmed_no,
                 label=row.label,
                 created_at=row.created_at,
                 acceptance_status=row.acceptance_status,
@@ -4453,17 +4467,22 @@ async def save_version(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> VersionSummary:
-    """显式“存为版本”：把版本行当前提交打成不可变 tag，并推进当前指针。
+    """显式“存为版本”：先把版本号按确认序分配，再把该提交打成不可变 tag。
 
-    只有本入口创建版本 tag；已存在的 tag 不移动（指向别的提交时拒绝）。
+    版本号按“第几次确认”递增（v1、v2…），与草稿行号无关；只有本入口创建版本
+    tag。已存在的 tag 不移动（指向别的提交时拒绝），重复调用幂等复用已有版本号。
     """
     version = await _load_version(db, version_id, current_user.id)
     if project_id is not None and version.project_id != project_id:
         raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
     snapshot = _snapshot_for(current_user.id, version.project_id)
     snapshot.init_repo()
-    saved = version_store.save_version(snapshot, version)
+    next_no = version.confirmed_no or await _next_confirmed_no(
+        db, current_user.id, version.project_id
+    )
+    saved = version_store.save_version(snapshot, version, int(next_no))
     version.tag = saved["tag"]
+    version.confirmed_no = saved["confirmed_no"]
     version.commit_sha = saved["commit_sha"]
     version.snapshot_state = "ready"
     project = await _load_project(db, version.project_id, current_user.id)
@@ -4473,6 +4492,7 @@ async def save_version(
     return VersionSummary(
         id=version.id,
         version_no=version.version_no,
+        confirmed_no=version.confirmed_no,
         label=version.label,
         created_at=version.created_at,
         acceptance_status=version.acceptance_status,
@@ -4504,6 +4524,39 @@ async def list_project_drafts(
             for item in snapshot.list_commits(limit=limit)
         ],
     )
+
+
+@router.post(
+    "/projects/{project_id}/workspace/reconcile",
+    response_model=WorkspaceReconcileOut,
+)
+async def reconcile_project_workspace(
+    project_id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> WorkspaceReconcileOut:
+    """手动触发项目对账（启动自检同一套检测）：只报告并登记审计，不修不改写。"""
+    await _load_project(db, project_id, current_user.id)
+    snapshot = _snapshot_for(current_user.id, project_id)
+    if not (snapshot.repo_dir / ".git").exists():
+        raise AppError(error_codes.ARTIFACT_SNAPSHOT_MISSING, details={"project_id": project_id})
+    versions = (
+        await db.execute(
+            select(Studio_versions).where(
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+            )
+        )
+    ).scalars().all()
+    result = await workspace_selfcheck.reconcile_project(
+        db,
+        snapshot=snapshot,
+        versions=versions,
+        user_id=current_user.id,
+        project_id=project_id,
+    )
+    await _commit(db)
+    return WorkspaceReconcileOut(project_id=project_id, **result)
 
 
 @router.get(
