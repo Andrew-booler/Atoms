@@ -18,5 +18,7 @@ class Projects(Base):
     status: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     current_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     preview_ready: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    #: 2.0 工作区状态（ready/degraded/missing），供前端提示与对账使用。
+    workspace_state: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     created_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now)
     updated_at: Mapped[Optional[PyDateTime]] = mapped_column(DateTime(timezone=True), default=PyDateTime.now, onupdate=PyDateTime.now)

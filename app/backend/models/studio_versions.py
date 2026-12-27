@@ -1,7 +1,7 @@
 from datetime import datetime as PyDateTime
 from typing import Optional
 
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.database import Base
@@ -17,7 +17,15 @@ class Studio_versions(Base):
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     label: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     plan_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    artifact_html: Mapped[str] = mapped_column(Text, nullable=False)
+    # 2.0：产物正文存于 Git 仓库，数据库只存目录、指针与审计元数据（不存 artifact_html）。
+    commit_sha: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    tag: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    tree_digest: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    snapshot_bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    entry_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    snapshot_state: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    snapshot_reused: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     # Phase 18：版本与变更单、父版本及生成语义的关联字段（旧版本可为空）。
     iteration_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
     parent_version_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)

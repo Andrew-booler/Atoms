@@ -152,6 +152,31 @@ _STAGE_TEXT: Dict[str, Tuple[str, str]] = {
 
 
 # ---------- Helpers ----------
+def _commit_artifact_to_git(
+    user_id: str, project_id: int, version_no: int, html: str
+) -> Dict[str, Any]:
+    """把产物写入项目 Git 仓库（commit + tag + 当前 ref），返回版本行的快照字段。
+
+    数据库只存目录/指针/审计元数据，正文以 Git 为权威。
+    """
+    from core.workspace import project_repo_dir, resolve_artifact_root
+    from services.snapshot import SnapshotService, content_sha256
+
+    repo = project_repo_dir(resolve_artifact_root(), user_id, project_id)
+    snapshot = SnapshotService(repo)
+    snapshot.init_repo()
+    tag = f"v{version_no}"
+    commit_sha, tree_digest = snapshot.commit_and_tag(html, tag)
+    return {
+        "commit_sha": commit_sha,
+        "tag": tag,
+        "tree_digest": tree_digest,
+        "snapshot_bytes": len(html.encode("utf-8")),
+        "entry_path": "src/index.html",
+        "content_sha256": content_sha256(html),
+    }
+
+
 def _config_id(profile: Optional[str]) -> Optional[int]:
     """前端把用户自选配置的 id 作为 profile 传入；非法值按未指定处理。"""
     if not profile:
@@ -1289,9 +1314,17 @@ async def create_project(
         status="active",
         current_version=0,
         preview_ready=False,
+        workspace_state="ready",
     )
     db.add(project)
     await _commit(db)
+
+    # 2.0：每项目一个 Git 仓库，建项目即初始化工作副本（草稿分支）。
+    from core.workspace import project_repo_dir, resolve_artifact_root
+    from services.snapshot import SnapshotService
+
+    repo = project_repo_dir(resolve_artifact_root(), current_user.id, project.id)
+    SnapshotService(repo).init_repo()
     return await _summary(db, project)
 
 
@@ -1330,7 +1363,7 @@ async def get_project(
     if versions and project.current_version:
         for row in versions:
             if row.version_no == project.current_version:
-                current_artifact = row.artifact_html
+                current_artifact = version_detail.read_version_artifact(row)
                 break
 
     return ProjectDetail(
@@ -3176,9 +3209,15 @@ async def artifact(
                 version_no=next_no,
                 label=label,
                 plan_summary=plan_summary,
-                artifact_html=artifact_html,
                 **version_fields(iteration),
             )
+            # 2.0：产物写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
+            snapshot_fields = _commit_artifact_to_git(
+                current_user.id, project_id, next_no, artifact_html
+            )
+            for field, value in snapshot_fields.items():
+                setattr(version, field, value)
+            version.snapshot_state = "ready"
             version.feature_snapshot = dumps_json(feature_snapshot)
             db.add(version)
             await db.flush()

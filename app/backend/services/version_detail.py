@@ -5,9 +5,11 @@
 """
 from typing import Any, Dict, Optional, Tuple
 
+from core.workspace import project_repo_dir, resolve_artifact_root
 from models.studio_iterations import loads_json
 from services import artifact_contract
 from services.feature_contract import diff_features
+from services.snapshot import SnapshotService
 
 SNAPSHOT_STORED = "stored"
 SNAPSHOT_MISSING = "missing"
@@ -15,6 +17,18 @@ SNAPSHOT_MISSING = "missing"
 DIFF_NO_PREVIOUS = "no_previous_version"
 DIFF_CURRENT_MISSING = "current_snapshot_missing"
 DIFF_PREVIOUS_MISSING = "previous_snapshot_missing"
+
+
+def read_version_artifact(version: Any) -> Optional[str]:
+    """从 Git 仓库读版本入口文件；无 tag 或读取失败返回 None（前端显式标记缺失）。"""
+    tag = getattr(version, "tag", None)
+    if not tag:
+        return None
+    try:
+        repo = project_repo_dir(resolve_artifact_root(), version.user_id, version.project_id)
+        return SnapshotService(repo).read_entry(tag)
+    except Exception:  # noqa: BLE001 - 快照缺失/损坏按 missing 返回，不阻断版本详情
+        return None
 
 
 def stored_snapshot(version: Any) -> Optional[Dict[str, Any]]:
@@ -83,7 +97,7 @@ def build_version_detail(
         "created_at": version.created_at,
         "acceptance_status": getattr(version, "acceptance_status", None),
         "plan_summary": plan_summary,
-        "artifact_html": version.artifact_html,
+        "artifact_html": read_version_artifact(version),
         "change_kind": version.change_kind
         or (iteration.change_kind if iteration is not None else None),
         "generation_mode": version.generation_mode

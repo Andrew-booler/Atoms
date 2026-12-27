@@ -8,6 +8,7 @@ exclude = [
     "logs",
     "htmlcov",
     "alembic/versions",
+    "alembic/legacy_1x",
     "lambda_handler.py",
 ]
 

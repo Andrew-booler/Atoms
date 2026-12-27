@@ -7,6 +7,18 @@
     "branches": 78,
     "lines": 88
   },
+  "core/bootstrap.py": {
+    "branches": 100,
+    "lines": 94
+  },
+  "core/release.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "core/workspace.py": {
+    "branches": 83,
+    "lines": 91
+  },
   "core/database.py": {
     "branches": 0,
     "lines": 17
@@ -160,8 +172,8 @@
     "lines": 100
   },
   "services/database.py": {
-    "branches": 0,
-    "lines": 36
+    "branches": 66,
+    "lines": 63
   },
   "services/execution.py": {
     "branches": 70,
@@ -178,6 +190,14 @@
   "services/mcp_client.py": {
     "branches": 87,
     "lines": 91
+  },
+  "services/mock_provider.py": {
+    "branches": 100,
+    "lines": 100
+  },
+  "services/snapshot.py": {
+    "branches": 59,
+    "lines": 82
   },
   "services/model_narrative.py": {
     "branches": 91,
