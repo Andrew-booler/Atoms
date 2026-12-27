@@ -91,7 +91,7 @@ async def test_integration_04_artifact_replay_idempotent(client):
     assert r1.status_code == 200 and r2.status_code == 200
 
     v1, v2 = r1.json()["version"], r2.json()["version"]
-    assert v1["version_no"] == v2["version_no"] == 1
+    assert v1["internal_version_no"] == v2["internal_version_no"] == 1
     assert v1["id"] == v2["id"]
     assert r2.json()["artifact_html"] == r1.json()["artifact_html"]
 
@@ -131,7 +131,7 @@ async def test_integration_05_restore_idempotent(client):
         version_id_1 = await conn.scalar(
             select(host.studio.Studio_versions.id)
             .where(host.studio.Studio_versions.project_id == pid)
-            .order_by(host.studio.Studio_versions.version_no.asc())
+            .order_by(host.studio.Studio_versions.internal_version_no.asc())
             .limit(1)
         )
 
@@ -356,6 +356,9 @@ async def test_integration_12_revision_creates_new_version(client):
     )
     assert first.status_code == 200
     base_id = first.json()["version"]["id"]
+    saved_base = await client.post(f"{API}/versions/{base_id}/save")
+    assert saved_base.status_code == 200, saved_base.text
+    assert saved_base.json()["tag"] == "v1"
 
     note = "把标题改成红色"
     rev_outline = (await client.post(
@@ -391,7 +394,7 @@ async def test_integration_12_revision_creates_new_version(client):
     )
     assert confirmed.status_code == 200
     data = confirmed.json()
-    assert data["version"]["version_no"] == 2
+    assert data["version"]["internal_version_no"] == 2
     assert "迭代自 v1" in data["version"]["label"]
     assert data["generation_mode"] == "fallback"
 
@@ -435,7 +438,7 @@ async def test_integration_13_edit_artifact_route(client):
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["version"]["version_no"] == 2
+    assert data["version"]["internal_version_no"] == 2
     assert data["artifact_html"] == edited_html
     assert "加了标题" in data["version"]["label"]
 

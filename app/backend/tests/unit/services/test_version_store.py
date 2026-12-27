@@ -21,7 +21,7 @@ def test_tag_name_uses_confirmed_no():
 
 def test_save_version_requires_commit(tmp_path):
     svc = _service(tmp_path)
-    version = SimpleNamespace(id=7, version_no=1, confirmed_no=None, commit_sha=None, tag=None)
+    version = SimpleNamespace(id=7, internal_version_no=1, confirmed_no=None, commit_sha=None, tag=None)
     with pytest.raises(AppError) as exc_info:
         version_store.save_version(svc, version, 1)
     assert exc_info.value.code == error_codes.ARTIFACT_SNAPSHOT_MISSING
@@ -32,7 +32,7 @@ def test_save_version_names_tag_by_confirmation_order_not_draft_no(tmp_path):
     """第 7 条草稿提交第一次存为版本：版本号 v1，不沿用草稿行号。"""
     svc = _service(tmp_path)
     commit_sha, _ = svc.commit("<html>first</html>")
-    version = SimpleNamespace(id=1, version_no=7, confirmed_no=None, commit_sha=commit_sha, tag=None)
+    version = SimpleNamespace(id=1, internal_version_no=7, confirmed_no=None, commit_sha=commit_sha, tag=None)
 
     saved = version_store.save_version(svc, version, 1)
 
@@ -49,7 +49,7 @@ def test_save_version_names_tag_by_confirmation_order_not_draft_no(tmp_path):
 def test_save_version_is_idempotent_for_same_commit(tmp_path):
     svc = _service(tmp_path)
     commit_sha, _ = svc.commit("<html>first</html>")
-    version = SimpleNamespace(id=1, version_no=1, confirmed_no=None, commit_sha=commit_sha, tag=None)
+    version = SimpleNamespace(id=1, internal_version_no=1, confirmed_no=None, commit_sha=commit_sha, tag=None)
     version_store.save_version(svc, version, 1)
     version.tag = "v1"
     version.confirmed_no = 1
@@ -64,7 +64,7 @@ def test_save_version_is_idempotent_for_same_commit(tmp_path):
 def test_save_version_refuses_to_move_existing_tag(tmp_path):
     svc = _service(tmp_path)
     original, _ = svc.commit("<html>original</html>")
-    version = SimpleNamespace(id=1, version_no=1, confirmed_no=None, commit_sha=original, tag=None)
+    version = SimpleNamespace(id=1, internal_version_no=1, confirmed_no=None, commit_sha=original, tag=None)
     version_store.save_version(svc, version, 1)
 
     rewritten, _ = svc.commit("<html>rewritten</html>")
@@ -86,7 +86,7 @@ def test_save_version_skips_tag_name_occupied_by_legacy_tag(tmp_path):
     svc.create_tag("v1")
 
     new_commit, _ = svc.commit("<html>new</html>")
-    version = SimpleNamespace(id=2, version_no=2, confirmed_no=None, commit_sha=new_commit, tag=None)
+    version = SimpleNamespace(id=2, internal_version_no=2, confirmed_no=None, commit_sha=new_commit, tag=None)
 
     saved = version_store.save_version(svc, version, 1)
 

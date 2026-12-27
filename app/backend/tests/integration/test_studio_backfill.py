@@ -23,20 +23,20 @@ async def _seed_legacy_versions(project_id: int) -> list[int]:
             Studio_versions(
                 user_id=host.TEST_USER_ID,
                 project_id=project_id,
-                version_no=1,
+                internal_version_no=1,
                 label="首版",
             ),
             Studio_versions(
                 user_id=host.TEST_USER_ID,
                 project_id=project_id,
-                version_no=2,
+                internal_version_no=2,
                 label="改标题",
                 revision_note="把标题改成红色",
             ),
             Studio_versions(
                 user_id=host.TEST_USER_ID,
                 project_id=project_id,
-                version_no=3,
+                internal_version_no=3,
                 label="加功能",
             ),
         ]

@@ -97,20 +97,30 @@ async def test_project_overview_and_artifact_digest(client, monkeypatch):
     assert digest.status_code == 200, digest.text
     output = digest.json()["output"]
     assert output["available"] is True
-    assert output["version_no"] == 1
+    assert output["version_tag"] is None
     assert output["bytes"] > 0
     assert len(output["sha256_16"]) == 16
     assert output["has_doctype"] is True
 
-    # current_version 存的是版本序号而非版本记录 id；换一个需求触发第二轮，必须取到 version_no=2。
+    # 显式存为版本后，工具输出改用 tag 作为版本标识（不再暴露内部行号）。
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    first_version_id = detail["versions"][0]["id"]
+    saved = await client.post(f"{API}/versions/{first_version_id}/save")
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["tag"] == "v1"
+    tagged = (await _run_tool(client, project_id, "artifact_digest")).json()["output"]
+    assert tagged["version_tag"] == "v1"
+    assert "internal_version_no" not in tagged
+
+    # 当前指针存的是内部行号而非版本记录 id；换一个需求触发第二轮，取到最新草稿内容。
     await _build_artifact(client, project_id, "新的第三轮")
     second = (await _run_tool(client, project_id, "artifact_digest")).json()["output"]
     assert second["available"] is True
-    assert second["version_no"] == 2
+    assert second["version_tag"] is None
 
     history = await _run_tool(client, project_id, "version_history", {"limit": 2})
     assert history.status_code == 200, history.text
-    assert [item["version_no"] for item in history.json()["output"]["versions"]] == [2, 1]
+    assert [item["tag"] for item in history.json()["output"]["versions"]] == [None, "v1"]
 
 
 async def test_tool_errors_are_normalized(client, monkeypatch):

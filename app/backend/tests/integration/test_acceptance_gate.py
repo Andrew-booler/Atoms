@@ -121,6 +121,7 @@ async def _seed_passed_report(project_id: int, version_id: int) -> None:
                 project_id=project_id,
                 iteration_id=version.iteration_id,
                 version_id=version_id,
+                content_sha256=version.content_sha256,
                 status="passed",
                 assertions_json=json.dumps(
                     [item.model_dump() for item in assertions], ensure_ascii=False
@@ -256,7 +257,7 @@ async def test_label_only_patch_is_rejected_by_differential(client, monkeypatch)
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
     assert detail["project"]["current_version"] == 1
     assert len(detail["versions"]) == 2
-    draft = next(item for item in detail["versions"] if item["version_no"] == 2)
+    draft = next(item for item in detail["versions"] if item["internal_version_no"] == 2)
     assert draft["acceptance_status"] == "failed"
 
 
@@ -284,6 +285,6 @@ async def test_manual_edit_is_verified_against_inherited_contract(client, monkey
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["version"]["acceptance_status"] == "passed"
-    assert body["project"]["current_version"] == body["version"]["version_no"]
+    assert body["project"]["current_version"] == body["version"]["internal_version_no"]
     reports = await _reports(body["version"]["id"])
     assert [row.status for row in reports] == ["passed"]

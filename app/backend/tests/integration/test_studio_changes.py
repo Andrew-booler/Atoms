@@ -529,7 +529,7 @@ async def test_changes_rejects_cross_user_base_version(client, other_headers):
         foreign = Studio_versions(
             user_id=host.OTHER_USER_ID,
             project_id=project_id,
-            version_no=99,
+            internal_version_no=99,
             label="v99",
         )
         session.add(foreign)
@@ -1185,7 +1185,7 @@ async def test_section_patch_identical_output_is_failure_not_fake_version(client
     )
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["generation_mode"] == "fallback"
-    assert confirmed.json()["version"]["version_no"] == 2
+    assert confirmed.json()["version"]["internal_version_no"] == 2
 
 
 async def test_section_patch_retries_once_then_succeeds_when_output_changes(client):

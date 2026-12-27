@@ -203,7 +203,7 @@ async def test_directed_script_repair_passes_and_keeps_regression(client, monkey
     assert revised.status_code == 200, revised.text
     body = revised.json()
     assert body["version"]["acceptance_status"] == "passed"
-    assert body["project"]["current_version"] == body["version"]["version_no"]
+    assert body["project"]["current_version"] == body["version"]["internal_version_no"]
     assert "FIXED_SCRIPT" in body["artifact_html"]
 
     version_id = body["version"]["id"]

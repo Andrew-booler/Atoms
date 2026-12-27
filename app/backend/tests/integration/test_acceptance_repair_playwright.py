@@ -198,7 +198,7 @@ async def test_real_playwright_style_repair_passes_and_keeps_regression(client, 
     assert revised.status_code == 200, revised.text
     body = revised.json()
     assert body["version"]["acceptance_status"] == "passed"
-    assert body["project"]["current_version"] == body["version"]["version_no"]
+    assert body["project"]["current_version"] == body["version"]["internal_version_no"]
     assert "!important" in body["artifact_html"]
     assert "function noop" in body["artifact_html"]
 
@@ -260,7 +260,7 @@ async def test_real_playwright_breakout_patch_returns_409_and_never_publishes(cl
     assert revised.status_code == 409, revised.text
     assert revised.json()["code"] == "STUDIO_ACCEPTANCE_FAILED"
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
-    assert detail["project"]["current_version"] != detail["versions"][0]["version_no"]
+    assert detail["project"]["current_version"] != detail["versions"][0]["internal_version_no"]
     version_id = detail["versions"][0]["id"]
     assert detail["versions"][0]["acceptance_status"] == "failed"
 

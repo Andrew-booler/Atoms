@@ -72,7 +72,7 @@ async def test_version_detail_includes_contract_and_diff(client):
         "首页",
     ]
     assert body["previous_version"]["id"] == first["version"]["id"]
-    assert body["previous_version"]["version_no"] == 1
+    assert body["previous_version"]["internal_version_no"] == 1
     assert body["feature_diff_reason"] is None
     assert [item["label"] for item in body["feature_diff"]["added"]] == ["夜间模式"]
     assert [item["label"] for item in body["feature_diff"]["removed"]] == ["导出报表"]
@@ -85,7 +85,7 @@ async def test_version_detail_legacy_missing_snapshot_is_explicit(client):
         legacy = Studio_versions(
             user_id=host.TEST_USER_ID,
             project_id=project_id,
-            version_no=1,
+            internal_version_no=1,
             label="旧版本",
         )
         session.add(legacy)

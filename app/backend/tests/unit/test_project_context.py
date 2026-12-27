@@ -34,7 +34,7 @@ def test_artifact_summary_never_contains_html():
     summary = ctx.format_artifact_summary(
         {
             "available": True,
-            "version_no": 3,
+            "version_tag": "v3",
             "bytes": 4096,
             "headings": 7,
             "sha256_16": "abcdef0123456789",

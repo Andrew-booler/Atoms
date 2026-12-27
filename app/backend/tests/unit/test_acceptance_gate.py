@@ -36,11 +36,13 @@ class Version:
     def __init__(self, version_id: int = 2):
         self.id = version_id
         self.acceptance_status = None
+        self.content_sha256 = "sha-child"
 
 
 class ParentVersion:
     def __init__(self):
         self.id = 1
+        self.content_sha256 = "sha-parent"
         self.feature_snapshot = json.dumps(
             {
                 "version": 1,
@@ -85,8 +87,9 @@ class FakeRunner:
 
 
 class ParentReport:
-    def __init__(self, assertions):
+    def __init__(self, assertions, content_sha256: str = "sha-parent"):
         self.status = "passed"
+        self.content_sha256 = content_sha256
         self.assertions_json = json.dumps([item.model_dump() for item in assertions], ensure_ascii=False)
 
 
@@ -138,6 +141,7 @@ async def test_passed_assertions_allow_and_persist_report():
     assert report.project_id == 101
     assert report.iteration_id == 9
     assert report.version_id == 2
+    assert report.content_sha256 == "sha-child"
     assert json.loads(report.assertions_json)
     assert "html" not in report.assertions_json.lower()
     assert acceptance.gate_error(outcome) is None
@@ -208,7 +212,24 @@ async def test_parent_assertions_are_loaded_from_report():
         requirement="做一个 2048 游戏", parent_version=ParentVersion()
     )
     loaded = await acceptance.load_parent_assertions(
-        FakeDb(parent_report=ParentReport(parent_assertions)), user_id="u1", version_id=1
+        FakeDb(parent_report=ParentReport(parent_assertions)),
+        user_id="u1",
+        parent_version=ParentVersion(),
     )
     assert [item.id for item in loaded] == [item.id for item in parent_assertions]
     assert all(item.origin == "regression" for item in loaded)
+
+
+async def test_parent_assertions_are_not_reused_when_content_sha_differs():
+    """N1：报告指纹与父版本内容不一致时不再复用回归断言。"""
+    parent_assertions = acceptance_assertions.derive_assertions(
+        requirement="做一个 2048 游戏", parent_version=ParentVersion()
+    )
+    loaded = await acceptance.load_parent_assertions(
+        FakeDb(
+            parent_report=ParentReport(parent_assertions, content_sha256="sha-other")
+        ),
+        user_id="u1",
+        parent_version=ParentVersion(),
+    )
+    assert loaded == []

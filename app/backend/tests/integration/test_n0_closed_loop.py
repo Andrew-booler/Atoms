@@ -42,24 +42,22 @@ async def test_n0_closed_loop_create_generate_version_preview(client):
     built = await _generate(client, project_id, requirement)
     generated_html = built["artifact_html"]
     version_id = built["version"]["id"]
-    version_no = built["version"]["version_no"]
+    internal_no = built["version"]["internal_version_no"]
     assert generated_html and "<html" in generated_html
-    assert version_no == 1
-    # 草稿不占版本号：生成后没有 confirmed_no，也没有 tag。
-    assert built["version"]["confirmed_no"] is None
+    assert internal_no == 1
+    # 草稿不占版本号：生成后没有 tag，也没有对外版本标识。
     assert built["version"]["tag"] is None
 
     # 生成只产生草稿提交，不打版本 tag：版本层要用户显式“存为版本”。
     draft_detail = await client.get(f"{API}/versions/{version_id}")
     assert draft_detail.status_code == 200, draft_detail.text
     assert draft_detail.json()["tag"] is None
-    assert draft_detail.json()["confirmed_no"] is None
+    assert draft_detail.json()["internal_version_no"] == 1
     assert draft_detail.json()["artifact_html"] == generated_html
 
-    # 显式“存为版本”后才拿到版本号、不可变 tag 与版本层指针。
+    # 显式“存为版本”后才拿到版本标识（tag）与版本层指针。
     saved = await client.post(f"{API}/versions/{version_id}/save")
     assert saved.status_code == 200, saved.text
-    assert saved.json()["confirmed_no"] == 1
     assert saved.json()["tag"] == "v1"
     assert saved.json()["on_mainline"] is True
 
@@ -68,7 +66,7 @@ async def test_n0_closed_loop_create_generate_version_preview(client):
     assert detail.status_code == 200, detail.text
     assert detail.json()["artifact_html"] == generated_html
     assert detail.json()["tag"] == "v1"
-    assert detail.json()["confirmed_no"] == 1
+    assert "confirmed_no" not in detail.json()
 
     # 草稿层一次用户动作一次提交，并标出是否在当前主线上。
     drafts = await client.get(f"{API}/projects/{project_id}/drafts")
@@ -82,8 +80,8 @@ async def test_n0_closed_loop_create_generate_version_preview(client):
     assert project.status_code == 200
     assert project.json()["current_artifact"] == generated_html
     assert project.json()["versions"][0]["tag"] == "v1"
-    assert project.json()["versions"][0]["confirmed_no"] == 1
     assert project.json()["versions"][0]["on_mainline"] is True
+    assert project.json()["project"]["current_version_tag"] == "v1"
 
     # 数据库不存正文：模型没有该字段，物理表也没有该列。
     assert not hasattr(Studio_versions, "artifact_html")
@@ -107,8 +105,8 @@ async def test_n0_save_version_twice_is_idempotent(client):
     first = await client.post(f"{API}/versions/{built['version']['id']}/save")
     second = await client.post(f"{API}/versions/{built['version']['id']}/save")
     assert first.status_code == 200 and second.status_code == 200
-    assert first.json()["tag"] == second.json()["tag"]
-    assert first.json()["confirmed_no"] == second.json()["confirmed_no"] == 1
+    assert first.json()["tag"] == second.json()["tag"] == "v1"
+    assert first.json()["internal_version_no"] == second.json()["internal_version_no"] == 1
 
 
 async def test_n0_version_no_follows_confirmation_order(client):
@@ -119,24 +117,21 @@ async def test_n0_version_no_follows_confirmation_order(client):
         for requirement in ("做演示页A", "做演示页B", "做演示页C")
     ]
     for draft in drafts:
-        assert draft["version"]["confirmed_no"] is None
         assert draft["version"]["tag"] is None
+        assert "confirmed_no" not in draft["version"]
 
     first = await client.post(f"{API}/versions/{drafts[2]['version']['id']}/save")
     assert first.status_code == 200, first.text
-    assert first.json()["confirmed_no"] == 1
     assert first.json()["tag"] == "v1"
-    # 草稿行号仍是动作序（第 3 次动作），但版本号是确认序。
-    assert first.json()["version_no"] == 3
+    # 草稿行号仍是动作序（第 3 次动作），但对外版本标识是确认序打出的 tag。
+    assert first.json()["internal_version_no"] == 3
 
     second = await client.post(f"{API}/versions/{drafts[0]['version']['id']}/save")
     assert second.status_code == 200, second.text
-    assert second.json()["confirmed_no"] == 2
     assert second.json()["tag"] == "v2"
-    assert second.json()["version_no"] == 1
+    assert second.json()["internal_version_no"] == 1
 
     detail = await client.get(f"{API}/versions/{drafts[2]['version']['id']}")
-    assert detail.json()["confirmed_no"] == 1
     assert detail.json()["tag"] == "v1"
 
 
@@ -201,7 +196,8 @@ async def test_n0_restore_is_revertible_and_keeps_versions(client):
         json={"version_id": first["version"]["id"]},
     )
     assert restored.status_code == 200, restored.text
-    assert restored.json()["current_version"] == first["version"]["version_no"]
+    assert restored.json()["current_version"] == first["version"]["internal_version_no"]
+    assert restored.json()["current_version_tag"] == "v1"
     detail = await client.get(f"{API}/versions/{first['version']['id']}")
     assert detail.json()["artifact_html"] == first["artifact_html"]
 
@@ -211,7 +207,8 @@ async def test_n0_restore_is_revertible_and_keeps_versions(client):
         json={"version_id": second["version"]["id"]},
     )
     assert undone.status_code == 200, undone.text
-    assert undone.json()["current_version"] == second["version"]["version_no"]
+    assert undone.json()["current_version"] == second["version"]["internal_version_no"]
+    assert undone.json()["current_version_tag"] == "v2"
     back = await client.get(f"{API}/versions/{second['version']['id']}")
     assert back.json()["artifact_html"] == second["artifact_html"]
 

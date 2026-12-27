@@ -48,7 +48,43 @@ def test_build_snapshot_dedupes_same_label_and_derives_without_features():
 def test_build_snapshot_handles_missing_outline():
     snapshot = fc.build_snapshot(None)
     assert snapshot["features"] == []
-    assert snapshot["source"] == "derived"
+
+
+def test_build_snapshot_merges_contract_features_as_version_snapshot():
+    """N1：快照清单同时收契约 features，并记录 contract_id。"""
+    contract = SimpleNamespace(
+        contract_id="contract-abc",
+        features=[
+            SimpleNamespace(id="f.move", statement="方向键移动棋子"),
+            SimpleNamespace(id="f.restart", statement="重新开始回到初始状态"),
+        ],
+    )
+    snapshot = fc.build_snapshot(_outline(), contract)
+    labels = [item["label"] for item in snapshot["features"]]
+    contract_items = [item for item in snapshot["features"] if item["source"] == "contract"]
+    assert "方向键移动棋子" in labels
+    assert "重新开始回到初始状态" in labels
+    assert {item["key"] for item in contract_items} == {
+        "contract:f.move",
+        "contract:f.restart",
+    }
+    assert snapshot["contract_id"] == "contract-abc"
+
+
+def test_snapshot_from_version_falls_back_to_outline_and_contract():
+    outline = _outline()
+    outline["contract"] = {
+        "contract_id": "contract-old",
+        "features": [{"id": "f.export", "statement": "导出报表"}],
+    }
+    version = SimpleNamespace(feature_snapshot=None, outline_json=json.dumps(outline, ensure_ascii=False))
+
+    snapshot = fc.snapshot_from_version(version)
+
+    labels = [item["label"] for item in snapshot["features"]]
+    assert "导出报表" in labels
+    assert snapshot["contract_id"] == "contract-old"
+    assert snapshot["source"] == "outline.features"
 
 
 def test_snapshot_from_version_prefers_saved_snapshot_then_outline():

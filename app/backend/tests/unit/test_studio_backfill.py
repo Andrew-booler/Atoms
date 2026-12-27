@@ -7,7 +7,7 @@ from services import studio_backfill
 def _version(**overrides):
     base = dict(
         id=1,
-        version_no=1,
+        internal_version_no=1,
         revision_note=None,
         outline_json=None,
         feature_snapshot=None,
@@ -20,17 +20,17 @@ def _version(**overrides):
 
 
 def test_infer_change_kind_is_deterministic():
-    assert studio_backfill.infer_change_kind(_version(version_no=1)) == "initial"
+    assert studio_backfill.infer_change_kind(_version(internal_version_no=1)) == "initial"
     assert (
-        studio_backfill.infer_change_kind(_version(version_no=2, revision_note="改标题"))
+        studio_backfill.infer_change_kind(_version(internal_version_no=2, revision_note="改标题"))
         == "revision"
     )
-    assert studio_backfill.infer_change_kind(_version(version_no=3)) == "feature"
+    assert studio_backfill.infer_change_kind(_version(internal_version_no=3)) == "feature"
 
 
 def test_iteration_fields_keep_unknown_values_empty():
-    version = _version(id=2, version_no=2, revision_note="改标题")
-    previous = _version(id=1, version_no=1)
+    version = _version(id=2, internal_version_no=2, revision_note="改标题")
+    previous = _version(id=1, internal_version_no=1)
 
     fields = studio_backfill.iteration_fields(version, previous, iteration_no=2)
 
@@ -48,11 +48,11 @@ def test_iteration_fields_keep_unknown_values_empty():
 def test_iteration_fields_keep_existing_parent_and_generation_mode():
     version = _version(
         id=5,
-        version_no=5,
+        internal_version_no=5,
         parent_version_id=3,
         generation_mode="section_patch",
     )
-    previous = _version(id=4, version_no=4)
+    previous = _version(id=4, internal_version_no=4)
 
     fields = studio_backfill.iteration_fields(version, previous, iteration_no=5)
 

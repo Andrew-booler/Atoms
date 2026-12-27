@@ -35,11 +35,13 @@ class Version:
     def __init__(self, version_id: int = 2):
         self.id = version_id
         self.acceptance_status = None
+        self.content_sha256 = "sha-child"
 
 
 class ParentVersion:
     def __init__(self):
         self.id = 1
+        self.content_sha256 = "sha-parent"
         self.feature_snapshot = json.dumps(
             {
                 "version": 1,
@@ -84,6 +86,7 @@ class FakeRunner:
 class ParentReport:
     def __init__(self, assertions):
         self.status = "passed"
+        self.content_sha256 = "sha-parent"
         self.assertions_json = json.dumps(
             [item.model_dump() for item in assertions], ensure_ascii=False
         )

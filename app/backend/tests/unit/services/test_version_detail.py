@@ -9,7 +9,7 @@ def _version(**overrides):
     base = dict(
         id=1,
         project_id=10,
-        version_no=1,
+        internal_version_no=1,
         label="第一版",
         created_at=None,
         plan_summary=None,
@@ -54,25 +54,25 @@ def test_stored_snapshot_requires_persisted_shape():
 
 def test_feature_diff_uses_stored_snapshots_only():
     previous = _version(
-        id=1, version_no=1, feature_snapshot=json.dumps(_snapshot("记录饮水量", "导出报表"))
+        id=1, internal_version_no=1, feature_snapshot=json.dumps(_snapshot("记录饮水量", "导出报表"))
     )
     current = _version(
-        id=2, version_no=2, feature_snapshot=json.dumps(_snapshot("记录饮水量", "夜间模式"))
+        id=2, internal_version_no=2, feature_snapshot=json.dumps(_snapshot("记录饮水量", "夜间模式"))
     )
 
     diff, reason = version_detail.build_feature_diff(current, previous)
     assert reason is None
     assert diff["previous_version_id"] == 1
-    assert diff["previous_version_no"] == 1
+    assert diff["previous_version_tag"] is None
     assert [item["label"] for item in diff["added"]] == ["夜间模式"]
     assert [item["label"] for item in diff["removed"]] == ["导出报表"]
     assert diff["kept_count"] == 1
 
 
 def test_feature_diff_reports_missing_snapshot_without_recompute():
-    previous = _version(id=1, version_no=1)
-    current_with_snapshot = _version(id=2, version_no=2, feature_snapshot=json.dumps(_snapshot("首页")))
-    current_without_snapshot = _version(id=2, version_no=2)
+    previous = _version(id=1, internal_version_no=1)
+    current_with_snapshot = _version(id=2, internal_version_no=2, feature_snapshot=json.dumps(_snapshot("首页")))
+    current_without_snapshot = _version(id=2, internal_version_no=2)
 
     assert version_detail.build_feature_diff(current_without_snapshot, previous) == (
         None,
@@ -92,7 +92,7 @@ def test_build_version_detail_exposes_iteration_and_generation_fields():
     outline = {"title": "饮水", "sections": [{"name": "首页", "blocks": []}]}
     version = _version(
         id=2,
-        version_no=2,
+        internal_version_no=2,
         label="加夜间模式",
         outline_json=json.dumps(outline, ensure_ascii=False),
         feature_snapshot=json.dumps(_snapshot("记录饮水量", "夜间模式")),
@@ -105,7 +105,11 @@ def test_build_version_detail_exposes_iteration_and_generation_fields():
         plan_payload=lambda: {"summary": "做一个饮水追踪器"},
     )
     previous = _version(
-        id=1, version_no=1, feature_snapshot=json.dumps(_snapshot("记录饮水量")), label="第一版"
+        id=1,
+        internal_version_no=1,
+        tag="v1",
+        feature_snapshot=json.dumps(_snapshot("记录饮水量")),
+        label="第一版",
     )
 
     detail = version_detail.build_version_detail(version, iteration, previous)
@@ -118,12 +122,14 @@ def test_build_version_detail_exposes_iteration_and_generation_fields():
     assert detail["outline"] == outline
     assert detail["feature_snapshot_status"] == version_detail.SNAPSHOT_STORED
     assert detail["previous_version"]["id"] == 1
-    assert detail["feature_diff"]["previous_version_no"] == 1
+    assert detail["previous_version"]["internal_version_no"] == 1
+    assert detail["previous_version"]["tag"] == "v1"
+    assert detail["feature_diff"]["previous_version_tag"] == "v1"
     assert detail["feature_diff_reason"] is None
 
 
 def test_build_version_detail_marks_legacy_missing_snapshot():
-    version = _version(id=3, version_no=3, feature_snapshot=None, outline_json=None)
+    version = _version(id=3, internal_version_no=3, feature_snapshot=None, outline_json=None)
     detail = version_detail.build_version_detail(version, None, None)
 
     assert detail["feature_snapshot"] is None

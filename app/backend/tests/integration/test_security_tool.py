@@ -55,14 +55,14 @@ async def test_security_scan_returns_structured_report(client, monkeypatch):
     assert response.status_code == 200, response.text
     output = response.json()["output"]
     assert output["available"] is True
-    assert output["version_no"] == 1
+    assert output["version_tag"] is None
     assert output["status"] == "findings"
     assert output["blocked"] is False
     assert output["summary"]["inline_scripts"] is True
     assert output["summary"]["missing_csp"] is True
     rules = {item["rule"] for item in output["findings"]}
     assert {"inline_script", "missing_csp"} <= rules
-    assert output["source"] == "version:1"
+    assert output["source"] == "version:draft"
 
 
 async def test_security_scan_without_artifact(client, monkeypatch):

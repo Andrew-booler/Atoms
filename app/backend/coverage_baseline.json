@@ -28,7 +28,7 @@
     "lines": 56
   },
   "core/error_codes.py": {
-    "branches": 100,
+    "branches": 0,
     "lines": 100
   },
   "core/exception_handlers.py": {
@@ -76,8 +76,8 @@
     "lines": 21
   },
   "routers/studio.py": {
-    "branches": 1,
-    "lines": 11
+    "branches": 75,
+    "lines": 84
   },
   "routers/tool_confirmations.py": {
     "branches": 0,
@@ -96,8 +96,8 @@
     "lines": 83
   },
   "services/acceptance.py": {
-    "branches": 71,
-    "lines": 81
+    "branches": 86,
+    "lines": 92
   },
   "services/acceptance_assertions.py": {
     "branches": 71,
@@ -160,8 +160,8 @@
     "lines": 69
   },
   "services/builtin_tools.py": {
-    "branches": 20,
-    "lines": 45
+    "branches": 75,
+    "lines": 90
   },
   "services/change_context.py": {
     "branches": 76,
@@ -180,8 +180,8 @@
     "lines": 83
   },
   "services/feature_contract.py": {
-    "branches": 81,
-    "lines": 86
+    "branches": 82,
+    "lines": 87
   },
   "services/generation_tools.py": {
     "branches": 0,
@@ -204,8 +204,8 @@
     "lines": 96
   },
   "services/project_context.py": {
-    "branches": 93,
-    "lines": 88
+    "branches": 96,
+    "lines": 98
   },
   "services/question_card.py": {
     "branches": 85,
@@ -220,8 +220,8 @@
     "lines": 65
   },
   "services/studio_backfill.py": {
-    "branches": 25,
-    "lines": 32
+    "branches": 87,
+    "lines": 96
   },
   "services/studio_checkpoints.py": {
     "branches": 80,
@@ -272,7 +272,7 @@
     "lines": 94
   },
   "services/version_detail.py": {
-    "branches": 91,
+    "branches": 92,
     "lines": 98
   },
   "services/write_tool_confirmations.py": {

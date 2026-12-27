@@ -181,6 +181,7 @@ async def test_acceptance_report_api_returns_assertions_and_evidence(client, mon
     assert len(body["reports"]) == 1
     report = body["reports"][0]
     assert report["status"] == "passed"
+    assert report["content_sha256"], "报告必须绑定产物内容指纹"
     assert report["attempt"] == 1
     assert report["retry_of_report_id"] is None
     assert report["assertions"], "报告必须包含断言"
@@ -220,7 +221,7 @@ async def test_failed_acceptance_retries_once_with_evidence_then_passes(client, 
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["version"]["acceptance_status"] == "passed"
-    assert body["project"]["current_version"] == body["version"]["version_no"]
+    assert body["project"]["current_version"] == body["version"]["internal_version_no"]
     reports = await _reports(body["version"]["id"])
     assert [row.status for row in reports] == ["passed", "failed"]
     assert [row.attempt for row in reports] == [2, 1]
@@ -250,10 +251,13 @@ async def test_failed_decision_requires_confirmation_and_audits_risk_publish(cli
     decision = confirmed.json()
     assert decision["action"] == "risk_publish"
     assert decision["version_id"] == version_id
-    assert decision["project_current_version"] == decision["version_no"]
+    # 草稿尚未“存为版本”，对外版本标识为空；指针已推进到该草稿内容。
+    assert decision["version_tag"] is None
+    assert decision["project_current_version_tag"] is None
+    assert "version_no" not in decision
 
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
-    assert detail["project"]["current_version"] == decision["version_no"]
+    assert detail["project"]["current_version"] == detail["versions"][0]["internal_version_no"]
     rows = await _decisions(version_id)
     assert len(rows) == 1
     assert rows[0].action == "risk_publish"
@@ -322,7 +326,7 @@ async def test_removing_regression_assertion_requires_confirmation_and_is_audite
     )
     assert confirmed.status_code == 200, confirmed.text
     body = confirmed.json()
-    assert body["project"]["current_version"] == body["version"]["version_no"]
+    assert body["project"]["current_version"] == body["version"]["internal_version_no"]
     reports = await _reports(body["version"]["id"])
     assert reports[0].status == "passed"
     deleted = json.loads(reports[0].deleted_assertions_json)
@@ -549,7 +553,7 @@ async def test_real_docker_preview_and_playwright_full_chain(client, monkeypatch
     assert revised.status_code == 200, revised.text
     revised_body = revised.json()
     assert revised_body["version"]["acceptance_status"] == "passed"
-    assert revised_body["project"]["current_version"] == revised_body["version"]["version_no"]
+    assert revised_body["project"]["current_version"] == revised_body["version"]["internal_version_no"]
     revised_reports = await _reports(revised_body["version"]["id"])
     assert revised_reports[0].status == "passed"
     assert revised_reports[0].runner == "playwright"
@@ -571,4 +575,4 @@ async def test_real_docker_preview_and_playwright_full_chain(client, monkeypatch
     failed_ids = {item["id"] for item in error["details"]["acceptance"]["failed"]}
     assert "score_expected" in failed_ids
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
-    assert detail["project"]["current_version"] == revised_body["version"]["version_no"]
+    assert detail["project"]["current_version"] == revised_body["version"]["internal_version_no"]

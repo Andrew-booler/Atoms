@@ -81,7 +81,7 @@ async def test_other_user_cannot_read_or_run_version(client, other_headers):
         version = Studio_versions(
             user_id=host.TEST_USER_ID,
             project_id=project_id,
-            version_no=1,
+            internal_version_no=1,
             label="v1",
             plan_summary="初始版本",
         )
