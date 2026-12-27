@@ -87,7 +87,6 @@ async def test_version_detail_legacy_missing_snapshot_is_explicit(client):
             project_id=project_id,
             version_no=1,
             label="旧版本",
-            artifact_html="<html><body>旧</body></html>",
         )
         session.add(legacy)
         await session.commit()

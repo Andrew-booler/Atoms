@@ -112,11 +112,45 @@ class SnapshotService:
         (src_dir / "index.html").write_text(html, encoding="utf-8")
         (self.repo_dir / SITE_JSON_PATH).write_text(site_json(), encoding="utf-8")
 
+    def _has_staged_changes(self) -> bool:
+        """暂存区是否有变更（git diff --cached --quiet：0=无差异，1=有差异）。"""
+        env = os.environ.copy()
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        env.pop("GIT_INDEX_FILE", None)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                f"core.hooksPath={_NO_HOOKS_DIR}",
+                "-c",
+                "core.autocrlf=false",
+                "-C",
+                str(self.repo_dir),
+                "diff",
+                "--cached",
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=self.timeout_ms / 1000.0,
+            check=False,
+        )
+        return result.returncode != 0
+
     def commit_draft(self) -> str:
-        """把工作副本提交到草稿分支，返回 commit_sha。"""
+        """把工作副本提交到草稿分支，返回 commit_sha。
+
+        内容与当前提交完全一致（同树）时不产生空提交，直接复用 HEAD 的提交，
+        由版本行通过 tag 绑定同一提交（见设计 §3.2 snapshot_reused）。
+        """
         _run_git(self.repo_dir, "add", "-A", timeout_ms=self.timeout_ms)
-        _run_git(self.repo_dir, "commit", "-q", "-m", COMMIT_MESSAGE, timeout_ms=self.timeout_ms)
-        return _run_git(self.repo_dir, "rev-parse", "HEAD", timeout_ms=self.timeout_ms)
+        if self._has_staged_changes():
+            _run_git(self.repo_dir, "commit", "-q", "-m", COMMIT_MESSAGE, timeout_ms=self.timeout_ms)
+        return self.head_sha()
 
     def create_tag(self, tag: str) -> None:
         _run_git(self.repo_dir, "tag", tag, timeout_ms=self.timeout_ms)

@@ -25,7 +25,6 @@ async def _seed_legacy_versions(project_id: int) -> list[int]:
                 project_id=project_id,
                 version_no=1,
                 label="首版",
-                artifact_html="<html><body>v1</body></html>",
             ),
             Studio_versions(
                 user_id=host.TEST_USER_ID,
@@ -33,14 +32,12 @@ async def _seed_legacy_versions(project_id: int) -> list[int]:
                 version_no=2,
                 label="改标题",
                 revision_note="把标题改成红色",
-                artifact_html="<html><body>v2</body></html>",
             ),
             Studio_versions(
                 user_id=host.TEST_USER_ID,
                 project_id=project_id,
                 version_no=3,
                 label="加功能",
-                artifact_html="<html><body>v3</body></html>",
             ),
         ]
         session.add_all(versions)

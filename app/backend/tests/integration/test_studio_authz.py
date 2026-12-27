@@ -84,7 +84,6 @@ async def test_other_user_cannot_read_or_run_version(client, other_headers):
             version_no=1,
             label="v1",
             plan_summary="初始版本",
-            artifact_html="<html><body>private</body></html>",
         )
         session.add(version)
         await session.commit()

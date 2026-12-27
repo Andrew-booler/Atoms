@@ -3542,9 +3542,15 @@ async def edit_artifact(
             version_no=next_no,
             label=label,
             plan_summary=base_version.plan_summary if base_version else "",
-            artifact_html=html,
             **version_fields(iteration),
         )
+        # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
+        snapshot_fields = _commit_artifact_to_git(
+            current_user.id, project_id, next_no, html
+        )
+        for field, value in snapshot_fields.items():
+            setattr(version, field, value)
+        version.snapshot_state = "ready"
         db.add(version)
         await db.flush()
         await iterations.set_result_version(
@@ -4005,9 +4011,15 @@ async def change(
             version_no=next_no,
             label=label,
             plan_summary=plan_summary,
-            artifact_html=artifact_html,
             **version_fields(iteration),
         )
+        # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
+        snapshot_fields = _commit_artifact_to_git(
+            current_user.id, project_id, next_no, artifact_html
+        )
+        for field, value in snapshot_fields.items():
+            setattr(version, field, value)
+        version.snapshot_state = "ready"
         version.feature_snapshot = dumps_json(feature_snapshot)
         db.add(version)
         await db.flush()
@@ -5014,13 +5026,17 @@ async def _resume_artifact(
         version_no=next_no,
         label=label,
         plan_summary=str(plan.get("summary") or iteration.summary or ""),
-        artifact_html=artifact_html,
         iteration_id=iteration.id,
         parent_version_id=iteration.parent_version_id,
         outline_json=dumps_json(outline),
         change_kind=iteration.change_kind,
         generation_mode=generation_mode,
     )
+    # 2.0：正文写入 Git（commit + tag + 当前 ref），数据库只存快照元数据。
+    snapshot_fields = _commit_artifact_to_git(user.id, project.id, next_no, artifact_html)
+    for field, value in snapshot_fields.items():
+        setattr(version, field, value)
+    version.snapshot_state = "ready"
     db.add(version)
     await db.flush()
     await StudioIterationsService(db).set_result_version(

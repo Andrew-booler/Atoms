@@ -269,7 +269,7 @@ async def _seed_revision_base(client, html: str, outline: dict):
     base_id = initial.json()["version"]["id"]
     async with host.sessions() as session:
         version = await session.get(Studio_versions, base_id)
-        version.artifact_html = html
+        host.studio._write_version_html(version, html)
         version.outline_json = json.dumps(outline, ensure_ascii=False)
         # 覆盖 Outline 后必须同步清空旧快照，否则功能契约会继续读取种子版本的数据。
         version.feature_snapshot = None
@@ -531,7 +531,6 @@ async def test_changes_rejects_cross_user_base_version(client, other_headers):
             project_id=project_id,
             version_no=99,
             label="v99",
-            artifact_html="<html><body>other</body></html>",
         )
         session.add(foreign)
         await session.commit()

@@ -104,7 +104,7 @@ async def _seed_parent(client, *, requirement: str = "做一个 2048 游戏") ->
     version_id = response.json()["version"]["id"]
     async with host.sessions() as session:
         version = await session.get(Studio_versions, version_id)
-        version.artifact_html = HTML_2048
+        host.studio._write_version_html(version, HTML_2048)
         await session.commit()
     return project_id, version_id
 
