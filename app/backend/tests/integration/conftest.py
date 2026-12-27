@@ -34,6 +34,8 @@ os.environ.setdefault(
     "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres",
 )
 os.environ.setdefault("APP_AUTH_SECRET", "test-auth-secret")
+# 集成测试通过同一份配置切到假实现（走既有 provider 接口），端点代码不判断"是否测试"。
+os.environ.setdefault("APP_PROVIDER", "mock")
 
 from core.auth import create_access_token  # noqa: E402
 from core.database import get_db  # noqa: E402

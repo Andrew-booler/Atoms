@@ -35,6 +35,8 @@ from services.execution import ExecutionService
 # 集成宿主默认放开限流阈值，避免用例内多次生成被误伤；限流专项用例会临时调低。
 os.environ.setdefault("APP_RATE_LIMIT_GENERATION_PER_MINUTE", "100000")
 os.environ.setdefault("APP_RATE_LIMIT_IP_PER_MINUTE", "100000")
+# 测试宿主通过配置切到假实现，且以 provider 注入方式安装受控实现（见 controlled_provider）。
+os.environ.setdefault("APP_PROVIDER", "mock")
 
 SCHEMA = os.environ.get("STUDIO_TEST_SCHEMA", "studio_test_t1")
 TEST_USER_ID = "studio-test-user"

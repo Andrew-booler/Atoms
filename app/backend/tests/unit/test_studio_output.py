@@ -2,17 +2,56 @@
 
 纯函数与实例方法，不连接数据库、不发网络请求。
 """
+import pytest
+
+from core import error_codes
+from core.exceptions import AppError
 from services import aihub, studio_output
 
 HYDRATION_REQ = "一个记录每日饮水量的追踪器，带进度环"
 
 
-def test_get_provider_default_and_injection():
+def test_get_provider_requires_explicit_config(monkeypatch):
+    """没有注入、也没有 APP_PROVIDER 时必须报错，不静默退回假实现。"""
+    original = studio_output._provider
+    monkeypatch.delenv("APP_PROVIDER", raising=False)
+    try:
+        studio_output._provider = None
+        with pytest.raises(AppError) as exc_info:
+            studio_output.get_provider()
+        assert exc_info.value.code == error_codes.PROVIDER_CONFIG_MISSING
+    finally:
+        studio_output._provider = original
+
+
+def test_get_provider_rejects_invalid_config(monkeypatch):
+    original = studio_output._provider
+    monkeypatch.setenv("APP_PROVIDER", "fake")
+    try:
+        studio_output._provider = None
+        with pytest.raises(AppError) as exc_info:
+            studio_output.get_provider()
+        assert exc_info.value.code == error_codes.PROVIDER_CONFIG_INVALID
+    finally:
+        studio_output._provider = original
+
+
+def test_get_provider_selects_by_config(monkeypatch):
     original = studio_output._provider
     try:
-        default = studio_output.get_provider()
-        assert isinstance(default, studio_output.MockOutputProvider)
+        studio_output._provider = None
+        monkeypatch.setenv("APP_PROVIDER", "mock")
+        assert isinstance(studio_output.get_provider(), studio_output.MockOutputProvider)
+        monkeypatch.setenv("APP_PROVIDER", "real")
+        assert isinstance(studio_output.get_provider(), studio_output.RealOutputProvider)
+    finally:
+        studio_output._provider = original
 
+
+def test_get_provider_prefers_injection(monkeypatch):
+    original = studio_output._provider
+    monkeypatch.setenv("APP_PROVIDER", "real")
+    try:
         class FakeProvider:
             pass
 
@@ -67,21 +106,27 @@ async def test_artifact_returns_example_html():
     assert "每日饮水追踪器" in html
 
 
-def test_resolve_model_follows_active_user_provider():
-    assert studio_output.resolve_model(None) == "mock-fixed-v1"
-
-    provider = aihub.ProviderConfig(
-        name="user_custom",
-        base_url="https://api.example/v1",
-        api_key="sk-secret",
-        model="user-model",
-    )
-    token = aihub.set_user_provider(provider)
+def test_resolve_model_follows_active_user_provider(monkeypatch):
+    original = studio_output._provider
+    monkeypatch.setenv("APP_PROVIDER", "real")
+    studio_output._provider = None
     try:
-        assert studio_output.resolve_model("1") == "user-model"
-        assert isinstance(studio_output.get_provider(), studio_output.RealOutputProvider)
+        assert studio_output.resolve_model(None) == "mock-fixed-v1"
+
+        provider = aihub.ProviderConfig(
+            name="user_custom",
+            base_url="https://api.example/v1",
+            api_key="sk-secret",
+            model="user-model",
+        )
+        token = aihub.set_user_provider(provider)
+        try:
+            assert studio_output.resolve_model("1") == "user-model"
+            assert isinstance(studio_output.get_provider(), studio_output.RealOutputProvider)
+        finally:
+            aihub.reset_user_provider(token)
     finally:
-        aihub.reset_user_provider(token)
+        studio_output._provider = original
 
 
 def _patch_ai(monkeypatch, calls):

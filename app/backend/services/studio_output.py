@@ -1,7 +1,7 @@
 """确定性输出边界。
 
-无用户自选 AI 配置时返回示例驱动的预置输出（见 studio_examples），即模板；
-请求内已激活用户配置时始终调用真实模型，即使输入命中示例文本也不再短路。
+输出提供者由 ``APP_PROVIDER`` 显式选择：``real`` 走真实模型，``mock`` 走示例驱动的
+预置输出（见 studio_examples）。缺失或非法配置会直接报错，不静默退化成假模型。
 
 三个阶段（plan/outline/artifact）保持同一响应形状，前端与存储层无需感知底层是
 mock 还是真实模型。
@@ -11,6 +11,7 @@ from copy import deepcopy
 from html import escape
 from typing import Optional, Protocol
 
+from core import provider_config
 from services import agent_prompts, ai_usage, aihub, artifact_patching, studio_ai
 from services.studio_examples import fixture as example_fixture
 
@@ -24,11 +25,6 @@ def _role_instruction(kwargs: dict, stage: str) -> Optional[str]:
     if not role_key:
         return None
     return agent_prompts.instruction_for(str(role_key), stage) or None
-
-
-def _ai_enabled() -> bool:
-    """当前请求是否已配置用户自选 AI：只有用户自己的 key 才算启用。"""
-    return aihub.current_user_provider() is not None
 
 
 class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行时逻辑
@@ -317,14 +313,17 @@ _provider: Optional[OutputProvider] = None
 
 
 def get_provider() -> OutputProvider:
-    """返回当前 Provider：注入优先；否则按当前请求是否配置了用户 AI 动态选择。
+    """返回当前 Provider：注入优先；否则严格按 ``APP_PROVIDER`` 配置选择。
 
-    用户自选接入通过 ContextVar 生效，因此不能把 Mock 实例永久缓存，
-    否则配置后同一进程内仍会继续用模拟输出。
+    - 测试宿主通过 ``_provider`` 注入假实现，走与生产相同的 Provider 接口；
+    - 未注入时读 ``APP_PROVIDER``：``mock`` → 假实现，``real`` → 真实模型；
+    - 配置缺失或非法抛 AppError，**禁止**按"是否配置了用户 AI"静默退化成假模型。
     """
     if _provider is not None:
         return _provider
-    return RealOutputProvider() if _ai_enabled() else MockOutputProvider()
+    if provider_config.resolve_provider_kind() == provider_config.PROVIDER_MOCK:
+        return MockOutputProvider()
+    return RealOutputProvider()
 
 
 def resolve_model(profile=None) -> str:

@@ -92,6 +92,11 @@ async def lifespan(app: FastAPI):
 
     ensure_auth_configured()
 
+    # 输出提供者必须显式配置（real/mock），缺失或非法启动即失败，禁止静默退化成假模型。
+    from core.provider_config import validate_provider_config
+
+    validate_provider_config()
+
     if not get_env_bool("MGX_IGNORE_MODULE_INIT", default=True):
         # MODULE_IMPORTS_START
         from services.database import close_database, initialize_database, verify_release_isolation
