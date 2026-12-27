@@ -177,6 +177,39 @@ def _commit_artifact_to_git(
     }
 
 
+def _version_html(version: Optional[Studio_versions]) -> Optional[str]:
+    """读版本入口文件：正文以 Git 仓库为权威，快照缺失/损坏返回 None。"""
+    if version is None:
+        return None
+    return version_detail.read_version_artifact(version)
+
+
+def _write_version_html(version: Studio_versions, html: str) -> None:
+    """把修复后的正文写回该版本快照，并同步版本行的快照元数据。
+
+    N0 桥接：验收修复发生在 current_version 推进之前，版本仍是草稿；
+    为保证版本详情与响应读到的正文一致，这里重写同一 tag。N1 会用正式的
+    草稿提交/新版本流程替换本实现。
+    """
+    from core.workspace import project_repo_dir, resolve_artifact_root
+    from services.snapshot import SnapshotService, content_sha256, tree_digest
+
+    repo = project_repo_dir(resolve_artifact_root(), version.user_id, version.project_id)
+    snapshot = SnapshotService(repo)
+    snapshot.init_repo()
+    tag = version.tag or f"v{version.version_no}"
+    snapshot.write_entry(html)
+    snapshot.commit_draft()
+    snapshot.force_tag(tag)
+    snapshot.move_current_ref(tag)
+    version.tag = tag
+    version.commit_sha = snapshot.head_sha()
+    version.tree_digest = tree_digest(snapshot.read_tree(tag))
+    version.snapshot_bytes = len(html.encode("utf-8"))
+    version.entry_path = "src/index.html"
+    version.content_sha256 = content_sha256(html)
+
+
 def _config_id(profile: Optional[str]) -> Optional[int]:
     """前端把用户自选配置的 id 作为 profile 传入；非法值按未指定处理。"""
     if not profile:
@@ -775,7 +808,7 @@ async def _generate_artifact(
     必须写入变更单并返回 409，不能静默整页重做。
     """
     plan = {"summary": plan_summary, "steps": []}
-    parent_html_raw = base_version.artifact_html if base_version else None
+    parent_html_raw = _version_html(base_version)
     contract_labels = _parent_contract_labels(base_version)
     effective_plan_summary = plan_summary or (
         (base_version.plan_summary or "") if base_version else ""
@@ -2057,7 +2090,7 @@ async def plan(
                     profile=data.profile,
                     change_inputs=_context_inputs(
                         project_name=project_name,
-                        parent_html=base_version.artifact_html if base_version else None,
+                        parent_html=_version_html(base_version),
                     ),
                 )
             except AppError:
@@ -2330,7 +2363,7 @@ async def outline(
                                     project_name=project.name,
                                     plan_summary=plan_summary,
                                     outline=parent_outline,
-                                    parent_html=base_version.artifact_html,
+                                    parent_html=_version_html(base_version),
                                     feature_contract_labels=_parent_contract_labels(base_version),
                                 ),
                                 # 第一次允许按名称/标题唯一匹配；失败后第二次要求逐字复用父 key。
@@ -2400,7 +2433,7 @@ async def outline(
                         change_inputs=_context_inputs(
                             project_name=project.name,
                             plan_summary=plan_summary,
-                            parent_html=base_version.artifact_html if base_version else None,
+                            parent_html=_version_html(base_version),
                             feature_contract_labels=_parent_contract_labels(base_version),
                         ),
                         artifact_contract=desired_contract.to_payload(),
@@ -2532,7 +2565,7 @@ async def _version_preview_url(
     )
     if running is not None and running.preview_url:
         return running.preview_url
-    preview_url, _ = await _try_run_preview(db, version.artifact_html, version.id, user_id)
+    preview_url, _ = await _try_run_preview(db, _version_html(version) or "", version.id, user_id)
     return preview_url
 
 
@@ -2661,8 +2694,8 @@ async def _retry_acceptance_with_evidence(
         logger.warning("验收重试的预览不可用，保留首轮失败结论")
         return outcome
     # 只有重试产物确实可以预览时才替换版本正文，避免留下未被任何报告覆盖的 HTML。
-    outcome_html = version.artifact_html
-    version.artifact_html = retried_html
+    outcome_html = _version_html(version)
+    _write_version_html(version, retried_html)
     retried = await _run_acceptance_gate(
         db,
         ctx=ctx,
@@ -2685,8 +2718,9 @@ async def _retry_acceptance_with_evidence(
     )
     if retried.status == acceptance.STATUS_UNVERIFIED:
         # 重试本身未能执行（如浏览器不可用）时，不把首轮“已判定失败”降级为可确认。
-        version.artifact_html = outcome_html
         version.acceptance_status = acceptance.STATUS_FAILED
+        if outcome_html is not None:
+            _write_version_html(version, outcome_html)
         return outcome
     retried.retried = True
     if retried.status == acceptance.STATUS_PASSED:
@@ -2764,7 +2798,7 @@ async def _repair_acceptance_with_directed_patches(
         return outcome
 
     current = outcome
-    current_html = version.artifact_html
+    current_html = _version_html(version)
     for round_no in range(1, rounds + 1):
         plan = acceptance_repair.plan_repair(current_html, current.results)
         if not plan.directed:
@@ -2839,8 +2873,8 @@ async def _repair_acceptance_with_directed_patches(
             logger.warning("定向修复后的预览不可用，保留上一轮结论")
             break
 
-        previous_html = version.artifact_html
-        version.artifact_html = repaired_html
+        previous_html = _version_html(version)
+        _write_version_html(version, repaired_html)
 
         async def fixed_assertions() -> Any:
             """复验沿用首轮已确定的“新增”断言，避免再次调用模型改变断言集。"""
@@ -2870,15 +2904,16 @@ async def _repair_acceptance_with_directed_patches(
         if repaired_outcome.status == acceptance.STATUS_UNVERIFIED:
             # 定向修改后的复验未能执行：不把“已判定失败”降级为可确认，
             # 也不保留一份没有任何报告覆盖的 HTML。
-            version.artifact_html = previous_html
             version.acceptance_status = acceptance.STATUS_FAILED
+            if previous_html is not None:
+                _write_version_html(version, previous_html)
             row.status = acceptance_repair.STATUS_UNVERIFIED
             row.reason = repaired_outcome.reason
             break
         row.status = repaired_outcome.status
         row.reason = repaired_outcome.reason
         current = repaired_outcome
-        current_html = version.artifact_html
+        current_html = _version_html(version)
         if repaired_outcome.status != acceptance.STATUS_FAILED:
             break
     return current
@@ -3129,7 +3164,7 @@ async def artifact(
             ))).scalars().all()
             saved_message = next(row for row in builds if _parse_meta(row.meta).get("version_id") == version_id)
             preview_url, preview_details = await _try_run_preview(
-                db, saved.artifact_html, saved.id, current_user.id
+                db, _version_html(saved) or "", saved.id, current_user.id
             )
             version_no = saved.version_no
             await orchestrator.attach_version(saved.id)
@@ -3138,7 +3173,7 @@ async def artifact(
                 version=VersionSummary(id=saved.id, version_no=saved.version_no, label=saved.label, created_at=saved.created_at),
                 message=_message_out(saved_message),
                 outline_title=data.outline.title,
-                artifact_html=saved.artifact_html,
+                artifact_html=_version_html(saved) or "",
                 preview_url=preview_url,
                 iteration_id=saved.iteration_id,
             )
@@ -3383,7 +3418,7 @@ async def artifact(
                 if gate_outcome.blocked:
                     await _commit(db)
                     raise acceptance.gate_error(gate_outcome)
-                artifact_html = version.artifact_html
+                artifact_html = _version_html(version) or artifact_html
 
             if plan_message:
                 meta = _parse_meta(plan_message.meta)
@@ -4152,7 +4187,7 @@ async def change(
             if gate_outcome.blocked:
                 await _commit(db)
                 raise acceptance.gate_error(gate_outcome)
-            artifact_html = version.artifact_html
+            artifact_html = _version_html(version) or artifact_html
 
         project.current_version = next_no
         project.preview_ready = True
@@ -4567,7 +4602,7 @@ async def run_version(
 
     service = ExecutionService(db)
     try:
-        execution = await service.run_html(version.artifact_html, version_id, current_user.id)
+        execution = await service.run_html(_version_html(version) or "", version_id, current_user.id)
     except AppError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -4776,7 +4811,7 @@ async def _resume_plan(
                     project_name=project.name,
                     change_inputs=_context_inputs(
                         project_name=project.name,
-                        parent_html=parent.artifact_html if parent else None,
+                        parent_html=_version_html(parent),
                         tool_results=tool_context["text"],
                     ),
                 )

@@ -29,6 +29,12 @@ os.environ.setdefault(
     "SANDBOX_ROOT",
     str(Path(tempfile.gettempdir()) / f"atoms_sandbox_test_{os.getpid()}"),
 )
+#: 产物根同样按进程隔离；每例开始由测试宿主清空，避免 RESTART IDENTITY 复用项目 id 时
+#: 撞上上一例遗留的版本 tag。
+os.environ.setdefault(
+    "ARTIFACT_ROOT",
+    str(Path(tempfile.gettempdir()) / f"atoms2_artifacts_test_{os.getpid()}"),
+)
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres",
@@ -52,6 +58,9 @@ def isolated_test_schema():
     yield
     if _AUTO_SANDBOX_ROOT:
         shutil.rmtree(os.environ["SANDBOX_ROOT"], ignore_errors=True)
+    # 产物根按进程隔离，会话结束一并回收（仓库是 Git 权威记录，测试内可随时重建）。
+    if "ARTIFACT_ROOT" in os.environ:
+        shutil.rmtree(os.environ["ARTIFACT_ROOT"], ignore_errors=True)
     if not _AUTO_SCHEMA:
         return
 
@@ -121,15 +130,27 @@ async def client():
     except Exception:
         pytest.skip("PostgreSQL 不可用，跳过接口集成测试")
 
+    # 每例独立产物根：数据库 RESTART IDENTITY 会复用项目 id，若复用同一目录会撞上
+    # 上一例遗留的版本 tag；独立目录同时避开 Windows 下沙箱占用文件导致的清理残留。
+    artifact_root = Path(tempfile.mkdtemp(prefix="atoms2_art_")) / "root"
+    previous_root = os.environ.get("ARTIFACT_ROOT")
+    os.environ["ARTIFACT_ROOT"] = str(artifact_root)
     headers = {"Authorization": f"Bearer {_token(host.TEST_USER_ID)}"}
-    async with host.lifespan(host.app):
-        transport = httpx.ASGITransport(app=host.app)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://test", headers=headers
-        ) as ac:
-            reset = await ac.post("/__test/reset")
-            assert reset.status_code == 200
-            yield ac
+    try:
+        async with host.lifespan(host.app):
+            transport = httpx.ASGITransport(app=host.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", headers=headers
+            ) as ac:
+                reset = await ac.post("/__test/reset")
+                assert reset.status_code == 200
+                yield ac
+    finally:
+        if previous_root is None:
+            os.environ.pop("ARTIFACT_ROOT", None)
+        else:
+            os.environ["ARTIFACT_ROOT"] = previous_root
+        shutil.rmtree(artifact_root.parent, ignore_errors=True)
 
 
 @pytest.fixture

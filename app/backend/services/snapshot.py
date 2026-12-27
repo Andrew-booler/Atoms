@@ -121,6 +121,13 @@ class SnapshotService:
     def create_tag(self, tag: str) -> None:
         _run_git(self.repo_dir, "tag", tag, timeout_ms=self.timeout_ms)
 
+    def force_tag(self, tag: str) -> None:
+        """把已存在的 tag 重写到 HEAD（仅用于验收修复在推进前重写草稿快照）。"""
+        _run_git(self.repo_dir, "tag", "-f", tag, timeout_ms=self.timeout_ms)
+
+    def head_sha(self) -> str:
+        return _run_git(self.repo_dir, "rev-parse", "HEAD", timeout_ms=self.timeout_ms)
+
     def move_current_ref(self, tag: str) -> None:
         _run_git(self.repo_dir, "update-ref", CURRENT_REF, tag, timeout_ms=self.timeout_ms)
 

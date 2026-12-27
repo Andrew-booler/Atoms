@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import shutil
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 
@@ -341,6 +342,10 @@ async def reset():
     # 不同步清理，总量上限（SANDBOX_MAX_CONTAINERS）会持续累计并在第 N 个预览起拒绝启动。
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
+    # 产物根同样归零：RESTART IDENTITY 会复用项目 id，若不清空会撞上上一例遗留的版本 tag。
+    from core.workspace import resolve_artifact_root
+
+    shutil.rmtree(resolve_artifact_root(), ignore_errors=True)
     async with engine.begin() as connection:
         await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
