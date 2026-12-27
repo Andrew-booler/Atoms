@@ -298,6 +298,10 @@ async def lifespan(app):
     ExecutionService.cleanup_orphan_containers()
     async with engine.begin() as connection:
         await rebuild_schema(connection)
+    # 与生产启动同一条自检路径：只记审计/报告，异常不阻断测试宿主启动。
+    from services import workspace_selfcheck
+
+    await workspace_selfcheck.run_startup_selfcheck(sessions)
     with controlled_provider():
         state["calls"].clear()
         state["patch_mode"] = ""

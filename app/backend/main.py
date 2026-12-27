@@ -105,6 +105,11 @@ async def lifespan(app: FastAPI):
         # MODULE_STARTUP_START
         await initialize_database()
         await verify_release_isolation()
+        # 启动对账自检：只登记 audited 报告，不阻断启动、不自动修（见 services.workspace_selfcheck）。
+        from core.database import db_manager
+        from services import workspace_selfcheck
+
+        await workspace_selfcheck.run_startup_selfcheck(db_manager.session)
         # MODULE_STARTUP_END
         pass
 
