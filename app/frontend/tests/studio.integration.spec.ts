@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Dialog, type Page } from '@playwright/test';
 import { testAuthToken } from './studio.config';
 
 const backend = 'http://127.0.0.1:8101';
@@ -160,5 +160,122 @@ test('响应式-集成-01：420/900/1440 预览可达且发送按钮完整可见
     expect(geometry.scrollerOverflow).toBeLessThanOrEqual(1);
     expect(geometry.toolbarOverflow).toBeLessThanOrEqual(1);
   }
+});
+
+const OUTLINE_2048 = {
+  title: '2048',
+  sections: [
+    { key: 'score', name: '计分', blocks: ['当前分数'] },
+    { key: 'board', name: '棋盘', blocks: ['4×4 棋盘'] },
+  ],
+  features: ['4×4 棋盘', '分数持久化', '重新开始按钮'],
+  interactions: ['方向键移动并合成'],
+  seed_data: [],
+};
+
+test('手动编辑-集成-01：提交落草稿且丢弃回到进入前内容', async ({ page, request }) => {
+  const p = await project(request);
+  const first = await build(request, p.id);
+  const draftsBefore = (await call(request, `${api}/projects/${p.id}/drafts`)).drafts;
+  await open(page);
+  await page.locator('button:visible').filter({ hasText: '演示项目' }).first().click();
+  await expect(page.getByRole('button', { name: '查看源码' })).toBeEnabled({ timeout: 30000 });
+
+  // 丢弃：二次确认文案说明回到进入编辑前，草稿分支与指针回到基准。
+  await page.getByRole('button', { name: '查看源码' }).click();
+  await expect(page.locator('.cm-content')).toBeVisible();
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('<p id="discard-me">丢弃测试</p>');
+  const dialogs: string[] = [];
+  const accept = (dialog: Dialog) => { dialogs.push(dialog.message()); void dialog.accept(); };
+  page.on('dialog', accept);
+  try {
+    await page.getByRole('button', { name: '丢弃编辑' }).click();
+    await expect(page.getByRole('button', { name: '查看源码' })).toBeEnabled({ timeout: 30000 });
+  } finally {
+    page.off('dialog', accept);
+  }
+  expect(dialogs.join('\n')).toContain('回到进入编辑前的状态');
+  const afterDiscard = await call(request, `${api}/projects/${p.id}`);
+  expect(afterDiscard.project.current_version).toBe(first.version.internal_version_no);
+  expect(afterDiscard.current_artifact).not.toContain('discard-me');
+  const draftsAfterDiscard = (await call(request, `${api}/projects/${p.id}/drafts`)).drafts;
+  expect(draftsAfterDiscard.map((item: { sha: string }) => item.sha)).toEqual(
+    draftsBefore.map((item: { sha: string }) => item.sha)
+  );
+
+  // 提交：先落草稿并推进指针，仍不产生版本 tag。
+  await page.getByRole('button', { name: '查看源码' }).click();
+  await expect(page.locator('.cm-content')).toBeVisible();
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('<p id="submit-me">提交测试</p>');
+  const submitDialogs: string[] = [];
+  const acceptSubmit = (dialog: Dialog) => { submitDialogs.push(dialog.message()); void dialog.accept(); };
+  page.on('dialog', acceptSubmit);
+  try {
+    await page.getByRole('button', { name: '提交', exact: true }).click();
+    await expect(page.getByRole('button', { name: '查看源码' })).toBeEnabled({ timeout: 60000 });
+  } finally {
+    page.off('dialog', acceptSubmit);
+  }
+  expect(submitDialogs.length).toBeGreaterThan(0);
+  const afterSubmit = await call(request, `${api}/projects/${p.id}`);
+  expect(afterSubmit.project.current_version).toBeGreaterThan(first.version.internal_version_no);
+  expect(afterSubmit.current_artifact).toContain('submit-me');
+  expect((await call(request, `${api}/projects/${p.id}/versions`)).versions).toHaveLength(0);
+  expect((await call(request, `${api}/projects/${p.id}/drafts`)).drafts.length).toBe(draftsBefore.length + 1);
+});
+
+test('契约-集成-01：契约编辑只提交白名单字段并留下变更历史', async ({ page, request }) => {
+  const p = await project(request, '契约项目');
+  await call(request, `${api}/projects/${p.id}/changes`, {
+    requirement: '做一个 2048 游戏',
+    plan_summary: '',
+    outline: OUTLINE_2048,
+    confirm_acceptance: true,
+  });
+  const before = await call(request, `${api}/projects/${p.id}`);
+  const baseDetail = await call(request, `${api}/versions/${before.versions[0].id}`);
+  expect(baseDetail.contract.initial_state.some((item: { key: string }) => item.key === 'score')).toBeTruthy();
+
+  await open(page);
+  await page.locator('button:visible').filter({ hasText: '契约项目' }).first().click();
+  await expect(page.getByRole('button', { name: '查看源码' })).toBeEnabled({ timeout: 30000 });
+  await page.getByRole('button', { name: '查看源码' }).click();
+  await page.getByRole('button', { name: '编辑契约' }).click();
+  const scoreValue = page.getByLabel('initial_state score value', { exact: true });
+  await expect(scoreValue).toBeVisible();
+  await scoreValue.fill('99');
+  await page.getByRole('button', { name: '应用契约改动' }).click();
+  await expect(page.getByRole('button', { name: '编辑契约' })).toHaveText(/契约（1）/);
+  const contractDialogs: string[] = [];
+  const acceptContract = (dialog: Dialog) => { contractDialogs.push(dialog.message()); void dialog.accept(); };
+  page.on('dialog', acceptContract);
+  try {
+    await page.getByRole('button', { name: '提交', exact: true }).click();
+    await expect(page.getByText('契约变更已记录')).toBeVisible({ timeout: 60000 });
+  } finally {
+    page.off('dialog', acceptContract);
+  }
+  expect(contractDialogs.length).toBeGreaterThan(0);
+
+  const latest = await call(request, `${api}/projects/${p.id}`);
+  const edited = latest.versions.reduce(
+    (current: { internal_version_no: number }, item: { internal_version_no: number }) =>
+      item.internal_version_no > current.internal_version_no ? item : current,
+    latest.versions[0]
+  );
+  expect(edited.internal_version_no).toBeGreaterThan(before.project.current_version);
+  const revisions = await call(request, `${api}/versions/${edited.id}/contract/revisions`);
+  expect(revisions.revisions).toHaveLength(1);
+  expect(revisions.revisions[0].changes[0]).toMatchObject({
+    section: 'initial_state',
+    key: 'score',
+    after: { value: 99 },
+  });
+  const editedDetail = await call(request, `${api}/versions/${edited.id}`);
+  expect(editedDetail.contract.initial_state.find((item: { key: string }) => item.key === 'score').value).toBe(99);
 });
 

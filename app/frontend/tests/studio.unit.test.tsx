@@ -5,7 +5,9 @@ import type { ComponentProps } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArtifactEditor } from '../src/components/studio/ArtifactEditor';
+import { AcceptanceFailurePanel } from '../src/components/studio/AcceptanceFailurePanel';
 import { ArtifactPreview } from '../src/components/studio/ArtifactPreview';
+import { ContractEditorDialog } from '../src/components/studio/ContractEditorDialog';
 import { ConversationStream } from '../src/components/studio/ConversationStream';
 import { PlanCard } from '../src/components/studio/PlanCard';
 import { PlaceholderPanel } from '../src/components/studio/PlaceholderPanel';
@@ -15,15 +17,19 @@ import { VersionHistoryDialog } from '../src/components/studio/VersionHistoryDia
 import { injectPreviewStorageShim } from '../src/lib/previewSandbox';
 import { StudioOperation } from '../src/lib/studio-operation';
 import {
+  describeContractPatchError,
   ModelOption,
   PlanPayload,
   ProjectSummary,
+  readAcceptanceFailure,
   studioApi,
   StudioMessage,
   VersionDetail,
   VersionSummary,
+  type AcceptanceFailure,
   type AcceptanceReport,
   type AcceptanceRepair,
+  type ContractRevision,
 } from '../src/lib/studio';
 
 // jsdom 没有 CodeMirror 需要的布局能力；单元测试只验证受控属性与回调，不渲染真实编辑器
@@ -886,6 +892,8 @@ describe('版本', () => {
     expect(screen.getByText(/期望 100；实际 0；错误 number_mismatch/)).toBeInTheDocument();
     expect(screen.getByText(/已确认删除回归断言：restart_resets/)).toBeInTheDocument();
     expect(screen.queryByText(/<html/i)).toBeNull();
+    // 新增断言失败是阻断态，不提供确认入口。
+    expect(screen.queryByRole('button', { name: '确认一次并推进' })).toBeNull();
   });
 
   it('版本-单元-08：failed 版本提供保留、手动修复与带风险发布入口', async () => {
@@ -1029,6 +1037,8 @@ describe('版本', () => {
     expect((await screen.findAllByText('未验收')).length).toBeGreaterThan(0);
     expect(screen.getByText(/本次没有执行断言/)).toBeInTheDocument();
     expect(screen.queryByText('验收通过')).toBeNull();
+    // 非手动编辑的未验证版本没有确认入口（确认接口只对手动编辑开放）。
+    expect(screen.queryByRole('button', { name: '确认一次并推进' })).toBeNull();
   });
 
   it('版本-单元-11：预览区提供版本详情入口', async () => {
@@ -1287,6 +1297,146 @@ describe('版本', () => {
     expect(screen.queryByText('v42')).toBeNull();
     expect(screen.getByText('42')).toBeInTheDocument();
   });
+
+  it('版本-单元-18：手动编辑未验证时说明确认含义并调用一次确认接口', async () => {
+    const user = userEvent.setup();
+    const manualDetail: VersionDetail = { ...detail, change_kind: 'manual_edit' };
+    const confirm = vi.spyOn(studioApi, 'confirmUnverified').mockResolvedValue({
+      id: 7,
+      action: 'confirm_unverified',
+      version_id: 202,
+      version_tag: null,
+      project_current_version_tag: null,
+    });
+    const report: AcceptanceReport = {
+      id: 21,
+      project_id: 101,
+      version_id: 202,
+      status: 'unverified',
+      attempt: 1,
+      retry_of_report_id: null,
+      assertions: [{ id: 'tiles_initial', primitive: 'initial_state', target: '.tile' }],
+      results: [
+        {
+          assertion_id: 'tiles_initial',
+          primitive: 'initial_state',
+          origin: 'regression',
+          passed: false,
+          selector: '.tile',
+          expected: '2',
+          actual: '1',
+          error: 'count_mismatch',
+        },
+      ],
+      deleted_assertions: [],
+      runner: 'playwright',
+      duration_ms: 30,
+      created_at: null,
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        currentVersionId={202}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(manualDetail)}
+        loadAcceptance={vi.fn().mockResolvedValue([report])}
+      />
+    );
+
+    expect(await screen.findByText('未验证 · 可确认一次')).toBeInTheDocument();
+    expect(
+      screen.getByText(/不会把结果标为验收通过，也不会自动存为版本/)
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确认一次并推进' }));
+    await waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(101, 202, {
+        confirm: true,
+        reason: '版本详情中确认继承断言未通过，推进当前指针',
+      })
+    );
+  });
+
+  it('版本-单元-19：安全扫描 warn 只提示且不使用红色阻断样式', async () => {
+    const warned: VersionDetail = {
+      ...detail,
+      change_kind: 'manual_edit',
+      manual_edit_security: {
+        mode: 'warn',
+        blocked: false,
+        hard_block_hits: ['internal_address'],
+        warnings: [
+          { rule: 'missing_csp', severity: 'low', message: '页面缺少内容安全策略。', evidence: '<head>' },
+        ],
+        counts: { low: 1 },
+      },
+    };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        currentVersionId={202}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(warned)}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
+      />
+    );
+
+    const label = await screen.findByText('安全扫描提示（不阻断）');
+    expect(screen.getByText(/页面缺少内容安全策略/)).toBeInTheDocument();
+    expect(label.closest('.border-amber-200')).not.toBeNull();
+    expect(label.closest('.border-red-200')).toBeNull();
+  });
+
+  it('版本-单元-20：展示契约变更历史的前后值', async () => {
+    const withContract: VersionDetail = {
+      ...detail,
+      change_kind: 'manual_edit',
+      contract: { contract_id: 'contract-1' },
+      contract_status: 'stored',
+    };
+    const revisions: ContractRevision[] = [
+      {
+        id: 5,
+        project_id: 101,
+        version_id: 202,
+        iteration_id: 7,
+        source: 'manual_edit',
+        actor: 'user',
+        changes: [
+          {
+            op: 'update',
+            section: 'initial_state',
+            key: 'tiles.count',
+            before: { value: 2 },
+            after: { value: 4 },
+          },
+        ],
+        created_at: '2026-12-29T10:00:00Z',
+      },
+    ];
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        currentVersionId={202}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(withContract)}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
+        loadContractRevisions={vi.fn().mockResolvedValue(revisions)}
+      />
+    );
+
+    expect(await screen.findByText('契约变更历史')).toBeInTheDocument();
+    expect(await screen.findByText(/修改 初始状态 · tiles\.count/)).toBeInTheDocument();
+    expect(screen.getByText(/\{"value":2\} → \{"value":4\}/)).toBeInTheDocument();
+  });
 });
 
 describe('编辑', () => {
@@ -1300,7 +1450,7 @@ describe('编辑', () => {
 
     const editor = screen.getByLabelText('源码内容');
     expect(editor).not.toHaveAttribute('readonly');
-    expect(screen.getByRole('button', { name: '保存并预览' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '提交' })).toBeEnabled();
 
     await user.clear(editor);
     await user.type(editor, '新源码');
@@ -1308,7 +1458,7 @@ describe('编辑', () => {
     await user.click(screen.getByRole('button', { name: '自动换行' }));
     expect(screen.getByRole('button', { name: '自动换行' })).toHaveAttribute('aria-pressed', 'true');
 
-    await user.click(screen.getByRole('button', { name: '保存并预览' }));
+    await user.click(screen.getByRole('button', { name: '提交' }));
     expect(onSave).toHaveBeenCalledWith('新源码', '说明');
 
     await user.click(screen.getByRole('button', { name: '返回预览' }));
@@ -1326,8 +1476,8 @@ describe('编辑', () => {
     expect(screen.getByText('生成中，暂不可编辑（只读查看）')).toBeInTheDocument();
     expect(screen.getByLabelText('源码内容')).toHaveAttribute('readonly');
     expect(screen.queryByLabelText('编辑备注')).toBeNull();
-    expect(screen.getByRole('button', { name: '保存并预览' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '保存并预览' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: '提交' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '提交' })).toHaveAttribute(
       'title',
       '生成中，暂不可保存'
     );
@@ -1349,6 +1499,332 @@ describe('编辑', () => {
     );
     expect(screen.queryByText('生成中，暂不可编辑（只读查看）')).toBeNull();
     expect(screen.getByLabelText('源码内容')).not.toHaveAttribute('readonly');
-    expect(screen.getByRole('button', { name: '保存并预览' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '提交' })).toBeEnabled();
+  });
+
+  it('编辑-单元-03：提交与丢弃两个动作，丢弃说明回到进入前状态', async () => {
+    const user = userEvent.setup();
+    const onDiscard = vi.fn();
+    const onOpenContract = vi.fn();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(
+      <ArtifactEditor
+        initialHtml={html}
+        busy={false}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+        onDiscard={onDiscard}
+        discardTargetLabel="v2"
+        onOpenContract={onOpenContract}
+        contractChangeCount={2}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: '提交' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '编辑契约' })).toHaveTextContent('契约（2）');
+
+    await user.click(screen.getByRole('button', { name: '丢弃编辑' }));
+    expect(onDiscard).not.toHaveBeenCalled();
+    expect(confirmSpy).toHaveBeenCalledWith(
+      '丢弃会回到进入编辑前的状态（v2），本次未提交的源码与契约改动不会保留。确认丢弃？'
+    );
+
+    confirmSpy.mockReturnValue(true);
+    await user.click(screen.getByRole('button', { name: '丢弃编辑' }));
+    expect(onDiscard).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '编辑契约' }));
+    expect(onOpenContract).toHaveBeenCalledTimes(1);
+  });
+
+  it('编辑-单元-04：契约字段错误在编辑器内可读', () => {
+    render(
+      <ArtifactEditor
+        initialHtml={html}
+        busy={false}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+        contractError="契约变更包含不允许的字段：operations[0].section：白名单外字段，契约 patch 不允许包含"
+      />
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('operations[0].section');
+    expect(screen.getByText(/提交先落草稿；是否存为版本仍由你决定/)).toBeInTheDocument();
+  });
+});
+
+describe('契约编辑', () => {
+  const contractDetail: VersionDetail = {
+    id: 202,
+    project_id: 101,
+    internal_version_no: 2,
+    tag: 'v2',
+    label: '加夜间模式',
+    contract_status: 'stored',
+    contract: {
+      contract_id: 'contract-1',
+      app: { type: 'game.2048', label: '2048' },
+      initial_state: [
+        {
+          key: 'score',
+          value: 0,
+          value_type: 'int',
+          apply_on: 'launch',
+          source: 'user_explicit',
+          evidence: '初始分数为 0',
+          required: true,
+        },
+      ],
+      selectors: [{ id: 'score_board', component_id: 'score', selector: '#score', source: 'user_explicit' }],
+      components: [{ id: 'score', name: '分数', role: 'score', runtime: true, source: 'user_explicit' }],
+      display_samples: [],
+    },
+  };
+
+  it('契约-单元-01：只暴露四类字段并按字段生成 patch', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const revisions: ContractRevision[] = [
+      {
+        id: 5,
+        project_id: 101,
+        version_id: 202,
+        iteration_id: 7,
+        source: 'manual_edit',
+        actor: 'user',
+        changes: [{ op: 'update', section: 'initial_state', key: 'score', before: { value: 0 }, after: { value: 9 } }],
+        created_at: '2026-12-29T10:00:00Z',
+      },
+    ];
+    render(
+      <ContractEditorDialog
+        open
+        projectId={101}
+        versionId={202}
+        onClose={vi.fn()}
+        onApply={onApply}
+        loadDetail={vi.fn().mockResolvedValue(contractDetail)}
+        loadRevisions={vi.fn().mockResolvedValue(revisions)}
+      />
+    );
+
+    const tabs = await screen.findAllByRole('tab');
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      '初始状态（1）',
+      '选择器（1）',
+      '组件（1）',
+      '展示样例（0）',
+    ]);
+    expect(screen.queryByRole('tab', { name: /不变量/ })).toBeNull();
+
+    const value = await screen.findByLabelText('initial_state score value');
+    await user.clear(value);
+    await user.type(value, '100');
+    await user.click(screen.getByRole('button', { name: '应用契约改动' }));
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply.mock.calls[0][0]).toEqual({
+      operations: [
+        {
+          op: 'upsert',
+          section: 'initial_state',
+          key: 'score',
+          value: expect.objectContaining({ key: 'score', value: 100, evidence: '初始分数为 0' }),
+        },
+      ],
+    });
+  });
+
+  it('契约-单元-02：非法 JSON 阻止应用并提示字段', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    render(
+      <ContractEditorDialog
+        open
+        projectId={101}
+        versionId={202}
+        onClose={vi.fn()}
+        onApply={onApply}
+        loadDetail={vi.fn().mockResolvedValue(contractDetail)}
+        loadRevisions={vi.fn().mockResolvedValue([])}
+      />
+    );
+
+    const value = await screen.findByLabelText('initial_state score value');
+    await user.clear(value);
+    await user.type(value, 'bad');
+    expect(screen.getByText('value 不是合法 JSON')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '应用契约改动' })).toBeDisabled();
+    expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('契约-单元-03：显示契约变更历史', async () => {
+    const revisions: ContractRevision[] = [
+      {
+        id: 6,
+        project_id: 101,
+        version_id: 202,
+        iteration_id: 7,
+        source: 'manual_edit',
+        actor: 'user',
+        changes: [{ op: 'update', section: 'initial_state', key: 'score', before: { value: 0 }, after: { value: 9 } }],
+        created_at: '2026-12-29T10:00:00Z',
+      },
+    ];
+    render(
+      <ContractEditorDialog
+        open
+        projectId={101}
+        versionId={202}
+        onClose={vi.fn()}
+        onApply={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(contractDetail)}
+        loadRevisions={vi.fn().mockResolvedValue(revisions)}
+      />
+    );
+    expect(await screen.findByText('契约变更历史')).toBeInTheDocument();
+    expect(await screen.findByText(/修改 初始状态 · score/)).toBeInTheDocument();
+  });
+});
+
+describe('契约错误与失败现场', () => {
+  it('契约-单元-04：越界字段错误按 loc 落到具体字段', () => {
+    const error = {
+      data: {
+        code: 'STUDIO_CONTRACT_PATCH_FORBIDDEN',
+        message: '契约 patch 含不允许修改的字段',
+        details: {
+          reason: 'forbidden_patch',
+          errors: [
+            {
+              type: 'extra_forbidden',
+              loc: ['operations', 0, 'section'],
+              msg: 'Extra inputs are not permitted',
+            },
+          ],
+        },
+      },
+    };
+    const info = describeContractPatchError(error);
+    expect(info?.message).toContain('operations[0].section');
+    expect(info?.message).toContain('白名单外字段');
+    expect(info?.issues).toHaveLength(1);
+    expect(describeContractPatchError({ data: { code: 'OTHER' } })).toBeNull();
+  });
+
+  it('契约-单元-05：读取验收阻断证据与可确认标记', () => {
+    const failure = readAcceptanceFailure({
+      data: {
+        code: 'STUDIO_ACCEPTANCE_FAILED',
+        details: {
+          confirmable: false,
+          acceptance: {
+            status: 'failed',
+            reason: 'assertion_failed',
+            attempts: 2,
+            report_id: 9,
+            failed: [
+              {
+                id: 'score_expected',
+                primitive: 'text_value',
+                origin: 'new',
+                selector: '#score',
+                expected: '100',
+                actual: '0',
+                error: 'number_mismatch',
+              },
+            ],
+            missing_selectors: ['#missing'],
+          },
+        },
+      },
+    });
+    expect(failure?.status).toBe('failed');
+    expect(failure?.confirmable).toBe(false);
+    expect(failure?.failedIds).toEqual(['score_expected']);
+    expect(failure?.failed[0]).toMatchObject({ expected: '100', actual: '0' });
+    expect(failure?.missingSelectors).toEqual(['#missing']);
+    expect(failure?.reportId).toBe(9);
+  });
+
+  it('验收失败-单元-01：失败现场展示断言、期望实际与修正路径', () => {
+    const failure: AcceptanceFailure = {
+      status: 'failed',
+      failedIds: ['score_expected'],
+      reason: 'assertion_failed',
+      attempts: 1,
+      retried: false,
+      deletedIds: [],
+      failed: [
+        {
+          id: 'score_expected',
+          primitive: 'text_value',
+          origin: 'new',
+          selector: '#score',
+          expected: '100',
+          actual: '0',
+          error: 'number_mismatch',
+        },
+      ],
+      missingSelectors: [],
+      confirmable: false,
+      reportId: 9,
+    };
+    render(
+      <AcceptanceFailurePanel
+        failure={failure}
+        onDismiss={vi.fn()}
+        onEdit={vi.fn()}
+        onOpenContract={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('失败阻断：行为验收未通过')).toBeInTheDocument();
+    expect(screen.getByText('score_expected')).toBeInTheDocument();
+    expect(screen.getByText(/期望 100；实际 0；错误 number_mismatch/)).toBeInTheDocument();
+    expect(screen.getByText(/可就地修正页面/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认一次并推进' })).toBeNull();
+  });
+
+  it('验收失败-单元-02：未验证可确认并说明确认含义', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const failure: AcceptanceFailure = {
+      status: 'unverified',
+      failedIds: ['tiles_initial'],
+      reason: 'manual_edit_regression_failed',
+      attempts: 1,
+      retried: false,
+      deletedIds: [],
+      failed: [
+        {
+          id: 'tiles_initial',
+          primitive: 'initial_state',
+          origin: 'regression',
+          selector: '.tile',
+          expected: '2',
+          actual: '1',
+          error: 'count_mismatch',
+        },
+      ],
+      missingSelectors: [],
+      confirmable: true,
+      reportId: 10,
+    };
+    render(
+      <AcceptanceFailurePanel
+        failure={failure}
+        onDismiss={vi.fn()}
+        onConfirm={onConfirm}
+        confirmError="确认失败示例"
+      />
+    );
+
+    expect(screen.getByText('未验证：可确认一次后推进')).toBeInTheDocument();
+    expect(
+      screen.getByText(/不会标记为验收通过，也不会自动存为版本/)
+    ).toBeInTheDocument();
+    expect(screen.getByText('确认失败示例')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确认一次并推进' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 });

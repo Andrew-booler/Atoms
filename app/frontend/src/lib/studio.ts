@@ -133,6 +133,146 @@ export interface DraftList {
 
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_applicable';
 
+/** N2 手动编辑安全扫描结论；默认 warn 只提示并记录，block 才由服务端阻断。 */
+export interface ManualEditSecurityCounts {
+  high?: number;
+  medium?: number;
+  low?: number;
+  [severity: string]: number | undefined;
+}
+
+export interface ManualEditSecurityWarning {
+  rule?: string;
+  severity?: string;
+  category?: string;
+  message?: string;
+  evidence?: string;
+  hard_block?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ManualEditSecurity {
+  mode: 'warn' | 'block' | string;
+  blocked?: boolean;
+  hard_block_hits?: string[];
+  warnings?: ManualEditSecurityWarning[];
+  counts?: ManualEditSecurityCounts;
+}
+
+/** 契约编辑只允许这四类字段；其余字段不出现在界面上，也不能通过 patch 修改。 */
+export type ContractSection = 'selectors' | 'initial_state' | 'display_samples' | 'components';
+
+export interface ContractSelectorItem {
+  id: string;
+  component_id: string;
+  selector: string;
+  stability?: 'stable' | 'best_effort';
+  required?: boolean;
+  source: string;
+  [key: string]: unknown;
+}
+
+export interface ContractInitialStateItem {
+  key: string;
+  value: unknown;
+  value_type: string;
+  apply_on: string;
+  source: string;
+  evidence: string;
+  required?: boolean;
+  component_id?: string | null;
+  selector_id?: string | null;
+  assertion?: string | null;
+  assertion_id?: string | null;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface ContractDisplaySampleItem {
+  key: string;
+  label: string;
+  value: unknown;
+  runtime: false;
+  render: string;
+  shown_in: string;
+  source: string;
+  note?: string;
+  [key: string]: unknown;
+}
+
+export interface ContractComponentItem {
+  id: string;
+  name: string;
+  role: string;
+  runtime?: boolean;
+  source: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+/** 版本详情里的契约快照；旧版本没有契约时为 null，contract_status=missing。 */
+export interface ContractSnapshot {
+  contract_id?: string;
+  contract_version?: number;
+  app?: { type?: string; label?: string; [key: string]: unknown };
+  selectors?: ContractSelectorItem[];
+  initial_state?: ContractInitialStateItem[];
+  display_samples?: ContractDisplaySampleItem[];
+  components?: ContractComponentItem[];
+  [key: string]: unknown;
+}
+
+export interface ContractPatchOperation {
+  op: 'upsert' | 'remove';
+  section: ContractSection;
+  key: string;
+  value?: Record<string, unknown>;
+}
+
+export interface ContractPatch {
+  operations: ContractPatchOperation[];
+}
+
+/** 契约变更审计：谁、何时、来源、改了什么（含前后值）。 */
+export interface ContractRevisionChange {
+  op?: string;
+  section?: string;
+  key?: string;
+  before?: unknown;
+  after?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ContractRevision {
+  id: number;
+  project_id: number;
+  version_id?: number | null;
+  iteration_id?: number | null;
+  source: string;
+  actor: string;
+  changes: ContractRevisionChange[];
+  created_at?: string | null;
+}
+
+export interface ContractRevisionList {
+  version_id: number;
+  revisions: ContractRevision[];
+}
+
+/** 丢弃手动编辑：草稿分支回到进入编辑前的基准提交。 */
+export interface DiscardEditRequest {
+  base_version_id?: number;
+  commit_sha?: string;
+}
+
+export interface DiscardEditResult {
+  project_id: number;
+  discarded_commit_sha?: string | null;
+  restored_commit_sha?: string | null;
+  current_version_tag?: string | null;
+  current_version?: number | null;
+}
+
 /** 验收报告里的断言与逐条结果；只含最小证据，不含 HTML 与截图。 */
 export interface AcceptanceAssertionRecord {
   id: string;
@@ -264,11 +404,16 @@ export interface VersionDetail extends VersionSummary {
   requirement?: string | null;
   revision_note?: string | null;
   outline?: OutlinePayload | null;
+  /** 契约快照；历史版本没有契约时为空，contract_status 显式标记 missing。 */
+  contract?: ContractSnapshot | null;
+  contract_status?: 'stored' | 'missing';
   feature_snapshot?: FeatureSnapshot | null;
   feature_snapshot_status?: 'stored' | 'missing';
   previous_version?: VersionSummary | null;
   feature_diff?: FeatureDiff | null;
   feature_diff_reason?: string | null;
+  /** N2 手动编辑安全扫描审计；生成版本为空。 */
+  manual_edit_security?: ManualEditSecurity | null;
 }
 
 export interface ProjectDetail {
@@ -385,6 +530,8 @@ export interface ChangePayload {
   /** Phase 19 第二批：删除父版本回归断言的显式确认与目标断言 id。 */
   confirm_assertion_removal?: boolean;
   remove_assertion_ids?: string[];
+  /** N2：手动编辑携带的契约 patch（只允许白名单四类字段）。 */
+  contract_patch?: ContractPatch;
 }
 
 export interface ApiErrorBody {
@@ -434,6 +581,16 @@ export const readPendingConfirmation = (error: unknown): PendingConfirmation | u
 };
 
 /** Phase 19：验收被阻断时的最小信息；failed 不可确认，unverified/not_applicable 可确认。 */
+export interface AcceptanceFailureEvidence {
+  id: string;
+  primitive?: string;
+  origin?: string;
+  selector?: string | null;
+  expected?: unknown;
+  actual?: unknown;
+  error?: string | null;
+}
+
 export interface AcceptanceFailure {
   status: AcceptanceStatus;
   failedIds: string[];
@@ -442,6 +599,13 @@ export interface AcceptanceFailure {
   retried?: boolean;
   /** 请求删除但未确认的回归断言 id。 */
   deletedIds: string[];
+  /** 失败断言的最小证据（断言 id、期望、实际、错误），最多 5 条。 */
+  failed: AcceptanceFailureEvidence[];
+  /** 契约声明但页面缺失的选择器；用于判断“就地补齐元素”还是“改契约”。 */
+  missingSelectors: string[];
+  /** 服务端判定是否允许显式确认后推进。新增断言失败为 false。 */
+  confirmable: boolean;
+  reportId?: number;
 }
 
 export const readAcceptanceFailure = (error: unknown): AcceptanceFailure | undefined => {
@@ -452,26 +616,170 @@ export const readAcceptanceFailure = (error: unknown): AcceptanceFailure | undef
         reason?: string;
         attempts?: number;
         retried?: boolean;
-        failed?: { id?: string }[];
+        report_id?: number;
+        failed?: {
+          id?: string;
+          primitive?: string;
+          origin?: string;
+          selector?: string | null;
+          expected?: unknown;
+          actual?: unknown;
+          error?: string | null;
+        }[];
         deleted?: { id?: string }[];
+        missing_selectors?: string[];
       }
     | undefined;
   const status = acceptance?.status;
   if (status !== 'failed' && status !== 'unverified' && status !== 'not_applicable') return undefined;
-  const failedIds = (acceptance?.failed ?? [])
-    .map(item => (typeof item?.id === 'string' ? item.id : ''))
-    .filter(Boolean);
-  const deletedIds = (acceptance?.deleted ?? [])
-    .map(item => (typeof item?.id === 'string' ? item.id : ''))
-    .filter(Boolean);
+  const toId = (item: { id?: string } | undefined) => (typeof item?.id === 'string' ? item.id : '');
+  const failed = (acceptance?.failed ?? [])
+    .map((item) => ({
+      id: toId(item),
+      primitive: item?.primitive,
+      origin: item?.origin,
+      selector: item?.selector ?? null,
+      expected: item?.expected,
+      actual: item?.actual,
+      error: item?.error ?? null,
+    }))
+    .filter((item) => item.id);
+  const deletedIds = (acceptance?.deleted ?? []).map(toId).filter(Boolean);
+  const missingSelectors = (acceptance?.missing_selectors ?? []).filter(
+    (item): item is string => typeof item === 'string' && item.length > 0
+  );
   return {
     status,
-    failedIds,
+    failedIds: failed.map((item) => item.id),
     reason: acceptance?.reason,
     attempts: acceptance?.attempts,
     retried: acceptance?.retried,
     deletedIds,
+    failed,
+    missingSelectors,
+    confirmable: details?.confirmable === true,
+    reportId: typeof acceptance?.report_id === 'number' ? acceptance.report_id : undefined,
   };
+};
+
+const CONTRACT_SECTION_LABELS: Record<ContractSection, string> = {
+  selectors: '选择器',
+  initial_state: '初始状态',
+  display_samples: '展示样例',
+  components: '组件',
+};
+
+const PYDANTIC_FIELD_MESSAGES: Record<string, string> = {
+  extra_forbidden: '白名单外字段，契约 patch 不允许包含',
+  literal_error: '取值不在允许范围',
+  missing: '必填字段缺失',
+  string_too_short: '内容过短',
+  string_too_long: '内容过长',
+  value_error: '取值不合法',
+  dict_type: '应为对象',
+  list_type: '应为列表',
+  int_type: '应为整数',
+  bool_type: '应为布尔值',
+  string_type: '应为字符串',
+};
+
+export interface ContractPatchIssue {
+  path: string;
+  message: string;
+  type?: string;
+}
+
+export interface ContractPatchErrorInfo {
+  code: string;
+  reason?: string;
+  issues: ContractPatchIssue[];
+  /** 面向用户的错误文案；包含具体字段路径，而不是只报“保存失败”。 */
+  message: string;
+}
+
+const formatPatchPath = (loc: unknown[]): string => {
+  if (!loc.length) return 'contract_patch';
+  let text = '';
+  for (const part of loc) {
+    if (typeof part === 'number') {
+      text += `[${part}]`;
+    } else if (text) {
+      text += `.${String(part)}`;
+    } else {
+      text = String(part);
+    }
+  }
+  return text;
+};
+
+/**
+ * 契约 patch 错误的字段级说明：把后端的 loc 路径与 reason 翻成中文，
+ * 供契约编辑弹窗定位到具体字段；非契约错误返回 null。
+ */
+export const describeContractPatchError = (error: unknown): ContractPatchErrorInfo | null => {
+  const code = describeErrorCode(error);
+  if (code !== 'STUDIO_CONTRACT_PATCH_FORBIDDEN' && code !== 'STUDIO_CONTRACT_PATCH_INVALID') {
+    return null;
+  }
+  const details = describeErrorDetails(error) ?? {};
+  const rawErrors = Array.isArray(details.errors) ? details.errors : [];
+  const issues: ContractPatchIssue[] = rawErrors.map((raw) => {
+    const item = (raw ?? {}) as { loc?: unknown[]; msg?: string; type?: string };
+    const type = item.type;
+    return {
+      path: formatPatchPath(Array.isArray(item.loc) ? item.loc : []),
+      message: (type && PYDANTIC_FIELD_MESSAGES[type]) || item.msg || '取值不合法',
+      type,
+    };
+  });
+  const reason = typeof details.reason === 'string' ? details.reason : undefined;
+  let extra = '';
+  if (reason === 'forbidden_patch') {
+    extra = '只允许修改选择器、初始状态、展示样例与组件四类字段';
+  } else if (reason === 'unknown_key') {
+    extra = `要删除的条目不存在：${String(details.section ?? '')} / ${String(details.key ?? '')}`;
+  } else if (reason === 'key_mismatch') {
+    extra = `条目身份不一致：${String(details.section ?? '')} 的 ${String(details.key ?? '')} 与值内的 ${String(details.value_key ?? '')} 不同`;
+  } else if (reason === 'no_base_contract') {
+    extra = '基准版本没有可继承的契约，无法应用契约变更';
+  } else if (reason === 'incomplete_contract') {
+    const missing = Array.isArray(details.missing) ? details.missing.map(String) : [];
+    extra = `契约缺少必需内容：${missing.join('、') || '未记录'}`;
+  } else if (reason === 'invalid_patch') {
+    extra = 'patch 结构不合法（需包含 1–20 条 operations，op 只能是 upsert/remove）';
+  } else if (reason === 'invalid_contract') {
+    extra = '修改后的契约未通过结构校验';
+  }
+  const parts = issues.map((item) => (item.path ? `${item.path}：${item.message}` : item.message));
+  if (extra) parts.push(extra);
+  const head =
+    code === 'STUDIO_CONTRACT_PATCH_FORBIDDEN'
+      ? '契约变更包含不允许的字段'
+      : '契约变更不合法';
+  return {
+    code,
+    reason,
+    issues,
+    message: parts.length ? `${head}：${parts.join('；')}` : head,
+  };
+};
+
+/** 契约变更审计里的 section 名转中文；未知值原样显示。 */
+export const contractSectionLabel = (section?: string): string =>
+  section && section in CONTRACT_SECTION_LABELS
+    ? CONTRACT_SECTION_LABELS[section as ContractSection]
+    : section || '未记录';
+
+/** 失败现场的可修正路径：说明是就地改页面还是需要改契约。 */
+export const acceptanceFixHint = (
+  item: { selector?: string | null; primitive?: string },
+  missingSelectors: string[] = []
+): string => {
+  if (!item.selector) return '需改契约：断言缺少可用选择器，请先在契约中补齐定位';
+  if (missingSelectors.includes(item.selector)) {
+    return `可就地补齐 ${item.selector} 对应元素；若结构已刻意调整，需改契约选择器`;
+  }
+  return '可就地修正页面；若期望本身需要变化，请改契约的初始值或展示样例';
 };
 
 export const studioApi = {
@@ -773,5 +1081,43 @@ export const studioApi = {
       data: payload,
     });
     return res.data as AcceptanceDecision;
+  },
+
+  /** N2：手动编辑继承断言未通过后的显式确认；确认一次才推进当前指针。 */
+  async confirmUnverified(
+    projectId: number,
+    versionId: number,
+    payload: { confirm: true; reason?: string }
+  ): Promise<AcceptanceDecision> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/versions/${versionId}/acceptance/confirm`,
+      method: 'POST',
+      data: payload,
+    });
+    return res.data as AcceptanceDecision;
+  },
+
+  /** N2：丢弃手动编辑；必须带进入编辑前的基准（base_version_id 或 commit_sha）。 */
+  async discardEdit(projectId: number, payload: DiscardEditRequest): Promise<DiscardEditResult> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/workspace/discard`,
+      method: 'POST',
+      data: payload,
+    });
+    return res.data as DiscardEditResult;
+  },
+
+  /** N2：读取版本的契约变更审计（来源、操作者、时间与前后值）。 */
+  async getContractRevisions(
+    versionId: number,
+    projectId?: number
+  ): Promise<ContractRevisionList> {
+    const suffix = projectId != null ? `?project_id=${encodeURIComponent(String(projectId))}` : '';
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/versions/${versionId}/contract/revisions${suffix}`,
+      method: 'GET',
+      data: {},
+    });
+    return res.data as ContractRevisionList;
   },
 };

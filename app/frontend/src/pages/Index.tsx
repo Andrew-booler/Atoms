@@ -1,10 +1,12 @@
 import { Menu, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AcceptanceFailurePanel } from '@/components/studio/AcceptanceFailurePanel';
 import { ArtifactEditor } from '@/components/studio/ArtifactEditor';
 import { ArtifactPreview } from '@/components/studio/ArtifactPreview';
 import { BuildTerminal } from '@/components/studio/BuildTerminal';
 import { CheckpointResume } from '@/components/studio/CheckpointResume';
+import { ContractEditorDialog } from '@/components/studio/ContractEditorDialog';
 import { ConversationStream } from '@/components/studio/ConversationStream';
 import { ProjectRail } from '@/components/studio/ProjectRail';
 import { RequirementComposer } from '@/components/studio/RequirementComposer';
@@ -12,7 +14,7 @@ import { ToolConfirmationCard } from '@/components/studio/ToolConfirmationCard';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, readAcceptanceFailure, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type DraftCommit, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeContractPatchError, describeError, readAcceptanceFailure, readPendingConfirmation, studioApi, contractSectionLabel, type AcceptanceFailure, type BuildResponse, type ChangePayload, type ContractPatch, type ContractRevisionChange, type DraftCommit, type GenerationMode, type ManualEditSecurity, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionDetail, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
@@ -68,6 +70,17 @@ export default function StudioPage() {
   const [building, setBuilding] = useState(false);
   const [runningPlan, setRunningPlan] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
+  // N2：进入手动编辑前的基准版本；丢弃与契约 patch 都必须以它为父。
+  const [editBaseline, setEditBaseline] = useState<{ id: number; label: string } | null>(null);
+  const [pendingContractPatch, setPendingContractPatch] = useState<ContractPatch | null>(null);
+  const [contractOpen, setContractOpen] = useState(false);
+  const [contractError, setContractError] = useState<string | null>(null);
+  const [acceptanceFailure, setAcceptanceFailure] = useState<AcceptanceFailure | null>(null);
+  const [failureVersionId, setFailureVersionId] = useState<number | null>(null);
+  const [confirmingFailure, setConfirmingFailure] = useState(false);
+  const [failureConfirmError, setFailureConfirmError] = useState<string | null>(null);
+  const [securityNotice, setSecurityNotice] = useState<ManualEditSecurity | null>(null);
+  const [contractNotice, setContractNotice] = useState<{ changes: ContractRevisionChange[] } | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<'chat' | 'preview'>('chat');
   const [drawer, setDrawer] = useState(false);
@@ -105,10 +118,32 @@ export default function StudioPage() {
     setActiveVersion(detail.project.current_version ?? null);
     setCurrentVersion(detail.versions.find(item => item.internal_version_no === detail.project.current_version) ?? null);
     setEditing(false);
+    setEditBaseline(null);
+    setPendingContractPatch(null);
+    setContractOpen(false);
+    setContractError(null);
+    setAcceptanceFailure(null);
+    setFailureVersionId(null);
+    setFailureConfirmError(null);
+    setSecurityNotice(null);
+    setContractNotice(null);
     setVersionsOpen(false);
     setChangeIntent('auto');
     setConfirmTick(tick => tick + 1);
     await loadVersionLists(detail.project.id);
+  };
+
+  /** 进入手动编辑：记录进入前的基准，丢弃与契约 patch 都以它为准。 */
+  const startEditing = (version?: VersionSummary | VersionDetail | null) => {
+    const baseline = version ?? currentVersion;
+    setEditBaseline(baseline ? { id: baseline.id, label: baseline.tag ?? '草稿' } : null);
+    setPendingContractPatch(null);
+    setContractError(null);
+    setAcceptanceFailure(null);
+    setFailureVersionId(null);
+    setFailureConfirmError(null);
+    setContractNotice(null);
+    setEditing(true);
   };
 
   useEffect(() => {
@@ -227,6 +262,7 @@ export default function StudioPage() {
     note?: string;
     removeAssertionIds?: string[];
     confirmAssertionRemoval?: boolean;
+    contractPatch?: ContractPatch;
   }) => {
     const buildId = await terminal.begin(params.projectId);
     terminal.watch(params.projectId, buildId);
@@ -277,6 +313,7 @@ export default function StudioPage() {
       note: params.note,
       remove_assertion_ids: params.removeAssertionIds,
       confirm_assertion_removal: params.confirmAssertionRemoval,
+      contract_patch: params.contractPatch,
     };
     for (let round = 0; ; round += 1) {
       try {
@@ -306,6 +343,35 @@ export default function StudioPage() {
         }
       }
     }
+  };
+
+  /** 未验证失败现场的一次确认：只推进指针并写审计，不标记为验收通过。 */
+  const confirmFailureUnverified = () => {
+    if (!activeProject || !failureVersionId || operation.busy) return;
+    const projectId = activeProject.id;
+    const versionId = failureVersionId;
+    setConfirmingFailure(true);
+    setFailureConfirmError(null);
+    void operation.run(async () => {
+      setStageLabel('正在确认未验证版本…');
+      try {
+        await studioApi.confirmUnverified(projectId, versionId, {
+          confirm: true,
+          reason: '手动编辑失败现场确认继承断言未通过',
+        });
+        setAcceptanceFailure(null);
+        setFailureVersionId(null);
+        setEditing(false);
+        setEditBaseline(null);
+        setPendingContractPatch(null);
+        await applyDetail(await studioApi.getProject(projectId));
+      } catch (failure) {
+        setFailureConfirmError(describeError(failure));
+      } finally {
+        setConfirmingFailure(false);
+        setStageLabel('');
+      }
+    });
   };
 
   const approvePlan = (message: StudioMessage) => {
@@ -453,21 +519,55 @@ export default function StudioPage() {
     if (operation.busy || !activeProject) return;
     const projectId = activeProject.id;
     const baseVersion = currentVersion;
+    const baseVersionId = editBaseline?.id ?? baseVersion?.id;
+    const contractPatch = pendingContractPatch ?? undefined;
     let built: BuildResponse | null = null;
+    setSecurityNotice(null);
+    setContractNotice(null);
+    setAcceptanceFailure(null);
+    setFailureVersionId(null);
     void operation.run(async () => {
       setBuilding(true);
       try {
         if (!built) {
-          built = await executeChange({
-            projectId,
-            requirement: note.trim() || '手动编辑源码',
-            planSummary: baseVersion?.label ?? '',
-            profileKey: profile,
-            baseVersionId: baseVersion?.id,
-            generationMode: 'manual_edit',
-            html,
-            note,
-          });
+          try {
+            built = await executeChange({
+              projectId,
+              requirement: note.trim() || '手动编辑源码',
+              planSummary: baseVersion?.label ?? '',
+              profileKey: profile,
+              baseVersionId,
+              generationMode: 'manual_edit',
+              html,
+              note,
+              contractPatch,
+            });
+          } catch (failure) {
+            // 契约错误按字段展示，并重新打开契约编辑定位；不得只报“保存失败”。
+            const contractIssue = describeContractPatchError(failure);
+            if (contractIssue) {
+              setContractError(contractIssue.message);
+              setContractOpen(true);
+            }
+            const acceptance = readAcceptanceFailure(failure);
+            if (acceptance) {
+              setAcceptanceFailure(acceptance);
+              setFailureConfirmError(null);
+              setEditing(true);
+              // 失败版本已落为草稿，刷新列表让“失败现场”可定位；不推进指针。
+              const latest = await studioApi.getProject(projectId);
+              updateSummary(latest.project);
+              setMessages(latest.messages);
+              const newest = latest.versions.reduce<VersionSummary | null>(
+                (current, item) =>
+                  !current || item.internal_version_no > current.internal_version_no ? item : current,
+                null
+              );
+              setFailureVersionId(newest?.id ?? null);
+              await loadVersionLists(projectId);
+            }
+            throw failure;
+          }
         }
         updateSummary(built.project);
         setArtifactHtml(built.artifact_html);
@@ -476,7 +576,44 @@ export default function StudioPage() {
         await applyDetail(await studioApi.getProject(projectId));
         setPreviewUrl(built.preview_url ?? null);
         setMobileTab('preview');
+        // 安全扫描默认 warn：提交后用可见的非阻断提示说明结果。
+        const detail = await studioApi.getVersion(built.version.id, projectId).catch(() => null);
+        const security = detail?.manual_edit_security ?? null;
+        setSecurityNotice(
+          security && security.mode === 'warn' && (security.warnings?.length ?? 0) > 0 ? security : null
+        );
+        // 契约编辑提交后立刻给出可读的变更记录；历史明细可在版本详情回看。
+        if (contractPatch?.operations.length) {
+          const revisionList = await studioApi
+            .getContractRevisions(built.version.id, projectId)
+            .catch(() => null);
+          const changes = revisionList?.revisions.flatMap((item) => item.changes) ?? [];
+          setContractNotice(changes.length ? { changes } : null);
+        }
       } finally { setBuilding(false); setStageLabel(''); }
+    });
+  };
+
+  /** 丢弃本次手动编辑：回到进入编辑前的基准，未确认的草稿由服务端标记 discarded。 */
+  const discardEdit = () => {
+    if (!activeProject || !editBaseline || operation.busy) return;
+    const projectId = activeProject.id;
+    const baseVersionId = editBaseline.id;
+    void operation.run(async () => {
+      setStageLabel('正在丢弃本次编辑…');
+      try {
+        await studioApi.discardEdit(projectId, { base_version_id: baseVersionId });
+        setEditing(false);
+        setEditBaseline(null);
+        setPendingContractPatch(null);
+        setContractError(null);
+        setAcceptanceFailure(null);
+        setFailureVersionId(null);
+        setFailureConfirmError(null);
+        setSecurityNotice(null);
+        setContractNotice(null);
+        await applyDetail(await studioApi.getProject(projectId));
+      } finally { setStageLabel(''); }
     });
   };
 
@@ -492,6 +629,60 @@ export default function StudioPage() {
         <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `${activeProject.current_version_tag ?? '草稿'} · ${versions.length} 个版本 · ${drafts.length} 份草稿` : '共享工作台'}</p></div>
         <div className="ml-auto flex gap-1 lg:hidden">{(['chat', 'preview'] as const).map(tab => <button key={tab} disabled={busy} onClick={() => setMobileTab(tab)} className={cn('rounded px-2 py-1 text-xs', mobileTab === tab ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft')}>{tab === 'chat' ? '对话' : '预览'}</button>)}</div>
       </header>
+      {securityNotice ? (
+        <div role="status" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[11.5px] text-amber-800">
+          <span className="font-medium">安全扫描提示（不阻断）</span>
+          <span>
+            发现 {securityNotice.warnings?.length ?? 0} 项常规提示；
+            本次提交已保存为草稿，可在版本详情的“安全扫描”查看明细。
+          </span>
+          <button
+            type="button"
+            aria-label="关闭安全扫描提示"
+            onClick={() => setSecurityNotice(null)}
+            className="ml-auto flex h-5 w-5 items-center justify-center rounded text-amber-700 hover:bg-amber-100"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.9} />
+          </button>
+        </div>
+      ) : null}
+      {contractNotice ? (
+        <div role="status" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-paper px-4 py-1.5 text-[11.5px] text-ink-soft">
+          <span className="font-medium text-ink">契约变更已记录</span>
+          <span>{contractNotice.changes.length} 处</span>
+          <span className="min-w-0 flex-1 truncate">
+            {contractNotice.changes
+              .map((change) => {
+                const op = change.op === 'add' ? '新增' : change.op === 'remove' ? '删除' : '修改';
+                return `${op} ${contractSectionLabel(change.section)} · ${change.key ?? '未记录'}`;
+              })
+              .join('；')}
+          </span>
+          <button
+            type="button"
+            aria-label="关闭契约变更提示"
+            onClick={() => setContractNotice(null)}
+            className="ml-auto flex h-5 w-5 items-center justify-center rounded text-ink-faint hover:bg-paper"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.9} />
+          </button>
+        </div>
+      ) : null}
+      {acceptanceFailure ? (
+        <AcceptanceFailurePanel
+          failure={acceptanceFailure}
+          onDismiss={() => setAcceptanceFailure(null)}
+          onEdit={() => setEditing(true)}
+          onOpenContract={() => setContractOpen(true)}
+          onConfirm={
+            failureVersionId != null && acceptanceFailure.status === 'unverified'
+              ? confirmFailureUnverified
+              : undefined
+          }
+          confirming={confirmingFailure}
+          confirmError={failureConfirmError}
+        />
+      ) : null}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <section aria-label="需求对话" className={cn('flex min-h-0 min-w-0 w-full flex-col lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line', mobileTab === 'preview' && 'hidden lg:flex')}>
           {messages.length === 0 && !busy && !error ? (
@@ -586,9 +777,20 @@ export default function StudioPage() {
         </section>
         <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>
           {editing && artifactHtml ? (
-            <ArtifactEditor initialHtml={artifactHtml} busy={busy} readOnly={busy} onSave={submitEdit} onCancel={() => setEditing(false)} />
+            <ArtifactEditor
+              initialHtml={artifactHtml}
+              busy={busy}
+              readOnly={busy}
+              onSave={submitEdit}
+              onCancel={() => { setEditing(false); setContractError(null); }}
+              onDiscard={editBaseline ? discardEdit : undefined}
+              discardTargetLabel={editBaseline?.label}
+              onOpenContract={editBaseline ? () => setContractOpen(true) : undefined}
+              contractChangeCount={pendingContractPatch?.operations.length ?? 0}
+              contractError={contractError}
+            />
           ) : (
-            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} currentVersion={currentVersion} activeVersion={activeVersion} hasHistory={versions.length > 0 || drafts.length > 0} onRestore={restoreVersion} onSaveVersion={activeProject ? saveCurrentVersion : undefined} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} onShowVersions={() => setVersionsOpen(true)} />
+            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} currentVersion={currentVersion} activeVersion={activeVersion} hasHistory={versions.length > 0 || drafts.length > 0} onRestore={restoreVersion} onSaveVersion={activeProject ? saveCurrentVersion : undefined} restoring={busy} onAction={action => operation.run(action)} onEdit={() => startEditing(currentVersion)} onShowVersions={() => setVersionsOpen(true)} />
           )}
         </div>
       </div>
@@ -610,13 +812,22 @@ export default function StudioPage() {
             finally { setStageLabel(''); }
           });
         }}
+        onUnverifiedConfirmed={() => {
+          const projectId = activeProject?.id;
+          if (!projectId) return;
+          void operation.run(async () => {
+            setStageLabel('正在刷新确认后的版本…');
+            try { await applyDetail(await studioApi.getProject(projectId)); }
+            finally { setStageLabel(''); }
+          });
+        }}
         onManualFix={detail => {
           setArtifactHtml(detail.artifact_html ?? null);
           setCurrentVersion(detail);
           setActiveVersion(detail.internal_version_no ?? null);
           setPreviewUrl(null);
           setVersionsOpen(false);
-          setEditing(true);
+          startEditing(detail);
         }}
         onRemoveRegressionAssertions={async (detail, assertionIds) => {
           const projectId = detail.project_id;
@@ -640,6 +851,19 @@ export default function StudioPage() {
               await applyDetail(await studioApi.getProject(projectId));
             } finally { setStageLabel(''); }
           });
+        }}
+      />
+      <ContractEditorDialog
+        open={contractOpen && Boolean(activeProject) && editBaseline != null}
+        projectId={activeProject?.id ?? 0}
+        versionId={editBaseline?.id ?? null}
+        busy={busy}
+        error={contractError}
+        onClose={() => setContractOpen(false)}
+        onApply={patch => {
+          setPendingContractPatch(patch.operations.length ? patch : null);
+          setContractError(null);
+          setContractOpen(false);
         }}
       />
     </main>

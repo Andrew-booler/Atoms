@@ -1,14 +1,18 @@
-import { Loader2, RotateCcw, Trash2, X } from 'lucide-react';
+import { Loader2, RotateCcw, ShieldAlert, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  acceptanceFixHint,
+  contractSectionLabel,
   describeError,
   studioApi,
   type AcceptanceRepair,
   type AcceptanceReport,
   type AcceptanceResultRecord,
+  type ContractRevision,
   type DraftCommit,
   type FeatureEntry,
+  type ManualEditSecurity,
   type VersionDetail,
   type VersionSummary,
 } from '@/lib/studio';
@@ -20,9 +24,17 @@ const ACCEPTANCE_LABELS: Record<string, string> = {
   not_applicable: '无可执行行为',
 };
 
+/** 验收结论的分类口径：失败阻断、未验证可确认、不适用。 */
+const ACCEPTANCE_KIND_LABELS: Record<string, string> = {
+  failed: '失败 · 阻断推进',
+  unverified: '未验证 · 可确认一次',
+  not_applicable: '不适用 · 不能在此推进',
+};
+
 const acceptanceTone = (status?: string | null) => {
   if (status === 'passed') return 'border-emerald-200 bg-emerald-50 text-emerald-700';
   if (status === 'failed') return 'border-red-200 bg-red-50 text-red-600';
+  if (status === 'not_applicable') return 'border-line bg-paper text-ink-soft';
   return 'border-amber-200 bg-amber-50 text-amber-700';
 };
 
@@ -89,12 +101,65 @@ function AcceptanceRow({ result }: { result: AcceptanceResultRecord }) {
         {result.selector ? <span className="mono text-ink-faint">{result.selector}</span> : null}
       </div>
       {!result.passed ? (
-        <p className="mt-1 text-ink-soft">
-          期望 {evidenceText(result.expected)}；实际 {evidenceText(result.actual)}
-          {result.error ? `；错误 ${result.error}` : ''}
-        </p>
+        <>
+          <p className="mt-1 text-ink-soft">
+            期望 {evidenceText(result.expected)}；实际 {evidenceText(result.actual)}
+            {result.error ? `；错误 ${result.error}` : ''}
+          </p>
+          <p className="mt-0.5 text-ink-faint">修正路径：{acceptanceFixHint(result)}</p>
+        </>
       ) : null}
     </li>
+  );
+}
+
+const SECURITY_SEVERITY_LABELS: Record<string, string> = {
+  high: '高',
+  medium: '中',
+  low: '低',
+};
+
+function SecurityNotice({ security }: { security: ManualEditSecurity }) {
+  const warnings = security.warnings ?? [];
+  const mode = String(security.mode || 'warn');
+  const blocked = security.blocked === true;
+  const tone = blocked
+    ? 'border-red-200 bg-red-50 text-red-600'
+    : 'border-amber-200 bg-amber-50 text-amber-800';
+  return (
+    <div className={`rounded border px-2 py-1.5 text-[11.5px] ${tone}`}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.8} />
+        <span className="font-medium">
+          {blocked ? '安全扫描已阻断' : mode === 'block' ? '安全扫描（阻断开关已开启）' : '安全扫描提示（不阻断）'}
+        </span>
+        <span className="text-[11px] opacity-80">
+          {warnings.length ? `提示 ${warnings.length} 项` : '未发现可疑内容'}
+        </span>
+        {Object.entries(security.counts ?? {}).map(([severity, count]) =>
+          count ? (
+            <span key={severity} className="text-[11px] opacity-80">
+              {SECURITY_SEVERITY_LABELS[severity] ?? severity} {count}
+            </span>
+          ) : null
+        )}
+      </div>
+      {warnings.length ? (
+        <ul className="mt-1 space-y-0.5">
+          {warnings.slice(0, 5).map((warning, index) => (
+            <li key={`${warning.rule ?? 'finding'}-${index}`}>
+              {warning.message || warning.rule || '未记录规则'}
+              {warning.evidence ? (
+                <span className="mono ml-1 text-[10.5px] opacity-70">{warning.evidence}</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {warnings.length > 5 ? (
+        <p className="mt-0.5 text-[10.5px] opacity-70">其余 {warnings.length - 5} 项见版本审计。</p>
+      ) : null}
+    </div>
   );
 }
 
@@ -167,6 +232,10 @@ interface VersionHistoryDialogProps {
   loadAcceptance?: (versionId: number, projectId: number) => Promise<AcceptanceReport[]>;
   /** Phase 20：测试或复用场景可注入定向修复审计读取器。 */
   loadRepairs?: (versionId: number, projectId: number) => Promise<AcceptanceRepair[]>;
+  /** N2：契约变更历史读取器；只有版本确有契约时才读取。 */
+  loadContractRevisions?: (versionId: number, projectId: number) => Promise<ContractRevision[]>;
+  /** 未验证确认推进成功后刷新项目与版本列表。 */
+  onUnverifiedConfirmed?: () => void;
   /** Phase 20：显式删除失败回归断言并重新提交验收（需二次确认）。 */
   onRemoveRegressionAssertions?: (detail: VersionDetail, assertionIds: string[]) => Promise<void> | void;
 }
@@ -185,6 +254,8 @@ export function VersionHistoryDialog({
   loadDetail,
   loadAcceptance,
   loadRepairs,
+  loadContractRevisions,
+  onUnverifiedConfirmed,
   onRemoveRegressionAssertions,
 }: VersionHistoryDialogProps) {
   const activeId = useMemo(
@@ -204,6 +275,11 @@ export function VersionHistoryDialog({
   const [pendingRemovalIds, setPendingRemovalIds] = useState<string[] | null>(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   const [removalError, setRemovalError] = useState<string | null>(null);
+  const [contractRevisions, setContractRevisions] = useState<ContractRevision[]>([]);
+  const [contractRevisionsError, setContractRevisionsError] = useState<string | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [decisionTick, setDecisionTick] = useState(0);
 
   useEffect(() => {
     if (!open) return;
@@ -236,6 +312,7 @@ export function VersionHistoryDialog({
     setDecisionError(null);
     setPendingRemovalIds(null);
     setRemovalError(null);
+    setConfirmError(null);
 
     // 生产环境一次读取报告与定向修复审计；测试可分别注入读取器。
     if (!loadAcceptance && !loadRepairs) {
@@ -262,7 +339,26 @@ export function VersionHistoryDialog({
         .catch((failure) => { if (!cancelled) setRepairsError(describeError(failure)); });
     }
     return () => { cancelled = true; };
-  }, [open, selectedId, projectId, loadAcceptance, loadRepairs]);
+  }, [open, selectedId, projectId, loadAcceptance, loadRepairs, decisionTick]);
+
+  // 契约变更历史只在版本确有契约时读取；旧版本没有契约就没有审计可查。
+  useEffect(() => {
+    const hasContract = detail?.contract_status === 'stored' || Boolean(detail?.contract);
+    if (!open || selectedId == null || !hasContract) {
+      setContractRevisions([]);
+      setContractRevisionsError(null);
+      return;
+    }
+    let cancelled = false;
+    const load =
+      loadContractRevisions ??
+      ((id: number, pid: number) => studioApi.getContractRevisions(id, pid));
+    setContractRevisionsError(null);
+    void load(selectedId, projectId)
+      .then((value) => { if (!cancelled) setContractRevisions(value); })
+      .catch((failure) => { if (!cancelled) setContractRevisionsError(describeError(failure)); });
+    return () => { cancelled = true; };
+  }, [open, selectedId, projectId, detail?.contract, detail?.contract_status, loadContractRevisions]);
 
   useEffect(() => {
     if (!open) return;
@@ -335,6 +431,24 @@ export function VersionHistoryDialog({
       .then(() => { onClose(); })
       .catch((failure) => { setDecisionError(describeError(failure)); })
       .finally(() => { setDecisionBusy(false); });
+  };
+
+  // N2：手动编辑继承断言未通过时，确认一次才推进指针；不等于验收通过。
+  const confirmUnverified = () => {
+    if (!detail || confirmBusy || latestReport?.status !== 'unverified') return;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    void studioApi
+      .confirmUnverified(projectId, detail.id, {
+        confirm: true,
+        reason: '版本详情中确认继承断言未通过，推进当前指针',
+      })
+      .then(() => {
+        setDecisionTick((tick) => tick + 1);
+        onUnverifiedConfirmed?.();
+      })
+      .catch((failure) => { setConfirmError(describeError(failure)); })
+      .finally(() => { setConfirmBusy(false); });
   };
 
   return (
@@ -546,6 +660,9 @@ export function VersionHistoryDialog({
                         <span className={`rounded border px-1.5 py-0.5 text-[11px] ${acceptanceTone(latestReport.status)}`}>
                           {ACCEPTANCE_LABELS[latestReport.status] ?? latestReport.status}
                         </span>
+                        <span className={`rounded border px-1.5 py-0.5 text-[11px] ${acceptanceTone(latestReport.status)}`}>
+                          {ACCEPTANCE_KIND_LABELS[latestReport.status] ?? latestReport.status}
+                        </span>
                         <span className="text-[11px] text-ink-faint">
                           第 {latestReport.attempt} 次
                           {latestReport.retry_of_report_id
@@ -556,6 +673,23 @@ export function VersionHistoryDialog({
                           执行器 {latestReport.runner || '未记录'} · {latestReport.duration_ms ?? 0}ms
                         </span>
                       </div>
+                      {latestReport.status === 'failed' ? (
+                        <p className="text-[11.5px] leading-[1.6] text-ink-soft">
+                          新增断言失败会阻断推进；该版本作为草稿保留，不提供确认入口。
+                          可按下面的修正路径就地改源码，或按需修改契约后重新提交。
+                        </p>
+                      ) : latestReport.status === 'unverified' ? (
+                        <p className="text-[11.5px] leading-[1.6] text-ink-soft">
+                          未验证表示这次验收没有拿到通过结论（例如继承断言回归或验收环境不可用）。
+                          确认一次只代表你接受该结果并推进项目当前指针，会写入决策审计；
+                          不会标记为验收通过，也不会自动存为版本。
+                        </p>
+                      ) : latestReport.status === 'not_applicable' ? (
+                        <p className="text-[11.5px] leading-[1.6] text-ink-soft">
+                          不适用表示本次没有可执行的行为断言，不能在这里确认推进；
+                          如需带风险保存，请在手动编辑提交时显式确认。
+                        </p>
+                      ) : null}
                       {latestReport.results.length ? (
                         <ul className="space-y-1">
                           {latestReport.results.map((result, index) => (
@@ -644,6 +778,25 @@ export function VersionHistoryDialog({
                           </ul>
                         </div>
                       ) : null}
+                      {latestReport.status === 'unverified' && detail?.change_kind === 'manual_edit' ? (
+                        <div className="rounded border border-amber-300 bg-amber-50 px-2 py-2 text-[11.5px] text-amber-800">
+                          <p className="leading-[1.6]">
+                            确认一次只代表你接受这些继承断言未通过的结果，并推进项目当前指针、
+                            写入决策审计；不会把结果标为验收通过，也不会自动存为版本。
+                          </p>
+                          <button
+                            type="button"
+                            disabled={confirmBusy}
+                            onClick={confirmUnverified}
+                            className="mt-1.5 inline-flex h-7 items-center rounded-md bg-amber-600 px-2 text-[11.5px] font-medium text-white disabled:opacity-40"
+                          >
+                            {confirmBusy ? '正在确认…' : '确认一次并推进'}
+                          </button>
+                          {confirmError ? (
+                            <p className="mt-1 text-red-600">{confirmError}</p>
+                          ) : null}
+                        </div>
+                      ) : null}
                       {latestReport.status === 'failed' ? (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           {failedRegressionIds.length && onRemoveRegressionAssertions ? (
@@ -718,6 +871,47 @@ export function VersionHistoryDialog({
                         </div>
                       ) : null}
                     </div>
+                  )}
+                </Field>
+
+                <Field label="安全扫描">
+                  {detail.manual_edit_security ? (
+                    <SecurityNotice security={detail.manual_edit_security} />
+                  ) : (
+                    <span className="text-ink-soft">该版本没有手动编辑安全扫描记录（生成版本或历史版本）。</span>
+                  )}
+                </Field>
+
+                <Field label="契约变更历史">
+                  {contractRevisionsError ? (
+                    <span className="text-red-600">读取失败：{contractRevisionsError}</span>
+                  ) : contractRevisions.length ? (
+                    <ul className="space-y-1">
+                      {contractRevisions.map((revision) => (
+                        <li key={revision.id} className="rounded border border-line bg-paper px-2 py-1.5 text-[11.5px]">
+                          <p className="mono text-ink-faint">
+                            {formatDateTime(revision.created_at)} ·{' '}
+                            {revision.source === 'manual_edit' ? '手动编辑' : revision.source === 'generation' ? '生成' : revision.source} ·{' '}
+                            {revision.actor === 'user' ? '用户' : revision.actor === 'generator' ? '生成器' : revision.actor}
+                          </p>
+                          <ul className="mt-0.5 space-y-0.5 text-ink-soft">
+                            {revision.changes.map((change, index) => (
+                              <li key={`${revision.id}-${index}`}>
+                                {change.op === 'add' ? '新增' : change.op === 'remove' ? '删除' : change.op === 'upsert' ? '写入' : '修改'}{' '}
+                                {contractSectionLabel(change.section)} · {change.key ?? '未记录'}
+                                {change.op !== 'remove' && change.op !== 'add' ? (
+                                  <span className="block break-all text-[10.5px] text-ink-faint">
+                                    {evidenceText(change.before)} → {evidenceText(change.after)}
+                                  </span>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="text-ink-soft">该版本没有契约变更记录。</span>
                   )}
                 </Field>
 
