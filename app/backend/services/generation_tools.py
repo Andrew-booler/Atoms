@@ -84,11 +84,14 @@ class GenerationToolContext:
             )
 
         output = result.output
+        #: 版本只认已存为版本（有 tag）；草稿单列，并注明当前内容类型，避免误判页面停在最后一次确认。
         text = (
             f"项目上下文：名称={output.get('name', '')}；"
             f"状态={output.get('status', '')}；"
-            f"当前版本={output.get('current_version') or '无'}；"
-            f"版本数={output.get('version_count', 0)}；"
+            f"当前版本={output.get('current_version_tag') or '无（草稿）'}；"
+            f"当前内容类型={output.get('current_version_kind', 'none')}；"
+            f"已存为版本数={output.get('saved_version_count', 0)}；"
+            f"未确认草稿数={output.get('draft_count', 0)}；"
             f"描述={str(output.get('description') or '')[:120]}"
         )
         return ToolContextResult(text=text, tool=CONTEXT_TOOL_NAME)

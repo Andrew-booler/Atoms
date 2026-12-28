@@ -89,7 +89,9 @@ async def test_project_overview_and_artifact_digest(client, monkeypatch):
     overview = await _run_tool(client, project_id, "project_overview")
     assert overview.status_code == 200, overview.text
     assert overview.json()["output"]["id"] == project_id
-    assert overview.json()["output"]["version_count"] == 0
+    assert overview.json()["output"]["saved_version_count"] == 0
+    assert overview.json()["output"]["draft_count"] == 0
+    assert overview.json()["output"]["current_version_kind"] == "none"
 
     await _build_artifact(client, project_id)
 
@@ -120,7 +122,17 @@ async def test_project_overview_and_artifact_digest(client, monkeypatch):
 
     history = await _run_tool(client, project_id, "version_history", {"limit": 2})
     assert history.status_code == 200, history.text
-    assert [item["tag"] for item in history.json()["output"]["versions"]] == [None, "v1"]
+    history_items = history.json()["output"]["versions"]
+    assert [item["tag"] for item in history_items] == [None, "v1"]
+    # 历史逐条标注类型：未确认草稿与已存版本不混成一个数字。
+    assert [item["kind"] for item in history_items] == ["draft", "version"]
+
+    # 一条已存版本 + 一条草稿：两个计数分别为 1 和 1，且当前内容是草稿。
+    overview = (await _run_tool(client, project_id, "project_overview")).json()["output"]
+    assert overview["saved_version_count"] == 1
+    assert overview["draft_count"] == 1
+    assert overview["current_version_tag"] is None
+    assert overview["current_version_kind"] == "draft"
 
 
 async def test_tool_errors_are_normalized(client, monkeypatch):
@@ -155,7 +167,8 @@ async def test_tool_execution_is_user_scoped(client, other_headers, monkeypatch)
         client, other_project, "project_overview", headers=other_headers
     )
     assert own.status_code == 200
-    assert own.json()["output"]["version_count"] == 0
+    assert own.json()["output"]["saved_version_count"] == 0
+    assert own.json()["output"]["draft_count"] == 0
 
 
 async def test_disabled_tool_is_hidden_and_rejected(client, monkeypatch):

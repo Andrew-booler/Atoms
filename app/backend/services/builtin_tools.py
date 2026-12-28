@@ -1,8 +1,8 @@
 """Phase 6/7 内置工具集（只读、无外部网络调用）。
 
 四个工具都按 user_id + project_id 查询，供 Agent 与发布前检查使用：
-- ``project_overview``：项目摘要与版本数量；
-- ``version_history``：最近版本列表；
+- ``project_overview``：项目摘要、已存为版本数与未确认草稿数；
+- ``version_history``：最近版本/草稿列表（逐条标注类型）；
 - ``artifact_digest``：当前产物的大小、短哈希与结构指标（不返回 HTML 正文）；
 - ``security_scan``：对当前产物做 XSS/外链/密钥扫描，返回结构化门禁报告。
 """
@@ -10,7 +10,7 @@ import hashlib
 from typing import Any
 
 from pydantic import Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from core import error_codes
 from core.exceptions import NotFoundError
@@ -53,29 +53,42 @@ async def _load_current_version(ctx: ToolContext, project: Projects) -> Studio_v
 
 async def project_overview(ctx: ToolContext, _payload: EmptyInput) -> dict:
     project = await _load_owned_project(ctx)
-    version_count = await ctx.db.scalar(
+    #: 版本只认已显式“存为版本”（有 tag）的记录；未确认草稿单列，不混成一个数字。
+    saved_version_count = await ctx.db.scalar(
         select(func.count(Studio_versions.id)).where(
             Studio_versions.project_id == project.id,
             Studio_versions.user_id == ctx.user_id,
+            Studio_versions.tag.is_not(None),
         )
     )
-    current_tag = None
-    if project.current_version:
-        current_tag = await ctx.db.scalar(
-            select(Studio_versions.tag).where(
-                Studio_versions.internal_version_no == project.current_version,
-                Studio_versions.user_id == ctx.user_id,
-                Studio_versions.project_id == ctx.project_id,
-            )
+    draft_count = await ctx.db.scalar(
+        select(func.count(Studio_versions.id)).where(
+            Studio_versions.project_id == project.id,
+            Studio_versions.user_id == ctx.user_id,
+            Studio_versions.tag.is_(None),
+            # 显式丢弃的编辑不再计入未确认草稿。
+            or_(
+                Studio_versions.snapshot_state.is_(None),
+                Studio_versions.snapshot_state != "discarded",
+            ),
         )
+    )
+    current = await _load_current_version(ctx, project)
     return {
         "id": project.id,
         "name": project.name,
         "description": project.description or "",
         "status": project.status or "draft",
         #: 只给版本 tag；当前指向草稿（未存为版本）时为空。
-        "current_version_tag": current_tag,
-        "version_count": int(version_count or 0),
+        "current_version_tag": current.tag if current is not None else None,
+        #: 工作区当前实际内容的类型：version=已确认版本，draft=未确认草稿，none=无内容。
+        #: Agent 据此判断页面是否停在最后一次确认，而不是把草稿误当版本。
+        "current_version_kind": (
+            "version" if current is not None and current.tag else
+            "draft" if current is not None else "none"
+        ),
+        "saved_version_count": int(saved_version_count or 0),
+        "draft_count": int(draft_count or 0),
     }
 
 
@@ -87,6 +100,11 @@ async def version_history(ctx: ToolContext, payload: VersionHistoryInput) -> dic
             .where(
                 Studio_versions.project_id == ctx.project_id,
                 Studio_versions.user_id == ctx.user_id,
+                # 显式丢弃的草稿不再出现在历史里（版本不受影响）。
+                or_(
+                    Studio_versions.snapshot_state.is_(None),
+                    Studio_versions.snapshot_state != "discarded",
+                ),
             )
             .order_by(Studio_versions.internal_version_no.desc())
             .limit(payload.limit)
@@ -99,6 +117,8 @@ async def version_history(ctx: ToolContext, payload: VersionHistoryInput) -> dic
                 "id": row.id,
                 #: 版本标识只给 tag；为空表示仍是草稿。
                 "tag": row.tag,
+                #: 逐条标注类型，避免把草稿混进版本计数：version / draft。
+                "kind": "version" if row.tag else "draft",
                 "change_kind": row.change_kind,
                 "label": row.label or "",
                 "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -155,7 +175,7 @@ async def security_scan_artifact(ctx: ToolContext, _payload: EmptyInput) -> dict
 _BUILTIN_SPECS = (
     ToolSpec(
         name="project_overview",
-        description="读取当前项目的名称、状态与版本数量。",
+        description="读取当前项目的名称、状态、已存为版本数与未确认草稿数。",
         source=TOOL_SOURCE_BUILTIN,
         permission=PROJECT_READ,
         project_scoped=True,
