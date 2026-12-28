@@ -114,6 +114,8 @@ async def lifespan(app: FastAPI):
 
         await workspace_selfcheck.run_startup_selfcheck(db_manager.session)
         # MODULE_STARTUP_END
+        # AI 调用留档按保留期清理：只删除过期行，失败不阻断启动。
+        await _cleanup_ai_call_archive()
         pass
 
     # 沙箱回收器：启动时清理残留容器，后台定期回收过期执行
@@ -162,6 +164,22 @@ async def lifespan(app: FastAPI):
         await close_database()
         # MODULE_SHUTDOWN_END
         pass
+
+
+async def _cleanup_ai_call_archive() -> None:
+    """按保留期清理 AI 调用留档，避免表无限增长（失败只告警，不阻断启动）。"""
+    from core.database import db_manager
+    from services import ai_call_archive
+
+    try:
+        async with db_manager.session() as session:
+            removed = await ai_call_archive.cleanup_expired(session)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - 清理属于运维动作，不得阻断启动
+        logger.warning("AI 调用留档清理失败（不阻断启动）：%s", exc)
+        return
+    if removed:
+        logger.info("已清理 %d 条过期 AI 调用留档", removed)
 
 
 async def _sandbox_cleanup_loop(interval: int) -> None:

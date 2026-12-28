@@ -110,6 +110,7 @@ from services import (
     agent_handoffs,
     agent_orchestrator,
     agent_tool_calling,
+    ai_call_archive,
     ai_usage,
     ai_usage_store,
     artifact_contract,
@@ -560,9 +561,22 @@ async def _emit_event(
                 pass
 
 
-def _usage_ctx(db: AsyncSession, *, user_id: str, build_id: Optional[str]) -> Dict[str, Any]:
-    """用量落库上下文：即使没有 build_id 也要记录到该用户名下。"""
-    return {"db": db, "user_id": user_id, "build_id": build_id}
+def _usage_ctx(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    build_id: Optional[str],
+    project_id: Optional[int] = None,
+    iteration_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """用量与调用留档的落库上下文：即使没有 build_id 也要记录到该用户/项目名下。"""
+    return {
+        "db": db,
+        "user_id": user_id,
+        "build_id": build_id,
+        "project_id": project_id,
+        "iteration_id": iteration_id,
+    }
 
 
 def _providers_summary(exc: AllProvidersFailedError) -> str:
@@ -1164,6 +1178,25 @@ async def _persist_usage(
                 pass
 
 
+async def _persist_ai_calls(
+    ctx: Optional[Dict[str, Any]], entries: List[Dict[str, Any]]
+) -> None:
+    """把阶段内每次模型往返留档落库；失败只记日志，不影响构建主流程。"""
+    if not ctx or not entries:
+        return
+    try:
+        await ai_call_archive.save_calls(ctx["db"], entries)
+        await ctx["db"].commit()
+    except Exception:  # noqa: BLE001 - 留档是观测能力，不阻断业务
+        logger.warning("写入 AI 调用留档失败：%s", ctx.get("build_id") or "-", exc_info=True)
+        rollback = getattr(ctx["db"], "rollback", None)
+        if rollback is not None:
+            try:
+                await rollback()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class _BuildStage:
     """阶段记录器：进入时发 stage_started，退出时发 stage_finished 或 error。
 
@@ -1190,11 +1223,21 @@ class _BuildStage:
         self.requirement = requirement
         self._started_at = 0.0
         self._usage_token = None
+        self._archive_token = None
         self._narrative_token = None
 
     async def __aenter__(self) -> "_BuildStage":
         self._started_at = time.monotonic()
         self._usage_token = ai_usage.begin_stage(self.stage)
+        # 调用留档：按阶段采集每次模型往返的摘要；无 build_id 也记录到该用户名下。
+        usage_ctx = self.usage_ctx or {}
+        self._archive_token = ai_call_archive.begin_stage(
+            self.stage,
+            user_id=usage_ctx.get("user_id"),
+            project_id=usage_ctx.get("project_id") or (self.ctx or {}).get("project_id"),
+            build_id=usage_ctx.get("build_id"),
+            iteration_id=usage_ctx.get("iteration_id"),
+        )
         # 阶段内采集 provider 思考正文；未返回思考时采集为空，不影响既有输出。
         self._narrative_token = model_narrative.begin_stage(self.stage)
         # 仅在多 Agent 开关打开时附带角色信息；关闭时事件 data 与既有形态一致。
@@ -1215,10 +1258,15 @@ class _BuildStage:
             model_narrative.finish_stage(self._narrative_token)
             self._narrative_token = None
         usage = ai_usage.finish_stage(self._usage_token) if self._usage_token is not None else None
+        # 先结束采集再落库：即使本阶段抛错，已经发生的往返也要留档。
+        archive_entries = ai_call_archive.finish_stage(self._archive_token)
+        self._archive_token = None
         fallbacks = ai_usage.fallbacks()
         duration_ms = int((time.monotonic() - self._started_at) * 1000)
         if usage:
             await _persist_usage(self.usage_ctx, self.stage, usage.get("entries") or [])
+        if archive_entries:
+            await _persist_ai_calls(self.usage_ctx, archive_entries)
         if exc is None:
             await _emit_event(
                 self.ctx,
@@ -2252,7 +2300,13 @@ async def plan(
 
     async with _BuildStage(
         ctx, "plan", *_STAGE_TEXT["plan"],
-        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        usage_ctx=_usage_ctx(
+            db,
+            user_id=current_user.id,
+            build_id=build_id,
+            project_id=project_id,
+            iteration_id=checkpoint_iteration.id if checkpoint_iteration else None,
+        ),
         requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
@@ -2496,7 +2550,13 @@ async def outline(
 
     async with _BuildStage(
         ctx, "outline", *_STAGE_TEXT["outline"],
-        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        usage_ctx=_usage_ctx(
+            db,
+            user_id=current_user.id,
+            build_id=build_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+        ),
         requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
@@ -3251,7 +3311,13 @@ async def artifact(
 
     async with _BuildStage(
         ctx, "artifact", *_STAGE_TEXT["artifact"],
-        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        usage_ctx=_usage_ctx(
+            db,
+            user_id=current_user.id,
+            build_id=build_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+        ),
         requirement=data.requirement,
     ):
         async with user_ai_config.activate_user_provider(
@@ -3741,7 +3807,9 @@ async def edit_artifact(
 
     async with _BuildStage(
         ctx, "artifact", "开始保存编辑", "编辑已保存",
-        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        usage_ctx=_usage_ctx(
+            db, user_id=current_user.id, build_id=build_id, project_id=project_id
+        ),
     ):
         try:
             html = validate_artifact_html(data.html)
@@ -4111,7 +4179,13 @@ async def change(
         "artifact",
         "开始处理变更",
         "变更已保存",
-        usage_ctx=_usage_ctx(db, user_id=current_user.id, build_id=build_id),
+        usage_ctx=_usage_ctx(
+            db,
+            user_id=current_user.id,
+            build_id=build_id,
+            project_id=project_id,
+            iteration_id=iteration_id,
+        ),
         requirement=data.requirement,
     ):
         model = "manual-edit"

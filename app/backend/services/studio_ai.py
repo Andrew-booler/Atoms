@@ -11,12 +11,13 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from core import error_codes
 from core.exceptions import ProviderError
 from schemas.aihub import ChatMessage, GenTxtRequest
-from services import agent_tool_calling, ai_usage, model_narrative
+from services import agent_tool_calling, ai_call_archive, ai_usage, model_narrative
 from services.aihub import (
     AI_MAX_RETRIES,
     AIHubService,
@@ -243,6 +244,16 @@ def sanitize_html(raw: str) -> str:
     return document
 
 
+def _message_text(content: Any) -> str:
+    """把 ChatMessage.content 归一成纯文本，供留档摘要使用（不改变请求本身）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [str(getattr(item, "text", "") or "") for item in content]
+        return "\n".join(part for part in parts if part)
+    return str(content or "")
+
+
 async def _chat_turn(
     service: Any,
     spec: Dict[str, str],
@@ -264,6 +275,11 @@ async def _chat_turn(
         tool_choice="auto" if tools else None,
     )
     prompt_chars = sum(len(str(getattr(message, "content", "") or "")) for message in messages)
+    # 留档用的输入摘要：每次往返的提示词原文交给 ai_call_archive 现算摘要与哈希，
+    # 默认不落全文（见 ADR-0055）。
+    prompt_text = "\n".join(
+        f"{message.role}: {_message_text(message.content)}" for message in messages
+    )
     for attempt in range(AI_MAX_RETRIES + 1):
         try:
             ai_usage.ensure_budget(
@@ -275,13 +291,38 @@ async def _chat_turn(
             raise ProviderError(
                 error_codes.STUDIO_AI_BUDGET_EXCEEDED, details=exc.details
             ) from exc
-        response = await service.gentxt(request, timeout=request_timeout)
+        started = time.monotonic()
+        try:
+            response = await service.gentxt(request, timeout=request_timeout)
+        except Exception as exc:
+            # 供应商失败也留档：只有错误码与输入摘要，便于按构建复核失败原因。
+            ai_call_archive.record_call(
+                provider=spec.get("provider"),
+                model=spec.get("id"),
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error_code=type(exc).__name__,
+                input_text=prompt_text,
+            )
+            raise
+        duration_ms = int((time.monotonic() - started) * 1000)
         # 阶段级 token 用量：模拟提供者没有 usage 时不会累加，最终为 None。
         ai_usage.record_usage(getattr(response, "usage", None))
         # 思考正文只进对话展示，不参与阶段输出与重试判定；未开启采集时为空操作。
         model_narrative.record(response, stage=stage)
         content = (response.content or "").strip()
         tool_calls = tuple(getattr(response, "tool_calls", None) or ())
+        ai_call_archive.record_call(
+            provider=ai_call_archive.provider_of_usage(getattr(response, "usage", None))
+            or spec.get("provider"),
+            model=getattr(response, "model", None) or spec.get("id"),
+            duration_ms=duration_ms,
+            usage=getattr(response, "usage", None),
+            input_text=prompt_text,
+            output_text=getattr(response, "content", None) or "",
+            tool_name=",".join(str(getattr(call, "name", "")) for call in tool_calls) or None,
+            tool_args="\n".join(str(getattr(call, "arguments", "") or "") for call in tool_calls)
+            or None,
+        )
         if content or tool_calls:
             tokens = int((getattr(response, "usage", None) or {}).get("total_tokens") or 0)
             return agent_tool_calling.ToolTurn(

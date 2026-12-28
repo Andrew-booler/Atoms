@@ -7,12 +7,13 @@
 mock 还是真实模型。
 """
 
+import json
 from copy import deepcopy
 from html import escape
 from typing import Optional, Protocol
 
 from core import provider_config
-from services import agent_prompts, ai_usage, aihub, artifact_patching, studio_ai
+from services import agent_prompts, ai_call_archive, ai_usage, aihub, artifact_patching, studio_ai
 from services.studio_examples import fixture as example_fixture
 
 # 向后兼容的公开出口：历史调用方（测试、宿主注入）依赖 studio_output.fixture。
@@ -42,18 +43,37 @@ class OutputProvider(Protocol):  # pragma: no cover - 类型协议，无运行�
 class MockOutputProvider:
     """示例驱动的确定性输出，命中示例返回对应示范网页，否则返回通用演示页。"""
 
+    #: 模拟模型的固定名，构建响应与留档共用，避免两处口径漂移。
+    MOCK_MODEL = "mock-fixed-v1"
+
     @staticmethod
-    def _record_call() -> None:
-        """模拟调用没有 token usage：显式记录一次空用量，绝不伪造数字。"""
+    def _record_call(
+        input_text: Optional[str] = None, output_text: Optional[str] = None
+    ) -> None:
+        """模拟调用没有 token usage：显式记录一次空用量，绝不伪造数字。
+
+        调用留档同样按真实形态记一行（provider/model 固定，token 为 NULL），
+        输入输出只给原始文本，摘要/哈希/截断与全文开关由 services.ai_call_archive 决定。
+        """
         ai_usage.record_usage(None, provider="mock")
+        ai_call_archive.record_call(
+            provider="mock",
+            model=MockOutputProvider.MOCK_MODEL,
+            duration_ms=0,
+            input_text=input_text,
+            output_text=output_text,
+        )
 
     async def plan(self, requirement: str, **kwargs) -> dict:
-        self._record_call()
-        return deepcopy(example_fixture(requirement)["plan"])
+        plan = deepcopy(example_fixture(requirement)["plan"])
+        self._record_call(
+            input_text=requirement, output_text=json.dumps(plan, ensure_ascii=False)
+        )
+        return plan
 
     async def questions(self, requirement: str, **kwargs) -> dict:
         """模拟澄清：固定两问，让问题卡闭环可在无真实模型时验收。"""
-        self._record_call()
+        self._record_call(input_text=requirement)
         return {
             "questions": [
                 {
@@ -70,15 +90,19 @@ class MockOutputProvider:
         }
 
     async def outline(self, requirement: str, plan: dict, **kwargs) -> dict:
-        self._record_call()
-        return deepcopy(example_fixture(requirement)["outline"])
+        outline = deepcopy(example_fixture(requirement)["outline"])
+        self._record_call(
+            input_text=requirement, output_text=json.dumps(outline, ensure_ascii=False)
+        )
+        return outline
 
     async def artifact(self, requirement: str, plan: dict, outline: dict, **kwargs) -> str:
-        self._record_call()
-        return example_fixture(requirement)["html"]
+        html = example_fixture(requirement)["html"]
+        self._record_call(input_text=requirement, output_text=html)
+        return html
 
     async def outline_patch(self, requirement: str, parent_outline: dict, **kwargs) -> dict:
-        self._record_call()
+        self._record_call(input_text=requirement)
         parent = artifact_patching.ensure_outline_keys(parent_outline)
         first = parent["sections"][0]
         updated = deepcopy(first)
@@ -96,12 +120,12 @@ class MockOutputProvider:
 
     async def assertions(self, requirement: str, **kwargs) -> list:
         """模拟 provider 不伪造断言：返回空列表，由确定性规则决定是否可验收。"""
-        self._record_call()
+        self._record_call(input_text=requirement)
         return []
 
     async def repair_patch(self, requirement: str, **kwargs) -> dict:
         """模拟 provider 不伪造补丁：返回空对象，由调用方回退整页重做。"""
-        self._record_call()
+        self._record_call(input_text=requirement)
         return {}
 
     async def section_patch(
@@ -114,7 +138,7 @@ class MockOutputProvider:
         design_tokens: str,
         **kwargs,
     ) -> str:
-        self._record_call()
+        self._record_call(input_text=requirement)
         blocks = []
         for operation in operations:
             if operation.get("op") not in {"add", "update"}:

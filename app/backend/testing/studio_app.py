@@ -20,6 +20,7 @@ from models.acceptance_decision import AcceptanceDecision
 from models.acceptance_repair import AcceptanceRepair
 from models.acceptance_report import AcceptanceReport
 from models.agent_handoffs import AgentHandoff
+from models.ai_call_records import AiCallRecord
 from models.ai_usage import AiUsageRecord
 from models.auth import User
 from models.build_events import BuildEvent
@@ -243,6 +244,7 @@ TABLES = [
     UserAIConfig.__table__,
     UserToolSetting.__table__,
     AiUsageRecord.__table__,
+    AiCallRecord.__table__,
     AgentHandoff.__table__,
     ProjectContext.__table__,
     ProjectKnowledge.__table__,
@@ -374,7 +376,7 @@ async def reset():
 
     _remove_artifact_root(resolve_artifact_root())
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs, "{SCHEMA}".studio_contract_revisions RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".ai_call_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs, "{SCHEMA}".studio_contract_revisions RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 
