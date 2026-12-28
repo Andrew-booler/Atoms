@@ -3,8 +3,10 @@ import asyncio
 import os
 import re
 import shutil
+import stat
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
@@ -329,6 +331,23 @@ app.include_router(user_usage.router)
 register_exception_handlers(app)
 
 
+def _remove_artifact_root(root: Path) -> None:
+    """删除产物根；Windows 上 Git 对象为只读，先去掉只读位再删，避免只删一半留下残缺 .git。
+
+    删除失败不再静默吞掉：reset 直接失败，比下一例在 init_repo 里撞上残缺仓库更容易定位。
+    """
+    if not root.exists():
+        return
+    for current, dirs, files in os.walk(root):
+        for name in dirs + files:
+            target = Path(current) / name
+            try:
+                os.chmod(target, os.stat(target).st_mode | stat.S_IWRITE)
+            except OSError:
+                pass
+    shutil.rmtree(root)
+
+
 @app.post('/__test/reset')
 async def reset():
     state.update(
@@ -351,7 +370,7 @@ async def reset():
     # 产物根同样归零：RESTART IDENTITY 会复用项目 id，若不清空会撞上上一例遗留的版本 tag。
     from core.workspace import resolve_artifact_root
 
-    shutil.rmtree(resolve_artifact_root(), ignore_errors=True)
+    _remove_artifact_root(resolve_artifact_root())
     async with engine.begin() as connection:
         await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}

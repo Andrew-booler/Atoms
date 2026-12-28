@@ -61,6 +61,19 @@ def test_commit_unchanged_content_reuses_commit(tmp_path):
     assert svc.read_entry(changed) == "<html>changed</html>"
 
 
+def test_init_repo_rejects_existing_invalid_git_dir(tmp_path):
+    """残缺 .git 不能被当成已初始化；按设计不自动重建，给出明确错误。"""
+    repo = tmp_path / "repo"
+    (repo / ".git" / "objects").mkdir(parents=True)
+
+    with pytest.raises(AppError) as info:
+        SnapshotService(repo).init_repo()
+
+    assert info.value.code == error_codes.ARTIFACT_REPO_INIT_FAILED
+    assert info.value.details["reason"] == "invalid_repo"
+    assert (repo / ".git" / "objects").is_dir()
+
+
 def test_create_tag_is_explicit_and_immutable(tmp_path):
     svc = _service(tmp_path)
     first, _ = svc.commit("<html>v1</html>")

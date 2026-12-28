@@ -97,6 +97,7 @@ class SnapshotService:
 
     def init_repo(self) -> None:
         if (self.repo_dir / ".git").exists():
+            self._assert_repo_valid()
             return
         self.repo_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -115,6 +116,31 @@ class SnapshotService:
             raise AppError(
                 error_codes.ARTIFACT_REPO_INIT_FAILED, details=exc.details
             ) from exc
+
+    def _assert_repo_valid(self) -> None:
+        """``.git`` 已存在时必须真的是本目录的仓库。
+
+        只判断目录存在会把残缺仓库（例如只剩 ``.git/objects``）当成已初始化，
+        后续写入才以 ``git_failed`` 暴露，错误码与原因都对不上。按设计仓库损坏
+        不做自动重建（数据库不存正文，重建会丢内容），这里给出明确失败。
+        """
+        try:
+            git_dir = _run_git(
+                self.repo_dir, "rev-parse", "--absolute-git-dir", timeout_ms=self.timeout_ms
+            )
+        except AppError as exc:
+            raise AppError(
+                error_codes.ARTIFACT_REPO_INIT_FAILED,
+                details={
+                    "reason": "invalid_repo",
+                    "stderr": (exc.details or {}).get("stderr", ""),
+                },
+            ) from exc
+        if Path(git_dir).resolve() != (self.repo_dir / ".git").resolve():
+            raise AppError(
+                error_codes.ARTIFACT_REPO_INIT_FAILED,
+                details={"reason": "invalid_repo", "stderr": ""},
+            )
 
     def write_entry(self, html: str) -> None:
         """写唯一产物文件 src/index.html 与固定 site.json。
