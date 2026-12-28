@@ -1,9 +1,11 @@
 """生产与测试共用的中间件装配。
 
-顺序（由外到内）：安全响应头 → CORS → 请求体上限 → 限流。
+顺序（由外到内）：请求关联 ID → 安全响应头 → CORS → 请求体上限 → 限流。
+- 请求关联 ID 最外层，保证 413/429 等提前返回的错误响应也带 X-Request-ID，
+  且该请求内所有日志行都能引到同一个 ID。
 - CORS 在限流/体积中间件之外，保证 413/429 等错误响应同样带 CORS 头，
   预检与错误响应行为一致。
-- 安全头最外层，覆盖包括 CORS 预检在内的所有响应。
+- 安全头覆盖包括 CORS 预检在内的所有响应。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from core.body_limit import RequestBodyLimitMiddleware
 from core.environment import get_env_bool
 from core.rate_limit import RateLimitMiddleware
+from core.request_id import REQUEST_ID_HEADER, RequestIDMiddleware
 from core.security_headers import SecurityHeadersMiddleware
 
 logger = logging.getLogger(__name__)
@@ -53,9 +56,12 @@ def configure_app_middlewares(app: FastAPI) -> None:
             "Retry-After",
             "X-RateLimit-Limit",
             "X-RateLimit-Remaining",
+            REQUEST_ID_HEADER,
         ],
     )
     app.add_middleware(SecurityHeadersMiddleware)
+    # 最后添加 = 最外层：请求关联 ID 覆盖其余中间件与异常处理器。
+    app.add_middleware(RequestIDMiddleware)
     logger.info("已装配 CORS 白名单：%s", ", ".join(origins) or "(空)")
 
 

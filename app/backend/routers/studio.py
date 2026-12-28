@@ -24,6 +24,7 @@ from core.exceptions import (
     SandboxUnavailableError,
     ValidationError,
 )
+from core.log_redaction import redact_sensitive_text
 from dependencies.auth import get_current_user, get_stream_user
 from dependencies.tools import scope_user_tool_settings
 from models.acceptance_decision import AcceptanceDecision
@@ -562,6 +563,42 @@ async def _emit_event(
 def _usage_ctx(db: AsyncSession, *, user_id: str, build_id: Optional[str]) -> Dict[str, Any]:
     """用量落库上下文：即使没有 build_id 也要记录到该用户名下。"""
     return {"db": db, "user_id": user_id, "build_id": build_id}
+
+
+def _providers_summary(exc: AllProvidersFailedError) -> str:
+    """降级全失败时把参与过的供应商列进日志，便于判断是配置还是供应商侧问题。"""
+    names = [failure.provider for failure in exc.failures if failure.provider]
+    return "providers=" + ",".join(sorted(dict.fromkeys(names)))
+
+
+def _log_stage_failure(
+    stage: str,
+    exc: BaseException,
+    *,
+    user_id: str,
+    project_id: Optional[int],
+    build_id: Optional[str] = None,
+    attempt: int = 1,
+    extra: str = "",
+) -> None:
+    """生成链路失败日志：带齐 user/project/build/stage/attempt。
+
+    此前这些日志只有异常类型名，用户报障时无法定位到具体用户、项目与构建；
+    request_id 由日志记录工厂自动附加（见 core.request_id），无需在调用点传。
+    只记异常类型名与脱敏截断后的短消息，不写提示词全文或堆栈正文。
+    """
+    detail = redact_sensitive_text(str(exc)).replace("\n", " ")[:200]
+    logger.error(
+        "生成链路失败 project_id=%s build_id=%s user_id=%s stage=%s attempt=%s error=%s detail=%s %s",
+        project_id,
+        build_id or "-",
+        user_id,
+        stage,
+        attempt,
+        type(exc).__name__,
+        detail or "-",
+        extra,
+    )
 
 
 def _run_id(build_id: Optional[str]) -> str:
@@ -2031,12 +2068,20 @@ async def ask_questions(
         except AppError:
             raise
         except AllProvidersFailedError as exc:
-            logger.error("Studio questions failed: 全部供应商失败")
+            _log_stage_failure(
+                "questions",
+                exc,
+                user_id=current_user.id,
+                project_id=project_id,
+                extra=_providers_summary(exc),
+            )
             raise ProviderError(
                 error_codes.AGENT_QUESTION_FAILED, details=_provider_details(exc)
             ) from exc
         except Exception as exc:  # noqa: BLE001 - 结构非法与供应商异常统一归一化
-            logger.error("Studio questions failed: %s", type(exc).__name__)
+            _log_stage_failure(
+                "questions", exc, user_id=current_user.id, project_id=project_id
+            )
             raise ProviderError(error_codes.AGENT_QUESTION_FAILED) from exc
         model = provider.model if provider is not None else model
 
@@ -2234,12 +2279,25 @@ async def plan(
             except AppError:
                 raise
             except AllProvidersFailedError as exc:
-                logger.error("Studio plan failed: 全部供应商失败")
+                _log_stage_failure(
+                    "plan",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                    extra=_providers_summary(exc),
+                )
                 raise ProviderError(
                     error_codes.STUDIO_PLAN_FAILED, details=_provider_details(exc)
                 ) from exc
             except Exception as exc:  # noqa: BLE001
-                logger.error("Studio plan failed: %s", type(exc).__name__)
+                _log_stage_failure(
+                    "plan",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                )
                 raise ProviderError(error_codes.STUDIO_PLAN_FAILED) from exc
             context_manifest = orchestrator.last_context_manifest
 
@@ -2580,12 +2638,25 @@ async def outline(
             except AppError:
                 raise
             except AllProvidersFailedError as exc:
-                logger.error("Studio outline failed: 全部供应商失败")
+                _log_stage_failure(
+                    "outline",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                    extra=_providers_summary(exc),
+                )
                 raise ProviderError(
                     error_codes.STUDIO_OUTLINE_FAILED, details=_provider_details(exc)
                 ) from exc
             except Exception as exc:  # noqa: BLE001
-                logger.error("Studio outline failed: %s", type(exc).__name__)
+                _log_stage_failure(
+                    "outline",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                )
                 raise ProviderError(error_codes.STUDIO_OUTLINE_FAILED) from exc
 
         if payload is None:
@@ -2818,8 +2889,16 @@ async def _retry_acceptance_with_evidence(
     )
     try:
         html = await regenerate(acceptance.with_evidence(requirement, evidence))
-    except Exception:  # noqa: BLE001 - 重试失败不得覆盖首轮验收结论
-        logger.warning("验收失败后自动重试生成失败", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - 重试失败不得覆盖首轮验收结论
+        _log_stage_failure(
+            "artifact",
+            exc,
+            user_id=user_id,
+            project_id=project_id,
+            build_id=(ctx or {}).get("build_id"),
+            attempt=2,
+            extra="retry_after_acceptance_failure",
+        )
         return outcome
     if not html:
         return outcome
@@ -3206,12 +3285,25 @@ async def artifact(
             except AppError:
                 raise
             except AllProvidersFailedError as exc:
-                logger.error("Studio artifact failed: 全部供应商失败")
+                _log_stage_failure(
+                    "artifact",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                    extra=_providers_summary(exc),
+                )
                 raise ProviderError(
                     error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
                 ) from exc
             except Exception as exc:  # noqa: BLE001
-                logger.error("Studio artifact failed: %s", type(exc).__name__)
+                _log_stage_failure(
+                    "artifact",
+                    exc,
+                    user_id=current_user.id,
+                    project_id=project_id,
+                    build_id=build_id,
+                )
                 raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
             artifact_html = generated["html"]
             generation_mode = generated["generation_mode"]
@@ -4069,12 +4161,25 @@ async def change(
                 except AppError:
                     raise
                 except AllProvidersFailedError as exc:
-                    logger.error("Studio change failed: 全部供应商失败")
+                    _log_stage_failure(
+                        "artifact",
+                        exc,
+                        user_id=current_user.id,
+                        project_id=project_id,
+                        build_id=build_id,
+                        extra=_providers_summary(exc),
+                    )
                     raise ProviderError(
                         error_codes.STUDIO_ARTIFACT_FAILED, details=_provider_details(exc)
                     ) from exc
                 except Exception as exc:  # noqa: BLE001
-                    logger.error("Studio change failed: %s", type(exc).__name__)
+                    _log_stage_failure(
+                        "artifact",
+                        exc,
+                        user_id=current_user.id,
+                        project_id=project_id,
+                        build_id=build_id,
+                    )
                     raise ProviderError(error_codes.STUDIO_ARTIFACT_FAILED) from exc
                 artifact_html = generated["html"]
                 generation_mode = generated["generation_mode"]

@@ -8,11 +8,13 @@ from pydantic import BaseModel
 from core.error_codes import ARTIFACT_INVALID
 from core.exception_handlers import register_exception_handlers
 from core.exceptions import NotFoundError, ValidationError
+from core.request_id import RequestIDMiddleware
 
 
 @pytest.fixture()
 def client():
     app = FastAPI()
+    app.add_middleware(RequestIDMiddleware)
     register_exception_handlers(app)
 
     class Payload(BaseModel):
@@ -44,7 +46,20 @@ def client():
 def test_not_found_returns_code_and_chinese_message(client):
     response = client.get("/missing")
     assert response.status_code == 404
-    assert response.json() == {"code": "STUDIO_PROJECT_NOT_FOUND", "message": "项目不存在或已被删除。"}
+    body = response.json()
+    assert body["code"] == "STUDIO_PROJECT_NOT_FOUND"
+    assert body["message"] == "项目不存在或已被删除。"
+    # 错误体顶层字段固定为 code/message/request_id，可选 details；request_id 与响应头同值。
+    assert set(body) == {"code", "message", "request_id"}
+    assert body["request_id"]
+    assert body["request_id"] == response.headers["x-request-id"]
+
+
+def test_error_response_echoes_inbound_request_id(client):
+    response = client.get("/missing", headers={"X-Request-ID": "report-123"})
+    assert response.status_code == 404
+    assert response.json()["request_id"] == "report-123"
+    assert response.headers["x-request-id"] == "report-123"
 
 
 def test_validation_error_is_readable_chinese(client):
@@ -54,6 +69,7 @@ def test_validation_error_is_readable_chinese(client):
     assert body["code"] == "INTERNAL_VALIDATION_FAILED"
     assert body["message"] == "请求参数有误，请检查后重试。"
     assert body["details"]["fields"] == ["body.name"]
+    assert body["request_id"] == response.headers["x-request-id"]
 
 
 def test_legacy_http_exception_hides_raw_detail(client):
@@ -66,6 +82,9 @@ def test_legacy_http_exception_hides_raw_detail(client):
 def test_unhandled_exception_returns_generic_500_without_secret(client):
     response = client.get("/boom")
     assert response.status_code == 500
-    assert response.json() == {"code": "INTERNAL_ERROR", "message": "服务器内部错误，请稍后重试。"}
+    body = response.json()
+    assert body["code"] == "INTERNAL_ERROR"
+    assert body["message"] == "服务器内部错误，请稍后重试。"
+    assert body["request_id"] == response.headers["x-request-id"]
     assert "sk-live" not in response.text
     assert "Traceback" not in response.text

@@ -15,6 +15,7 @@ from core.environment import get_env_bool
 from core.exception_handlers import register_exception_handlers
 from core.log_redaction import install_sensitive_data_filter
 from core.middleware import configure_app_middlewares
+from core.request_id import install_request_id_log_factory
 from utils.logging_utils import cleanup_old_log_files
 
 try:
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 def setup_logging():
     """Configure the logging system."""
+    # 每条日志都带 request_id（不在请求内时为 "-"），必须在任何 handler 之前安装。
+    install_request_id_log_factory()
     if os.environ.get("IS_LAMBDA") == "true":
         return
 
@@ -42,7 +45,7 @@ def setup_logging():
     log_file = os.path.join(log_dir, f"app_{log_date}.log")
 
     # Configure log format
-    log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    log_format = "%(asctime)s - %(name)s - %(levelname)s - [%(request_id)s] %(message)s"
 
     # Configure the root logger
     logging.basicConfig(

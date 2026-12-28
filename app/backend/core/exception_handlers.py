@@ -1,6 +1,8 @@
 """全局异常处理器注册。
 
-统一契约：{"code": DOMAIN_REASON, "message": 中文文案, "details": {...}?}
+统一契约：{"code": DOMAIN_REASON, "message": 中文文案, "request_id": "...", "details": {...}?}
+``request_id`` 与响应头 ``X-Request-ID`` 同值，用户报障时可直接对上日志；
+未装配请求关联中间件时（例如单测里临时搭的 app）取占位符 ``-``。
 生产入口（main.py）与接口测试宿主都通过 register_exception_handlers 注册，
 避免测试与线上契约漂移。
 """
@@ -23,6 +25,7 @@ from core.error_codes import (
 )
 from core.exceptions import AppError, ProviderError
 from core.log_redaction import mask_email, redact_sensitive_text
+from core.request_id import NO_REQUEST_ID, REQUEST_ID_HEADER, request_id_or_dash
 from services.aihub import AllProvidersFailedError
 
 logger = logging.getLogger(__name__)
@@ -67,10 +70,12 @@ def _masked_email_from_body(raw: bytes) -> str:
 
 
 def _error_response(code: str, message: str, http_status: int, details: dict | None = None) -> JSONResponse:
-    content: dict = {"code": code, "message": message}
+    request_id = request_id_or_dash()
+    content: dict = {"code": code, "message": message, "request_id": request_id}
     if details:
         content["details"] = details
-    return JSONResponse(status_code=http_status, content=content)
+    headers = {REQUEST_ID_HEADER: request_id} if request_id != NO_REQUEST_ID else None
+    return JSONResponse(status_code=http_status, content=content, headers=headers)
 
 
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
