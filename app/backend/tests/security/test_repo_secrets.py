@@ -67,6 +67,52 @@ def test_env_files_are_not_tracked():
     assert ".env" in gitignore and ".env.local" in gitignore
 
 
+def _git_lines(*args):
+    """在仓库根执行 git 并返回非空输出行；git 不可用时直接失败。"""
+    git = shutil.which("git")
+    assert git, "仓库门禁需要 git 才能检查索引状态"
+    result = subprocess.run(
+        [git, *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _is_runtime_log_path(name):
+    """运行期日志文件（*.log）或日志目录（任意层的 logs/）下的文件。"""
+    parts = Path(name.replace("\\", "/")).parts
+    return name.lower().endswith(".log") or any(part.lower() == "logs" for part in parts)
+
+
+def test_runtime_logs_are_not_tracked():
+    """日志一旦入库就会永久留在历史里，且可能带邮箱/用户 id，必须卡在索引层。"""
+    offenders = [name for name in _git_lines("ls-files") if _is_runtime_log_path(name)]
+    assert not offenders, "以下运行期日志被误提交：" + "、".join(offenders)
+
+
+def test_untracked_runtime_logs_are_ignored():
+    """未跟踪但未被忽略的日志，会被下一次 `git add -A` 带进仓库。"""
+    offenders = [
+        name
+        for name in _git_lines("ls-files", "--others", "--exclude-standard")
+        if _is_runtime_log_path(name)
+    ]
+    assert not offenders, "以下日志未被 .gitignore 覆盖：" + "、".join(offenders)
+
+
+def test_gitignore_covers_runtime_logs():
+    rules = {
+        line.strip()
+        for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    }
+    assert "*.log" in rules, ".gitignore 必须忽略 *.log"
+    assert "logs/" in rules, ".gitignore 必须忽略任意层的 logs/ 目录"
+
+
 def test_log_redaction_removes_sensitive_values():
     raw = (
         "api_key=sk-live-abcdefghijklmnop "

@@ -2,7 +2,9 @@
 node_modules/
 __pycache__/
 *.py[cod]
+# 运行期日志：文件与目录都只留在本机/部署环境，绝不入库
 *.log
+logs/
 dist/
 test-results/
 playwright-report/
