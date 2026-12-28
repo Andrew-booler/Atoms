@@ -320,3 +320,112 @@ def test_generic_contract_does_not_invent_2048_defaults():
     assert contract.initial_state == []
     assert contract.display_samples == []
     assert all(item.id != "inv.tiles.initial" for item in contract.invariants)
+
+
+def _patch_entry(contract, key: str) -> dict:
+    entry = next(item for item in contract.to_payload()["initial_state"] if item["key"] == key)
+    return dict(entry)
+
+
+def test_contract_patch_allows_whitelisted_sections_and_returns_changes():
+    contract = _contract_2()
+    entry = _patch_entry(contract, "tiles.count")
+    entry["value"] = 4
+    updated, changes = artifact_contract.apply_contract_patch(
+        contract,
+        {
+            "operations": [
+                {"op": "upsert", "section": "initial_state", "key": "tiles.count", "value": entry},
+                {
+                    "op": "upsert",
+                    "section": "selectors",
+                    "key": "sel.status",
+                    "value": {"component_id": "status", "selector": "#status", "source": "user_explicit"},
+                },
+                {"op": "remove", "section": "components", "key": "game_over"},
+            ]
+        },
+    )
+
+    assert updated.state_value("tiles.count") == 4
+    assert contract.state_value("tiles.count") == 2
+    assert updated.selector("sel.status") == "#status"
+    assert "game_over" not in {item.id for item in updated.components}
+    assert [change["op"] for change in changes] == ["update", "add", "remove"]
+    assert all(change["section"] in {"initial_state", "selectors", "components"} for change in changes)
+
+
+def test_contract_patch_rejects_non_whitelisted_fields():
+    contract = _contract_2()
+    try:
+        artifact_contract.apply_contract_patch(
+            contract,
+            {"operations": [{"op": "upsert", "section": "initial_state", "key": "tiles.count", "value": {}}], "app": {}},
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "forbidden_patch"
+    else:  # pragma: no cover
+        raise AssertionError("白名单外字段必须拒绝")
+
+    try:
+        artifact_contract.apply_contract_patch(
+            contract,
+            {"operations": [{"op": "upsert", "section": "app", "key": "type", "value": {"type": "x"}}]},
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "forbidden_patch"
+    else:  # pragma: no cover
+        raise AssertionError("非白名单 section 必须拒绝")
+
+    try:
+        artifact_contract.apply_contract_patch(
+            contract,
+            {"operations": [{"op": "upsert", "section": "selectors", "key": "x", "value": {}}], "extra": 1},
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "forbidden_patch"
+    else:  # pragma: no cover
+        raise AssertionError("顶层未知字段必须拒绝")
+
+
+def test_contract_patch_rejects_invalid_or_incomplete_result():
+    contract = _contract_2()
+    try:
+        artifact_contract.apply_contract_patch(
+            contract,
+            {
+                "operations": [
+                    {
+                        "op": "upsert",
+                        "section": "selectors",
+                        "key": "sel.ghost",
+                        "value": {"component_id": "ghost", "selector": "#ghost", "source": "user_explicit"},
+                    }
+                ]
+            },
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "invalid_contract"
+    else:  # pragma: no cover
+        raise AssertionError("指向不存在组件的选择器必须拒绝")
+
+    try:
+        artifact_contract.apply_contract_patch(
+            contract,
+            {"operations": [{"op": "remove", "section": "initial_state", "key": "score"}]},
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "incomplete_contract"
+    else:  # pragma: no cover
+        raise AssertionError("删除 2048 必需初始状态必须拒绝")
+
+
+def test_contract_patch_requires_base_contract():
+    try:
+        artifact_contract.apply_contract_patch(
+            None, {"operations": [{"op": "remove", "section": "components", "key": "x"}]}
+        )
+    except artifact_contract.ContractPatchError as exc:
+        assert exc.reason == "no_base_contract"
+    else:  # pragma: no cover
+        raise AssertionError("无父契约不能打 patch")

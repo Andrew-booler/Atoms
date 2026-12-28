@@ -11,6 +11,8 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from pydantic import ValidationError
+
 from models.studio_iterations import loads_json
 from schemas.acceptance import AcceptanceAction, AcceptanceAssertion, AcceptanceCheck, AcceptanceExpectation
 from schemas.artifact_contract import (
@@ -20,6 +22,7 @@ from schemas.artifact_contract import (
     ContractEvent,
     ContractFeature,
     ContractInvariant,
+    ContractPatch,
     ContractProvenance,
     ContractSelector,
     ContractStorageKey,
@@ -94,6 +97,24 @@ class ContractIncompleteError(ValueError):
     def __init__(self, missing: Sequence[str]):
         self.missing = list(missing)
         super().__init__("契约核心字段缺失")
+
+
+class ContractPatchError(ValueError):
+    """手动编辑契约 patch 非法；路由映射为 422，并给出明确错误码与原因。"""
+
+    def __init__(self, reason: str, details: Optional[Dict[str, Any]] = None):
+        self.reason = reason
+        self.details = dict(details or {})
+        super().__init__(reason)
+
+
+#: 契约 patch 的键字段：选择器/组件用 id，初始值与展示样例用 key。
+_PATCH_KEY_FIELDS = {
+    "selectors": "id",
+    "initial_state": "key",
+    "display_samples": "key",
+    "components": "id",
+}
 
 
 def detect_app_type(text: str) -> str:
@@ -869,6 +890,112 @@ def validate_final_contract(contract: ArtifactContract) -> ArtifactContract:
         if not contract.components or not contract.features:
             raise ContractIncompleteError(["components", "features"])
     return contract
+
+
+def apply_contract_patch(
+    base: Optional[ArtifactContract],
+    patch: Any,
+) -> Tuple[ArtifactContract, List[Dict[str, Any]]]:
+    """应用手动编辑契约 patch，返回（新契约，结构化差异）。
+
+    白名单只允许 ``selectors`` / ``initial_state`` / ``display_samples`` /
+    ``components``；合法字段之外的 section、未知键、身份不一致、patch 后契约
+    不合法都抛 ``ContractPatchError``，绝不静默忽略（见设计 §8 D3）。
+    """
+    if base is None:
+        raise ContractPatchError("no_base_contract")
+    if isinstance(patch, dict):
+        try:
+            patch = ContractPatch.model_validate(patch)
+        except ValidationError as exc:
+            errors = exc.errors(include_context=False, include_url=False)
+            forbidden = any(
+                error.get("type") == "extra_forbidden"
+                or (
+                    error.get("type") == "literal_error"
+                    and any(part in ("section", "op") for part in error.get("loc") or ())
+                )
+                for error in errors
+            )
+            raise ContractPatchError(
+                "forbidden_patch" if forbidden else "invalid_patch",
+                {"errors": errors},
+            ) from exc
+    if not isinstance(patch, ContractPatch):
+        raise ContractPatchError("invalid_patch")
+
+    payload = base.to_payload()
+    changes: List[Dict[str, Any]] = []
+    for operation in patch.operations:
+        key_field = _PATCH_KEY_FIELDS[operation.section]
+        items = list(payload.get(operation.section) or [])
+        index = next(
+            (
+                position
+                for position, item in enumerate(items)
+                if isinstance(item, dict) and item.get(key_field) == operation.key
+            ),
+            -1,
+        )
+        if operation.op == "remove":
+            if index < 0:
+                raise ContractPatchError(
+                    "unknown_key", {"section": operation.section, "key": operation.key}
+                )
+            before = items.pop(index)
+            payload[operation.section] = items
+            changes.append(
+                {
+                    "op": "remove",
+                    "section": operation.section,
+                    "key": operation.key,
+                    "before": before,
+                    "after": None,
+                }
+            )
+            continue
+
+        value = dict(operation.value or {})
+        identity = value.get(key_field)
+        if identity is None:
+            value[key_field] = operation.key
+        elif identity != operation.key:
+            raise ContractPatchError(
+                "key_mismatch",
+                {
+                    "section": operation.section,
+                    "key": operation.key,
+                    "value_key": identity,
+                },
+            )
+        before = items[index] if index >= 0 else None
+        if index >= 0:
+            items[index] = value
+        else:
+            items.append(value)
+        payload[operation.section] = items
+        changes.append(
+            {
+                "op": "update" if before is not None else "add",
+                "section": operation.section,
+                "key": operation.key,
+                "before": before,
+                "after": value,
+            }
+        )
+
+    try:
+        contract = ArtifactContract.model_validate(payload)
+    except ValidationError as exc:
+        raise ContractPatchError(
+            "invalid_contract",
+            {"errors": exc.errors(include_context=False, include_url=False)},
+        ) from exc
+    try:
+        validate_final_contract(contract)
+    except ContractIncompleteError as exc:
+        raise ContractPatchError("incomplete_contract", {"missing": exc.missing}) from exc
+    return contract, changes
 
 
 def reconcile_outline_contract(

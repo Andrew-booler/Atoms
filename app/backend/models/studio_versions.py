@@ -30,6 +30,8 @@ class Studio_versions(Base):
     snapshot_state: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     snapshot_reused: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     content_sha256: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    #: 手动编辑安全扫描审计（warn 模式只记录不阻断）：JSON 含 mode/blocked/warnings。
+    manual_edit_security_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Phase 18：版本与变更单、父版本及生成语义的关联字段（旧版本可为空）。
     iteration_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
     parent_version_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)

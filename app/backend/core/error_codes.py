@@ -23,6 +23,14 @@ STUDIO_CONTRACT_INVALID = "STUDIO_CONTRACT_INVALID"
 STUDIO_CONTRACT_CONFLICT = "STUDIO_CONTRACT_CONFLICT"
 #: 契约缺少核心字段且模板无法安全补全（409）。
 STUDIO_CONTRACT_INCOMPLETE = "STUDIO_CONTRACT_INCOMPLETE"
+#: 手动编辑契约 patch 含白名单之外的字段或 section（422）。
+STUDIO_CONTRACT_PATCH_FORBIDDEN = "STUDIO_CONTRACT_PATCH_FORBIDDEN"
+#: 手动编辑契约 patch 结构/取值不合法，应用后契约校验失败（422）。
+STUDIO_CONTRACT_PATCH_INVALID = "STUDIO_CONTRACT_PATCH_INVALID"
+#: 手动编辑安全扫描在 block 模式命中三类硬阻断（422）。
+STUDIO_MANUAL_EDIT_BLOCKED = "STUDIO_MANUAL_EDIT_BLOCKED"
+#: 丢弃编辑缺少进入编辑前的基准版本或提交（422）。
+STUDIO_DISCARD_BASE_REQUIRED = "STUDIO_DISCARD_BASE_REQUIRED"
 #: 本次验证的模型 token 预算已耗尽（409/422，调用前硬拦截）。
 STUDIO_AI_BUDGET_EXCEEDED = "STUDIO_AI_BUDGET_EXCEEDED"
 #: Phase 19：行为验收未通过（断言失败 / 差分无区分度）。
@@ -131,6 +139,10 @@ ERROR_MESSAGES: dict[str, str] = {
     STUDIO_CONTRACT_INVALID: "产物契约不合法，请检查运行初始状态与展示样例。",
     STUDIO_CONTRACT_CONFLICT: "页面结构中的初始状态与计划契约不一致，请确认后重试。",
     STUDIO_CONTRACT_INCOMPLETE: "产物契约缺少核心字段，请补充后再生成。",
+    STUDIO_CONTRACT_PATCH_FORBIDDEN: "契约 patch 含不允许修改的字段，只允许改选择器、初始值、展示样例与组件。",
+    STUDIO_CONTRACT_PATCH_INVALID: "契约 patch 不合法，请检查变更内容后重试。",
+    STUDIO_MANUAL_EDIT_BLOCKED: "手动编辑内容命中硬阻断安全规则，已拒绝提交。",
+    STUDIO_DISCARD_BASE_REQUIRED: "丢弃编辑缺少进入编辑前的版本或提交，无法确定要回到的内容。",
     STUDIO_AI_BUDGET_EXCEEDED: "本次验证的模型 token 预算已耗尽，已停止后续调用。",
     STUDIO_ACCEPTANCE_FAILED: "本次改动未通过行为验收，新版本已保存为草稿。",
     STUDIO_ACCEPTANCE_UNAVAILABLE: "行为验收未能执行，新版本已保存为草稿，需要你确认后才能继续。",

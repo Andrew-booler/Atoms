@@ -25,6 +25,7 @@ from models.auth import User
 from models.build_events import BuildEvent
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
+from models.studio_contract_revision import StudioContractRevision
 from models.studio_iteration_steps import StudioIterationStep
 from models.studio_iterations import StudioIteration
 from models.task_queue import TaskQueueItem
@@ -253,6 +254,7 @@ TABLES = [
     AcceptanceDecision.__table__,
     AcceptanceRepair.__table__,
     WorkspaceRepairs.__table__,
+    StudioContractRevision.__table__,
 ]
 
 
@@ -372,7 +374,7 @@ async def reset():
 
     _remove_artifact_root(resolve_artifact_root())
     async with engine.begin() as connection:
-        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs RESTART IDENTITY'))
+        await connection.execute(text(f'TRUNCATE "{SCHEMA}".studio_messages, "{SCHEMA}".studio_versions, "{SCHEMA}".projects, "{SCHEMA}".executions, "{SCHEMA}".build_events, "{SCHEMA}".user_ai_configs, "{SCHEMA}".user_tool_settings, "{SCHEMA}".ai_usage_records, "{SCHEMA}".agent_handoffs, "{SCHEMA}".project_contexts, "{SCHEMA}".project_knowledge, "{SCHEMA}".task_queue_items, "{SCHEMA}".studio_iterations, "{SCHEMA}".studio_iteration_steps, "{SCHEMA}".acceptance_reports, "{SCHEMA}".acceptance_decisions, "{SCHEMA}".acceptance_repairs, "{SCHEMA}".studio_contract_revisions RESTART IDENTITY'))
     return {"schema": SCHEMA, "reset": True}
 
 

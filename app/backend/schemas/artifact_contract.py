@@ -165,6 +165,34 @@ class ContractOpenQuestion(BaseModel):
     default_if_unanswered: str = Field(default="", max_length=120)
 
 
+class ContractPatchOperation(BaseModel):
+    """手动编辑允许的单条契约变更；section 是白名单闭集。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["upsert", "remove"]
+    section: Literal["selectors", "initial_state", "display_samples", "components"]
+    key: str = Field(min_length=1, max_length=64)
+    #: upsert 必填；remove 不允许携带，避免“删除时顺手改了别的东西”。
+    value: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _check_value(self) -> "ContractPatchOperation":
+        if self.op == "upsert" and self.value is None:
+            raise ValueError("upsert 必须提供 value")
+        if self.op == "remove" and self.value is not None:
+            raise ValueError("remove 不允许提供 value")
+        return self
+
+
+class ContractPatch(BaseModel):
+    """契约 patch：只允许选择器、初始值、展示样例与组件增删。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operations: List[ContractPatchOperation] = Field(min_length=1, max_length=20)
+
+
 class ArtifactContract(BaseModel):
     """一份完整的契约快照；计划阶段允许 components/features 暂为空。"""
 
