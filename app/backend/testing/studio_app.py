@@ -2,8 +2,6 @@
 import asyncio
 import os
 import re
-import shutil
-import stat
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -37,6 +35,7 @@ from models.workspace_repairs import WorkspaceRepairs
 from routers import studio, tool_confirmations, user_ai, user_tools, user_usage
 from services import studio_output
 from services.execution import ExecutionService
+from testing import temp_workspace
 
 # 集成宿主默认放开限流阈值，避免用例内多次生成被误伤；限流专项用例会临时调低。
 os.environ.setdefault("APP_RATE_LIMIT_GENERATION_PER_MINUTE", "100000")
@@ -336,20 +335,13 @@ register_exception_handlers(app)
 
 
 def _remove_artifact_root(root: Path) -> None:
-    """删除产物根；Windows 上 Git 对象为只读，先去掉只读位再删，避免只删一半留下残缺 .git。
+    """把产物根恢复成用例初始状态：项目仓库原地重置，其余内容永久删除。
 
-    删除失败不再静默吞掉：reset 直接失败，比下一例在 init_repo 里撞上残缺仓库更容易定位。
+    产物根跨用例、跨运行复用（见 testing/temp_workspace.py）：不再每例新建并整棵删除
+    Git 仓库——那会把每个仓库的 40+ 个 ``.git`` 条目都送进回收站。重置语义与"刚建仓"
+    等价：无 ref、无工作副本，因此用例之间不会互相污染。
     """
-    if not root.exists():
-        return
-    for current, dirs, files in os.walk(root):
-        for name in dirs + files:
-            target = Path(current) / name
-            try:
-                os.chmod(target, os.stat(target).st_mode | stat.S_IWRITE)
-            except OSError:
-                pass
-    shutil.rmtree(root)
+    temp_workspace.reset_artifact_root(root)
 
 
 @app.post('/__test/reset')
@@ -371,7 +363,8 @@ async def reset():
     # 不同步清理，总量上限（SANDBOX_MAX_CONTAINERS）会持续累计并在第 N 个预览起拒绝启动。
     ExecutionService.cleanup_orphan_containers()
     ExecutionService.cleanup_orphan_workspaces()
-    # 产物根同样归零：RESTART IDENTITY 会复用项目 id，若不清空会撞上上一例遗留的版本 tag。
+    # 产物根原地归零：RESTART IDENTITY 会复用项目 id，仓库不复位会撞上上一例遗留的
+    # 版本 tag / 分支；重置后可见状态与"刚建仓"一致（见 testing/temp_workspace.py）。
     from core.workspace import resolve_artifact_root
 
     _remove_artifact_root(resolve_artifact_root())

@@ -5,10 +5,14 @@
 ``deadlock detected``，也会把对方刚写入的队列任务/项目清空（表现为 worker
 取不到任务或响应缺字段）。需要固定 schema 时用 ``STUDIO_TEST_SCHEMA`` 覆盖，
 并发运行时仍须各自使用唯一名称。PostgreSQL 不可用时跳过整组。
+
+临时目录按 docs/工程规范/测试组织与覆盖.md §9 的约定落在
+``ATOMS_TEST_TMP_ROOT``（默认 ``%TEMP%\\atoms-tests``）下，由
+``testing/temp_workspace.py`` 统一管理：产物根跨用例、跨运行复用，项目仓库不再
+每例新建并整棵删除；用例级的临时目录与沙箱工作区每例结束永久删除。
 """
 import asyncio
 import os
-import shutil
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,22 +23,13 @@ import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import text
 
-#: 未显式指定时按进程号隔离；会话结束时回收该 schema 与沙箱工作区。
+from testing import temp_workspace as tmpws
+
+#: 未显式指定时按进程号隔离；会话结束时回收该 schema。
 _AUTO_SCHEMA = "STUDIO_TEST_SCHEMA" not in os.environ
 os.environ.setdefault("STUDIO_TEST_SCHEMA", f"studio_test_api_{os.getpid()}")
-#: 测试宿主会清空 SANDBOX_ROOT 下的全部工作区；按进程隔离，避免并发的
-#: 另一轮测试删掉本轮正在使用的预览文件。
-_AUTO_SANDBOX_ROOT = "SANDBOX_ROOT" not in os.environ
-os.environ.setdefault(
-    "SANDBOX_ROOT",
-    str(Path(tempfile.gettempdir()) / f"atoms_sandbox_test_{os.getpid()}"),
-)
-#: 产物根同样按进程隔离；每例开始由测试宿主清空，避免 RESTART IDENTITY 复用项目 id 时
-#: 撞上上一例遗留的版本 tag。
-os.environ.setdefault(
-    "ARTIFACT_ROOT",
-    str(Path(tempfile.gettempdir()) / f"atoms2_artifacts_test_{os.getpid()}"),
-)
+#: 产物根跨运行复用（仓库骨架与对象库），用例之间原地重置；见 temp_workspace.artifacts_root。
+os.environ.setdefault("ARTIFACT_ROOT", str(tmpws.artifacts_root()))
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres",
@@ -42,6 +37,12 @@ os.environ.setdefault(
 os.environ.setdefault("APP_AUTH_SECRET", "test-auth-secret")
 # 集成测试通过同一份配置切到假实现（走既有 provider 接口），端点代码不判断"是否测试"。
 os.environ.setdefault("APP_PROVIDER", "mock")
+# 真实浏览器（Playwright）子进程的临时目录也收敛到会话根，浏览器 profile 不再散落在
+# %TEMP%。先显式冻结本进程的 tempfile 缓存（gettempdir 只在首次调用时取值），
+# 之后改 TMP/TEMP 只影响子进程，不影响 pytest 自己的 tmp_path。
+tempfile.gettempdir()
+os.environ["TMP"] = str(tmpws.session_subdir("playwright-tmp"))
+os.environ["TEMP"] = os.environ["TMP"]
 
 from core.auth import create_access_token  # noqa: E402
 from core.database import get_db  # noqa: E402
@@ -54,13 +55,8 @@ from testing import studio_app as host  # noqa: E402
 
 @pytest.fixture(scope="session", autouse=True)
 def isolated_test_schema():
-    """会话结束后回收自动创建的 schema 与沙箱工作区。"""
+    """会话结束后回收自动创建的 schema（临时目录由根 conftest 统一删除）。"""
     yield
-    if _AUTO_SANDBOX_ROOT:
-        shutil.rmtree(os.environ["SANDBOX_ROOT"], ignore_errors=True)
-    # 产物根按进程隔离，会话结束一并回收（仓库是 Git 权威记录，测试内可随时重建）。
-    if "ARTIFACT_ROOT" in os.environ:
-        shutil.rmtree(os.environ["ARTIFACT_ROOT"], ignore_errors=True)
     if not _AUTO_SCHEMA:
         return
 
@@ -122,7 +118,7 @@ async def api_client():
 
 
 @pytest_asyncio.fixture
-async def client():
+async def client(request):
     # 先探测 PostgreSQL 可用性，避免连接失败伪装成用例失败。
     try:
         async with host.engine.connect() as conn:
@@ -130,11 +126,12 @@ async def client():
     except Exception:
         pytest.skip("PostgreSQL 不可用，跳过接口集成测试")
 
-    # 每例独立产物根：数据库 RESTART IDENTITY 会复用项目 id，若复用同一目录会撞上
-    # 上一例遗留的版本 tag；独立目录同时避开 Windows 下沙箱占用文件导致的清理残留。
-    artifact_root = Path(tempfile.mkdtemp(prefix="atoms2_art_")) / "root"
-    previous_root = os.environ.get("ARTIFACT_ROOT")
-    os.environ["ARTIFACT_ROOT"] = str(artifact_root)
+    # 用例级目录：沙箱工作区按用例隔离，用例结束后整目录永久删除（不进回收站）。
+    # 产物根不在这里：它在会话内复用，由测试宿主的 /__test/reset 原地重置
+    # （数据库 RESTART IDENTITY 会复用项目 id，重置保证用例之间互不污染）。
+    case = tmpws.case_dir(request.node.nodeid)
+    previous_sandbox = os.environ.get("SANDBOX_ROOT")
+    os.environ["SANDBOX_ROOT"] = str(case / "sandbox")
     headers = {"Authorization": f"Bearer {_token(host.TEST_USER_ID)}"}
     try:
         async with host.lifespan(host.app):
@@ -146,11 +143,11 @@ async def client():
                 assert reset.status_code == 200
                 yield ac
     finally:
-        if previous_root is None:
-            os.environ.pop("ARTIFACT_ROOT", None)
+        if previous_sandbox is None:
+            os.environ.pop("SANDBOX_ROOT", None)
         else:
-            os.environ["ARTIFACT_ROOT"] = previous_root
-        shutil.rmtree(artifact_root.parent, ignore_errors=True)
+            os.environ["SANDBOX_ROOT"] = previous_sandbox
+        tmpws.remove_tree(case)
 
 
 @pytest.fixture
