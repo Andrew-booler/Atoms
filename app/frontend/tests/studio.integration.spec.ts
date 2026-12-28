@@ -35,7 +35,11 @@ async function open(page: Page) { await page.goto('/'); await expect(page.getByR
 async function submit(page: Page, value = '记录饮水') { await composer(page).fill(value); await page.getByRole('button', { name: '生成计划', exact: true }).click(); await expect(page.getByRole('button', { name: '确认执行' }).last()).toBeEnabled(); }
 async function confirm(page: Page) { const accept = (dialog: { accept: () => Promise<void> }) => void dialog.accept(); page.on('dialog', accept); try { await page.getByRole('button', { name: '确认执行' }).last().click(); await expect(composer(page)).toBeEnabled(); await expect(previewHeading(page)).toBeVisible(); } finally { page.off('dialog', accept); } }
 
-test.beforeEach(async ({ request }) => { await call(request, '/__test/reset', {}); });
+test.beforeEach(async ({ request }) => {
+  await call(request, '/__test/reset', {});
+  // 界面按“已添加 API Key”放开输入；reset 会清空配置，这里逐例补一条测试配置。
+  await call(request, '/api/v1/user/ai-config', { name: '集成测试模型', base_url: 'https://api.example/v1', api_key: 'sk-test-12345678', model: 'mock-fixed-v1' });
+});
 
 test('导航-集成-01：初始化共享入口无登录且请求依次完成', async ({ page }) => {
   const events: { type: 'start' | 'end'; path: string; at: number }[] = [];
