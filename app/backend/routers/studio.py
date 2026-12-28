@@ -32,6 +32,7 @@ from models.acceptance_report import AcceptanceReport
 from models.execution import Execution
 from models.project_context import ProjectContext, ProjectKnowledge
 from models.projects import Projects
+from models.studio_contract_revision import StudioContractRevision
 from models.studio_iterations import CHANGE_KINDS, GENERATION_MODES, StudioIteration, dumps_json, loads_json
 from models.studio_messages import Studio_messages
 from models.studio_versions import Studio_versions
@@ -41,6 +42,7 @@ from schemas.acceptance import (
     AcceptanceRepairOut,
     AcceptanceReportListOut,
     AcceptanceReportOut,
+    UnverifiedConfirmRequest,
 )
 from schemas.auth import UserResponse
 from schemas.studio import (
@@ -56,6 +58,10 @@ from schemas.studio import (
     CheckpointOut,
     CheckpointResumeResponse,
     CheckpointStepOut,
+    ContractRevisionListOut,
+    ContractRevisionOut,
+    DiscardEditOut,
+    DiscardEditRequest,
     DraftCommitOut,
     DraftListResponse,
     EditArtifactRequest,
@@ -108,12 +114,14 @@ from services import (
     artifact_contract,
     artifact_patching,
     builtin_tools,  # noqa: F401 - 导入即注册内置工具
+    contract_revision,
     feature_contract,
     generation_tools,
     model_narrative,
     project_context,
     question_card,
     reviewer_gate,
+    security_scan,
     studio_checkpoints,
     task_queue,
     tool_executor,
@@ -199,6 +207,74 @@ def _version_html(version: Optional[Studio_versions]) -> Optional[str]:
     if version is None:
         return None
     return version_detail.read_version_artifact(version)
+
+
+def _apply_manual_contract_patch(
+    data: Any, base_version: Optional[Studio_versions]
+) -> Tuple[Optional[Any], List[Dict[str, Any]]]:
+    """手动编辑的契约来源：有 patch 走白名单变更，无 patch 原样继承父契约。
+
+    patch 非法（白名单外字段、未知键、改后契约不合法）一律 422，不静默忽略。
+    """
+    parent = artifact_contract.contract_from_version(base_version)
+    patch = getattr(data, "contract_patch", None)
+    if patch is None:
+        return parent, []
+    try:
+        return artifact_contract.apply_contract_patch(parent, patch)
+    except artifact_contract.ContractPatchError as exc:
+        code = (
+            error_codes.STUDIO_CONTRACT_PATCH_FORBIDDEN
+            if exc.reason == "forbidden_patch"
+            else error_codes.STUDIO_CONTRACT_PATCH_INVALID
+        )
+        raise ValidationError(code, details={"reason": exc.reason, **exc.details}) from exc
+
+
+def _manual_edit_security(html: str) -> Dict[str, Any]:
+    """手动编辑安全扫描：默认 warn 只记录；block 模式只阻断三类硬阻断。"""
+    report = security_scan.scan_manual_edit(html)
+    if report.get("blocked"):
+        raise ValidationError(
+            error_codes.STUDIO_MANUAL_EDIT_BLOCKED,
+            details={
+                "mode": report.get("mode"),
+                "hard_block_hits": report.get("hard_block_hits") or [],
+                "findings": (report.get("warnings") or [])[:8],
+            },
+        )
+    return report
+
+
+async def _record_contract_revision(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    project_id: int,
+    version_id: Optional[int],
+    iteration_id: Optional[int],
+    source: str,
+    actor: str,
+    parent: Optional[Any],
+    current: Optional[Any],
+    changes: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """记录一次契约变更；没有差异（或未提供契约）时不写空记录。"""
+    payload = (
+        list(changes)
+        if changes is not None
+        else contract_revision.diff_contracts(parent, current)
+    )
+    await contract_revision.record_revision(
+        db,
+        user_id=user_id,
+        project_id=project_id,
+        version_id=version_id,
+        iteration_id=iteration_id,
+        source=source,
+        actor=actor,
+        changes=payload,
+    )
 
 
 def _on_mainline(snapshot: Any, version: Any, current_sha: Optional[str] = None) -> bool:
@@ -2651,6 +2727,7 @@ async def _run_acceptance_gate(
     remove_assertion_ids: Optional[List[str]] = None,
     confirm_assertion_removal: bool = False,
     assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
+    manual_edit: bool = False,
 ) -> acceptance.GateOutcome:
     """执行行为验收；状态写回版本，SSE 只追加一行 log 摘要。"""
 
@@ -2676,6 +2753,7 @@ async def _run_acceptance_gate(
         remove_assertion_ids=remove_assertion_ids or [],
         confirm_assertion_removal=confirm_assertion_removal,
         assertion_completer=assertion_completer,
+        manual_edit=manual_edit,
     )
     if outcome.status != acceptance.STATUS_SKIPPED:
         version.acceptance_status = outcome.status
@@ -3078,6 +3156,10 @@ async def artifact(
         artifact_contract.ContractIncompleteError,
     ) as exc:
         raise _contract_error(exc) from exc
+    #: 审计以真正落库的契约为准（reconcile 可能补默认字段）。
+    contract_for_revision = (
+        artifact_contract.contract_from_payload(data.outline.contract) or desired_contract
+    )
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
@@ -3329,6 +3411,17 @@ async def artifact(
             await iterations.set_result_version(
                 iteration.id, version.id, user_id=current_user.id, project_id=project_id
             )
+            await _record_contract_revision(
+                db,
+                user_id=current_user.id,
+                project_id=project_id,
+                version_id=version.id,
+                iteration_id=iteration.id,
+                source=contract_revision.SOURCE_GENERATION,
+                actor=contract_revision.ACTOR_GENERATOR,
+                parent=parent_contract,
+                current=contract_for_revision,
+            )
             await orchestrator.attach_version(version.id)
 
             # 优先展示 provider 真实思考；没有思考时退回 Outline 的功能描述（同为模型输出）。
@@ -3564,6 +3657,8 @@ async def edit_artifact(
             raise ValidationError(
                 error_codes.ARTIFACT_INVALID, details={"reason": str(exc)}
             ) from exc
+        # N2：手动编辑先安全扫描（默认 warn 只记录；block 开关命中三类才拒绝）。
+        security_report = _manual_edit_security(html)
 
         base_version = None
         if project.current_version:
@@ -3573,7 +3668,7 @@ async def edit_artifact(
                 Studio_versions.internal_version_no == project.current_version,
             ))).scalar_one_or_none()
 
-        desired_contract = artifact_contract.contract_from_version(base_version)
+        desired_contract, patch_changes = _apply_manual_contract_patch(data, base_version)
         current_title = "手动编辑"
         if base_version and base_version.label:
             tail = base_version.label.split("·", 1)[-1].strip() if "·" in base_version.label else base_version.label
@@ -3595,6 +3690,10 @@ async def edit_artifact(
 
         change_kind = "manual_edit"
         manual_outline = loads_json(base_version.outline_json) if base_version else None
+        if desired_contract is not None:
+            # 契约是版本元数据：手动编辑无 patch 时原样继承，有 patch 时写回新契约。
+            manual_outline = dict(manual_outline or {})
+            manual_outline["contract"] = desired_contract.to_payload()
         manual_snapshot = (
             feature_contract.build_snapshot(manual_outline, desired_contract)
             if isinstance(manual_outline, dict)
@@ -3636,10 +3735,23 @@ async def edit_artifact(
         for field, value in snapshot_fields.items():
             setattr(version, field, value)
         version.snapshot_state = "ready"
+        version.manual_edit_security_json = dumps_json(security_report)
         db.add(version)
         await db.flush()
         await iterations.set_result_version(
             iteration.id, version.id, user_id=current_user.id, project_id=project_id
+        )
+        await _record_contract_revision(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            version_id=version.id,
+            iteration_id=iteration.id,
+            source=contract_revision.SOURCE_MANUAL_EDIT,
+            actor=contract_revision.ACTOR_USER,
+            parent=None,
+            current=None,
+            changes=patch_changes,
         )
 
         message = await _append_message(
@@ -3648,7 +3760,7 @@ async def edit_artifact(
             user_id=current_user.id,
             role="assistant",
             kind="build",
-            content=f"已手动编辑产物并保存为 {label}。",
+            content=f"已手动编辑产物并提交为草稿 {label}。",
             meta={
                 "version_id": version.id,
                 "tag": version.tag,
@@ -3678,6 +3790,7 @@ async def edit_artifact(
                 preview_url=preview_url,
                 confirm=data.confirm_acceptance,
                 contract=desired_contract,
+                manual_edit=True,
             )
             if gate_outcome.blocked:
                 await _commit(db)
@@ -3815,13 +3928,26 @@ async def change(
 
     parent_contract = artifact_contract.contract_from_version(base_version)
     contract_report: Dict[str, Any] = {}
-    if is_manual:
-        desired_contract = artifact_contract.build_contract(
-            data.requirement,
-            revision_note=data.revision_note or data.note or data.requirement,
-            base_version_id=base_version.id if base_version else None,
-            parent=parent_contract,
+    manual_patch_changes: List[Dict[str, Any]] = []
+    if not is_manual and data.contract_patch is not None:
+        raise ValidationError(
+            error_codes.STUDIO_CONTRACT_PATCH_FORBIDDEN,
+            details={"reason": "contract_patch_requires_manual_edit"},
         )
+    if is_manual:
+        if data.contract_patch is not None:
+            # N2：显式契约 patch 以白名单变更覆盖继承契约。
+            desired_contract, manual_patch_changes = _apply_manual_contract_patch(
+                data, base_version
+            )
+        else:
+            # 兼容既有手动编辑：需求文本仍可触发契约变更；继承断言失败按 N2 降级。
+            desired_contract = artifact_contract.build_contract(
+                data.requirement,
+                revision_note=data.revision_note or data.note or data.requirement,
+                base_version_id=base_version.id if base_version else None,
+                parent=parent_contract,
+            )
     else:
         assert data.outline is not None
         outline_dict = data.outline.model_dump()
@@ -3862,6 +3988,21 @@ async def change(
             artifact_contract.ContractIncompleteError,
         ) as exc:
             raise _contract_error(exc) from exc
+        contract_for_revision = (
+            artifact_contract.contract_from_payload(data.outline.contract)
+            or desired_contract
+        )
+    if is_manual:
+        #: 手动编辑的契约就是最终契约（不做 outline 调停）。
+        contract_for_revision = desired_contract
+        if data.contract_patch is not None:
+            manual_revision_changes: Optional[List[Dict[str, Any]]] = manual_patch_changes
+        elif parent_contract is not None:
+            #: 需求文本触发的手动契约变更：按前后契约差异记录。
+            manual_revision_changes = None
+        else:
+            #: 无父契约时契约仅用于断言推导、不落库，不写虚假的“全量新增”。
+            manual_revision_changes = []
 
     preview_url: Optional[str] = None
     preview_details: Dict[str, Any] = {}
@@ -3882,6 +4023,7 @@ async def change(
         requirement=data.requirement,
     ):
         model = "manual-edit"
+        manual_security: Optional[Dict[str, Any]] = None
         if is_manual:
             try:
                 artifact_html = validate_artifact_html(data.html or "")
@@ -3889,6 +4031,8 @@ async def change(
                 raise ValidationError(
                     error_codes.ARTIFACT_INVALID, details={"reason": str(exc)}
                 ) from exc
+            # N2：手动编辑先安全扫描（默认 warn 只记录；block 开关命中三类才拒绝）。
+            manual_security = _manual_edit_security(artifact_html)
             # 手动编辑不改 Outline：沿用父版本功能契约，不触发移除检查。
             feature_snapshot = (
                 feature_contract.snapshot_from_version(base_version) if base_version else None
@@ -4114,10 +4258,32 @@ async def change(
             setattr(version, field, value)
         version.snapshot_state = "ready"
         version.feature_snapshot = dumps_json(feature_snapshot)
+        if manual_security is not None:
+            version.manual_edit_security_json = dumps_json(manual_security)
         db.add(version)
         await db.flush()
         await iterations.set_result_version(
             iteration.id, version.id, user_id=current_user.id, project_id=project_id
+        )
+        await _record_contract_revision(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            version_id=version.id,
+            iteration_id=iteration.id,
+            source=(
+                contract_revision.SOURCE_MANUAL_EDIT
+                if is_manual
+                else contract_revision.SOURCE_GENERATION
+            ),
+            actor=(
+                contract_revision.ACTOR_USER
+                if is_manual
+                else contract_revision.ACTOR_GENERATOR
+            ),
+            parent=parent_contract,
+            current=contract_for_revision,
+            changes=manual_revision_changes if is_manual else None,
         )
         if orchestrator is not None:
             await orchestrator.attach_version(version.id)
@@ -4135,7 +4301,7 @@ async def change(
             role="assistant",
             kind="build",
             content=(
-                f"已手动编辑产物并保存为 {label}。"
+                f"已手动编辑产物并提交为草稿 {label}。"
                 if is_manual
                 else f"已生成「{current_title}」的可运行内容（草稿，存为版本后才有版本标识）。"
                 + feature_contract.warning_text(feature_coverage)
@@ -4247,6 +4413,7 @@ async def change(
                 remove_assertion_ids=data.remove_assertion_ids,
                 confirm_assertion_removal=data.confirm_assertion_removal,
                 assertion_completer=complete_assertions,
+                manual_edit=is_manual,
             )
             # 手动编辑不自动改用户源码；生成路径才尝试定向修复。
             if not is_manual:
@@ -4517,6 +4684,7 @@ async def get_version(
     detail["on_mainline"] = _on_mainline(
         _snapshot_for(current_user.id, version.project_id), version
     )
+    detail["manual_edit_security"] = loads_json(version.manual_edit_security_json)
     return VersionDetail(**detail)
 
 
@@ -4985,6 +5153,244 @@ async def restore_version(
     return await _summary(db, project)
 
 
+@router.post(
+    "/projects/{project_id}/versions/{version_id}/acceptance/confirm",
+    response_model=AcceptanceDecisionOut,
+)
+async def confirm_unverified_version(
+    project_id: int,
+    version_id: int,
+    data: UnverifiedConfirmRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AcceptanceDecisionOut:
+    """手动编辑继承断言失败后的显式确认：确认一次即推进当前指针并写审计。
+
+    只允许 ``acceptance_status=unverified`` 的手动编辑草稿；报告内容指纹
+    必须与版本内容一致，否则拒绝推进（``STUDIO_ACCEPTANCE_REPORT_MISMATCH``）。
+    """
+    project = await _load_project(db, project_id, current_user.id)
+    version = await db.scalar(
+        select(Studio_versions).where(
+            Studio_versions.id == version_id,
+            Studio_versions.project_id == project_id,
+            Studio_versions.user_id == current_user.id,
+        )
+    )
+    if version is None:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    if not data.confirm:
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": "unverified_confirm_required"},
+        )
+    if version.acceptance_status != acceptance.STATUS_UNVERIFIED:
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={
+                "reason": "acceptance_confirm_not_allowed",
+                "status": version.acceptance_status,
+            },
+        )
+    if version.change_kind != "manual_edit":
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": "acceptance_confirm_manual_edit_only"},
+        )
+    latest = await db.scalar(
+        select(AcceptanceReport)
+        .where(
+            AcceptanceReport.user_id == current_user.id,
+            AcceptanceReport.project_id == project_id,
+            AcceptanceReport.version_id == version_id,
+            AcceptanceReport.status == acceptance.STATUS_UNVERIFIED,
+        )
+        .order_by(AcceptanceReport.id.desc())
+        .limit(1)
+    )
+    if latest is None:
+        raise ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE,
+            message="没有可确认的未验证验收报告，请重新提交编辑。",
+        )
+    if loads_json(latest.deleted_assertions_json):
+        raise ValidationError(
+            error_codes.INTERNAL_VALIDATION_FAILED,
+            details={"reason": "assertion_removal_requires_resubmit"},
+        )
+    if (latest.content_sha256 or None) != (version.content_sha256 or None):
+        raise ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_REPORT_MISMATCH,
+            details={"report_id": latest.id, "acceptance_status": version.acceptance_status},
+        )
+    snapshot = _snapshot_for(current_user.id, project_id)
+    if version.commit_sha:
+        snapshot.init_repo()
+        snapshot.move_current_ref(version.commit_sha)
+    project.current_version = version.internal_version_no
+    project.preview_ready = True
+    decision = AcceptanceDecision(
+        user_id=current_user.id,
+        project_id=project_id,
+        version_id=version_id,
+        report_id=latest.id,
+        action="confirm_unverified",
+        reason=data.reason,
+    )
+    db.add(decision)
+    await db.flush()
+    await _commit(db)
+    return AcceptanceDecisionOut(
+        id=decision.id,
+        action=decision.action,
+        version_id=version.id,
+        version_tag=version.tag,
+        project_current_version_tag=await _current_version_tag(db, project),
+        created_at=decision.created_at,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/workspace/discard",
+    response_model=DiscardEditOut,
+)
+async def discard_manual_edit(
+    project_id: int,
+    data: DiscardEditRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DiscardEditOut:
+    """丢弃手动编辑：草稿分支回到进入编辑前的内容，不在主线留残留提交。
+
+    丢弃是显式动作：被切走的提交仍挂在旁支保留 ref（不静默丢历史），但不再
+    出现在草稿分支上；对应未确认草稿行标记 ``snapshot_state=discarded``。
+    """
+    project = await _load_project(db, project_id, current_user.id)
+    base_version: Optional[Studio_versions] = None
+    if data.base_version_id is not None:
+        base_version = await db.scalar(
+            select(Studio_versions).where(
+                Studio_versions.id == data.base_version_id,
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+            )
+        )
+        if base_version is None:
+            raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    elif data.commit_sha:
+        base_version = await db.scalar(
+            select(Studio_versions)
+            .where(
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+                Studio_versions.commit_sha == data.commit_sha,
+            )
+            .order_by(Studio_versions.internal_version_no.desc())
+            .limit(1)
+        )
+    elif project.current_version:
+        base_version = await db.scalar(
+            select(Studio_versions)
+            .where(
+                Studio_versions.project_id == project_id,
+                Studio_versions.user_id == current_user.id,
+                Studio_versions.internal_version_no == project.current_version,
+            )
+            .order_by(Studio_versions.id.desc())
+            .limit(1)
+        )
+
+    target_ref = data.commit_sha or (
+        (base_version.commit_sha or base_version.tag) if base_version is not None else None
+    )
+    if not target_ref:
+        raise ValidationError(
+            error_codes.STUDIO_DISCARD_BASE_REQUIRED,
+            details={"reason": "no_base_commit"},
+        )
+
+    snapshot = _snapshot_for(current_user.id, project_id)
+    snapshot.init_repo()
+    previous_sha = snapshot.current_ref_sha()
+    restored_sha = snapshot.restore_to(target_ref)
+
+    # 只把本次编辑之后（基准行号之后）的未确认草稿标记为已丢弃；
+    # 内容未变时复用的同一提交可能属于更早的版本行，不能误伤。
+    if previous_sha and base_version is not None:
+        rows = (
+            await db.execute(
+                select(Studio_versions).where(
+                    Studio_versions.project_id == project_id,
+                    Studio_versions.user_id == current_user.id,
+                    Studio_versions.commit_sha == previous_sha,
+                    Studio_versions.tag.is_(None),
+                    Studio_versions.internal_version_no > base_version.internal_version_no,
+                )
+            )
+        ).scalars().all()
+        for row in rows:
+            row.snapshot_state = "discarded"
+
+    project.current_version = (
+        base_version.internal_version_no if base_version is not None else None
+    )
+    workspace_reconcile.record_repair(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action=workspace_reconcile.ACTION_DISCARD_EDIT,
+        version_id=base_version.id if base_version is not None else None,
+        details=json.dumps(
+            {
+                "base_version_id": base_version.id if base_version is not None else None,
+                "base_version_tag": getattr(base_version, "tag", None),
+                "discarded_commit_sha": previous_sha,
+                "restored_commit_sha": restored_sha,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    await _commit(db)
+    return DiscardEditOut(
+        project_id=project_id,
+        discarded_commit_sha=previous_sha,
+        restored_commit_sha=restored_sha,
+        current_version_tag=getattr(base_version, "tag", None),
+        current_version=project.current_version,
+    )
+
+
+@router.get(
+    "/versions/{version_id}/contract/revisions",
+    response_model=ContractRevisionListOut,
+)
+async def list_contract_revisions(
+    version_id: int,
+    project_id: Optional[int] = Query(default=None, description="可选的所属项目，用于双重隔离校验"),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ContractRevisionListOut:
+    """查询版本的契约变更审计（谁、何时、改了什么、来源）。"""
+    version = await _load_version(db, version_id, current_user.id)
+    if project_id is not None and version.project_id != project_id:
+        raise NotFoundError(error_codes.RESOURCE_NOT_FOUND)
+    rows = (
+        await db.execute(
+            select(StudioContractRevision)
+            .where(
+                StudioContractRevision.user_id == current_user.id,
+                StudioContractRevision.project_id == version.project_id,
+                StudioContractRevision.version_id == version_id,
+            )
+            .order_by(StudioContractRevision.id.asc())
+        )
+    ).scalars().all()
+    revisions = [
+        ContractRevisionOut(**contract_revision.revision_payload(row)) for row in rows
+    ]
+    return ContractRevisionListOut(version_id=version_id, revisions=revisions)
+
+
 # ---------- Phase 12：队列执行器注册 ----------
 def _task_user(user_id: str) -> UserResponse:
     """worker 内直接调用生成函数时使用的身份对象，仅用于 user_id 过滤。"""
@@ -5340,6 +5746,17 @@ async def _resume_artifact(
     await db.flush()
     await StudioIterationsService(db).set_result_version(
         iteration.id, version.id, user_id=user.id, project_id=project.id
+    )
+    await _record_contract_revision(
+        db,
+        user_id=user.id,
+        project_id=project.id,
+        version_id=version.id,
+        iteration_id=iteration.id,
+        source=contract_revision.SOURCE_GENERATION,
+        actor=contract_revision.ACTOR_GENERATOR,
+        parent=artifact_contract.contract_from_version(parent),
+        current=resume_contract,
     )
     await orchestrator.attach_version(version.id)
     await StudioIterationsService(db).update_iteration(

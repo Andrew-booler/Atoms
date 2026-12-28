@@ -130,6 +130,8 @@ class VersionDetail(VersionSummary):
     feature_diff: Optional[Dict[str, Any]] = None
     #: no_previous_version / current_snapshot_missing / previous_snapshot_missing。
     feature_diff_reason: Optional[str] = None
+    #: N2 手动编辑安全扫描审计：mode/blocked/warnings；生成版本为空。
+    manual_edit_security: Optional[Dict[str, Any]] = None
 
 
 class VersionBackfillResponse(BaseModel):
@@ -277,6 +279,46 @@ class EditArtifactRequest(BaseModel):
     note: str = Field(default="", max_length=200)
     #: Phase 19：同上，验收未执行时的显式确认。
     confirm_acceptance: bool = False
+    #: N2：手动编辑携带的契约 patch（只允许白名单字段，见设计 §8 D3）。
+    #: 用原始字典接收，由服务层统一校验，保证非法字段返回明确错误码。
+    contract_patch: Optional[Dict[str, Any]] = None
+
+
+class DiscardEditRequest(BaseModel):
+    """丢弃手动编辑：回到进入编辑前的内容，不在主线留残留提交。"""
+
+    #: 进入编辑时加载的版本；与 commit_sha 至少给一个。
+    base_version_id: Optional[int] = None
+    #: 或者直接给进入编辑前的提交 sha。
+    commit_sha: Optional[str] = Field(default=None, max_length=64)
+
+
+class DiscardEditOut(BaseModel):
+    project_id: int
+    #: 被丢弃的草稿提交（若有）；回到目标提交后不再位于主线。
+    discarded_commit_sha: Optional[str] = None
+    restored_commit_sha: Optional[str] = None
+    #: 回到的版本 tag；为 None 表示回到未存为版本的草稿或空内容。
+    current_version_tag: Optional[str] = None
+    current_version: Optional[int] = None
+
+
+class ContractRevisionOut(BaseModel):
+    id: int
+    project_id: int
+    version_id: Optional[int] = None
+    iteration_id: Optional[int] = None
+    #: manual_edit / generation
+    source: str
+    #: user / generator
+    actor: str
+    changes: List[Dict[str, Any]] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+
+
+class ContractRevisionListOut(BaseModel):
+    version_id: int
+    revisions: List[ContractRevisionOut] = Field(default_factory=list)
 
 
 class ChangeRequest(BaseModel):
@@ -308,6 +350,9 @@ class ChangeRequest(BaseModel):
     #: Phase 19 第二批：请求删除父版本已验收的回归断言；必须先显式确认。
     remove_assertion_ids: List[str] = Field(default_factory=list, max_length=20)
     confirm_assertion_removal: bool = False
+    #: N2：手动编辑携带的契约 patch；生成路径不允许使用（只允许 manual_edit）。
+    #: 用原始字典接收，由服务层统一校验，保证非法字段返回明确错误码。
+    contract_patch: Optional[Dict[str, Any]] = None
 
 
 class BuildResponse(BaseModel):

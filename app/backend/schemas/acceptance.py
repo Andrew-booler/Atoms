@@ -223,7 +223,7 @@ class AcceptanceReportListOut(BaseModel):
 class AcceptanceDecisionRequest(BaseModel):
     """验收失败后的终态决策；``risk_publish`` 必须显式 confirm 并写审计。"""
 
-    action: Literal["keep", "manual_fix", "risk_publish"]
+    action: Literal["keep", "manual_fix", "risk_publish", "confirm_unverified"]
     reason: str = Field(default="", max_length=200)
     confirm: bool = False
     report_id: Optional[int] = None
@@ -238,3 +238,10 @@ class AcceptanceDecisionOut(BaseModel):
     #: 当前指针指向版本的 tag；指向草稿时为空。
     project_current_version_tag: Optional[str] = None
     created_at: Optional[datetime] = None
+
+
+class UnverifiedConfirmRequest(BaseModel):
+    """手动编辑继承断言失败后的显式确认：确认一次即可推进当前指针。"""
+
+    confirm: bool = False
+    reason: str = Field(default="", max_length=200)

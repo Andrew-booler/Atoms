@@ -40,6 +40,8 @@ _DEFAULT_RETRY_LIMIT = 1
 _MAX_RETRY_LIMIT = 1
 
 REASON_ASSERTION_REMOVAL = "assertion_removal_required"
+#: 手动编辑继承自父版本的行为断言失败：降级为 unverified，确认一次即可推进。
+REASON_MANUAL_EDIT_REGRESSION = "manual_edit_regression_failed"
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +164,8 @@ def _summary(status: str, results: Sequence[AcceptanceResult], reason: Optional[
     if status == STATUS_UNVERIFIED:
         if reason == REASON_ASSERTION_REMOVAL:
             return "本次改动删除了父版本的回归断言，需人工确认后才能继续验收"
+        if reason == REASON_MANUAL_EDIT_REGRESSION:
+            return "手动编辑未通过父版本继承的行为断言，已降级为未验证，确认一次后可推进"
         return f"行为验收未执行（{reason or '验收环境不可用'}）"
     if status == STATUS_NOT_APPLICABLE:
         if results:
@@ -326,6 +330,7 @@ async def evaluate(
     remove_assertion_ids: Sequence[str] = (),
     confirm_assertion_removal: bool = False,
     assertion_completer: Optional[Callable[[], Awaitable[Any]]] = None,
+    manual_edit: bool = False,
 ) -> GateOutcome:
     """执行验收并返回门禁结论；不会修改 ``project.current_version``。
 
@@ -333,6 +338,8 @@ async def evaluate(
     ``confirm_assertion_removal`` 显式确认，未确认时记 ``unverified`` 并阻断。
     ``assertion_completer`` 仅在确定性规则推导不出断言时调用，返回原始模型
     输出；校验失败或超过 5 条时回退确定性规则。
+    ``manual_edit`` 为 True 时，仅由父版本继承的回归断言失败降级为
+    ``unverified``（显式确认一次可推进），新增断言的失败仍然阻断。
     """
     if not enabled():
         return GateOutcome(status=STATUS_SKIPPED, summary="")
@@ -600,7 +607,14 @@ async def evaluate(
         for item in failed
         if item.assertion_id in preflight_ids and item.selector
     ]
-    if failed:
+    #: 手动编辑等于用户授权改契约：仅“继承自父版本”的回归断言失败降级为
+    #: unverified（确认一次可推进）；新增断言失败与硬校验失败仍阻断。
+    downgraded = bool(failed) and manual_edit and all(
+        item.origin == "regression" for item in failed
+    )
+    if downgraded:
+        status = STATUS_UNVERIFIED
+    elif failed:
         status = STATUS_FAILED
     elif derived:
         status = STATUS_PASSED
@@ -622,6 +636,13 @@ async def evaluate(
         retry_of_report_id=retry_of_report_id,
         deleted_assertions=deleted_assertions,
     )
+    reason = (
+        REASON_MANUAL_EDIT_REGRESSION
+        if downgraded
+        else "assertion_failed"
+        if status == STATUS_FAILED
+        else ("not_applicable" if status == STATUS_NOT_APPLICABLE else None)
+    )
     return GateOutcome(
         status=status,
         assertions=combined,
@@ -629,11 +650,13 @@ async def evaluate(
         runner=active_runner.name,
         duration_ms=duration_ms,
         report_id=report_id,
-        summary=_summary(status, results),
-        blocked=status == STATUS_FAILED or (status == STATUS_NOT_APPLICABLE and not confirm),
-        reason="assertion_failed" if status == STATUS_FAILED else (
-            "not_applicable" if status == STATUS_NOT_APPLICABLE else None
+        summary=_summary(status, results, reason),
+        blocked=(
+            status == STATUS_FAILED
+            or (status == STATUS_NOT_APPLICABLE and not confirm)
+            or (status == STATUS_UNVERIFIED and not confirm)
         ),
+        reason=reason,
         attempts=attempt,
         deleted_assertions=deleted_assertions,
         superseded_assertions=superseded_payload,
@@ -677,6 +700,12 @@ def gate_error(outcome: GateOutcome) -> Optional[ConflictError]:
         return ConflictError(
             error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE,
             message="本次改动会删除父版本已验收的回归断言，需要你显式确认后才能继续。",
+            details=details,
+        )
+    if outcome.reason == REASON_MANUAL_EDIT_REGRESSION:
+        return ConflictError(
+            error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE,
+            message="手动编辑未通过父版本继承的行为断言，已降级为未验证；确认一次后可推进。",
             details=details,
         )
     if outcome.status == STATUS_NOT_APPLICABLE:

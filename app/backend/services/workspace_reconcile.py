@@ -19,6 +19,8 @@ ACTION_TAG_DRIFT = "tag_drift"
 ACTION_TAG_REWRITTEN = "tag_rewritten"
 #: 恢复历史版本：记录恢复前后指针，供撤销与审计。
 ACTION_RESTORE = "restore_version"
+#: 丢弃手动编辑：草稿分支回到进入编辑前的提交，不在主线留残留提交。
+ACTION_DISCARD_EDIT = "discard_edit"
 
 
 def detect_orphan_tags(repo_tags: Iterable[str], known_tags: Iterable[str]) -> list[str]:

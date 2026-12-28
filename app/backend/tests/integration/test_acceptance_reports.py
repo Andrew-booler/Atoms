@@ -558,7 +558,8 @@ async def test_real_docker_preview_and_playwright_full_chain(client, monkeypatch
     assert revised_reports[0].status == "passed"
     assert revised_reports[0].runner == "playwright"
 
-    # 只改分数显示标签、行为未变的“坏补丁”：差分判定必须失败并保留草稿。
+    # N2：只改分数显示标签、行为退回 0 的手动编辑命中继承断言，降级为
+    # unverified（不再只能风险发布）；显式确认一次才推进。
     label_only = await client.post(
         f"{API}/projects/{project_id}/changes",
         json={
@@ -571,8 +572,25 @@ async def test_real_docker_preview_and_playwright_full_chain(client, monkeypatch
     )
     assert label_only.status_code == 409, label_only.text
     error = label_only.json()
-    assert error["code"] == "STUDIO_ACCEPTANCE_FAILED"
-    failed_ids = {item["id"] for item in error["details"]["acceptance"]["failed"]}
+    assert error["code"] == "STUDIO_ACCEPTANCE_UNAVAILABLE"
+    acceptance_details = error["details"]["acceptance"]
+    assert acceptance_details["status"] == "unverified"
+    assert acceptance_details["reason"] == "manual_edit_regression_failed"
+    assert error["details"]["confirmable"] is True
+    failed_ids = {item["id"] for item in acceptance_details["failed"]}
     assert "score_expected" in failed_ids
     detail = (await client.get(f"{API}/projects/{project_id}")).json()
     assert detail["project"]["current_version"] == revised_body["version"]["internal_version_no"]
+    draft = next(
+        item
+        for item in detail["versions"]
+        if item["acceptance_status"] == "unverified"
+        and item["internal_version_no"] == revised_body["version"]["internal_version_no"] + 1
+    )
+    confirmed = await client.post(
+        f"{API}/projects/{project_id}/versions/{draft['id']}/acceptance/confirm",
+        json={"confirm": True, "reason": "接受手动编辑的回归"},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["current_version"] == draft["internal_version_no"]

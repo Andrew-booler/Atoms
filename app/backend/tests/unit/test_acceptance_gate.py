@@ -93,7 +93,9 @@ class ParentReport:
         self.assertions_json = json.dumps([item.model_dump() for item in assertions], ensure_ascii=False)
 
 
-async def _evaluate(db, *, note="", preview="http://127.0.0.1:4321/", confirm=False, runner=None):
+async def _evaluate(
+    db, *, note="", preview="http://127.0.0.1:4321/", confirm=False, runner=None, manual_edit=False
+):
     return await acceptance.evaluate(
         db,
         user_id="u1",
@@ -106,6 +108,7 @@ async def _evaluate(db, *, note="", preview="http://127.0.0.1:4321/", confirm=Fa
         preview_url=preview,
         confirm=confirm,
         runner=runner or FakeRunner(),
+        manual_edit=manual_edit,
     )
 
 
@@ -233,3 +236,42 @@ async def test_parent_assertions_are_not_reused_when_content_sha_differs():
         parent_version=ParentVersion(),
     )
     assert loaded == []
+
+
+async def test_manual_edit_regression_failure_is_downgraded_to_unverified():
+    parent_assertions = acceptance_assertions.derive_assertions(
+        requirement="做一个 2048 游戏", parent_version=ParentVersion()
+    )
+    db = FakeDb(parent_report=ParentReport(parent_assertions))
+    outcome = await _evaluate(
+        db, runner=FakeRunner(fail_ids={"tiles_initial"}), manual_edit=True
+    )
+
+    assert outcome.status == acceptance.STATUS_UNVERIFIED
+    assert outcome.reason == acceptance.REASON_MANUAL_EDIT_REGRESSION
+    assert outcome.blocked is True
+    assert db.added[-1].status == "unverified"
+    error = acceptance.gate_error(outcome)
+    assert error.code == error_codes.STUDIO_ACCEPTANCE_UNAVAILABLE
+    assert error.details["confirmable"] is True
+    assert "降级为未验证" in outcome.summary
+
+    confirmed = await _evaluate(
+        FakeDb(parent_report=ParentReport(parent_assertions)),
+        runner=FakeRunner(fail_ids={"tiles_initial"}),
+        manual_edit=True,
+        confirm=True,
+    )
+    assert confirmed.status == acceptance.STATUS_UNVERIFIED
+    assert confirmed.blocked is False
+
+
+async def test_manual_edit_new_assertion_failure_still_blocks():
+    db = FakeDb()
+    outcome = await _evaluate(
+        db, runner=FakeRunner(fail_ids={"tiles_initial"}), manual_edit=True
+    )
+
+    assert outcome.status == acceptance.STATUS_FAILED
+    assert outcome.blocked is True
+    assert acceptance.gate_error(outcome).code == error_codes.STUDIO_ACCEPTANCE_FAILED
