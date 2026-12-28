@@ -11,6 +11,7 @@
 报告只保留截断证据，密钥类证据做掩码，不把完整敏感值写回调用方。
 """
 import html as html_module
+import os
 import re
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -643,6 +644,170 @@ def scan_artifact(html: str, *, source: str = "") -> Dict[str, Any]:
     summary["secrets"] = bool(secret_report["findings"])
     findings = html_report["findings"] + secret_report["findings"]
     return _finalize(findings, summary, source=source)
+
+
+# ---------- 手动编辑安全扫描（ADR-0048 分级） ----------
+
+MANUAL_EDIT_SECURITY_MODE_ENV = "STUDIO_MANUAL_EDIT_SECURITY_MODE"
+MODE_WARN = "warn"
+MODE_BLOCK = "block"
+#: 三类硬阻断：一旦得逞即造成不可逆的数据/凭据泄露。
+HARD_BLOCK_CATEGORIES = frozenset(
+    {"path_traversal", "internal_address", "credential_exfiltration"}
+)
+
+_ATTR_URL_RE = re.compile(
+    r"""(?is)\b(?:href|src|action|formaction|data|poster|xlink:href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')"""
+)
+_CSS_URL_RE = re.compile(r"""(?is)url\s*\(\s*['"]?([^)'"\s]+)""")
+_PATH_TRAVERSAL_RE = re.compile(
+    r"""(?i)(?:^|[\\/])\.\.(?:[\\/]|$)|%2e%2e(?:%2f|/)|^file:|^[a-z]:[\\/]"""
+)
+_INTERNAL_HOST_RE = re.compile(
+    r"""(?i)^(?:https?|wss?|ftp)://(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|"""
+    r"""10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|"""
+    r"""172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|"""
+    r"""\[::1\]|::1)(?::\d+)?(?:[/?#]|$)"""
+)
+_FORM_RE = re.compile(
+    r"""(?is)<form\b[^>]*\baction\s*=\s*(?P<quote>['"])(?P<url>.*?)(?P=quote)[^>]*>(?P<body>.*?)</form>"""
+)
+_SENSITIVE_INPUT_RE = re.compile(
+    r"""(?is)<input\b[^>]*(?:type\s*=\s*['"]?(?:password|hidden)['"]?[^>]*|"""
+    r"""name\s*=\s*['"][^'"]*(?:token|secret|key|password|credential)[^'"]*['"][^>]*)"""
+)
+_SCRIPT_RE = re.compile(r"""(?is)<script\b[^>]*>(?P<body>.*?)</script>""")
+_CREDENTIAL_READ_RE = re.compile(
+    r"""(?is)\b(?:document\.cookie|localStorage|sessionStorage)\b"""
+)
+_OUTBOUND_RE = re.compile(
+    r"""(?is)\b(?:fetch|XMLHttpRequest|sendBeacon)\s*\([^)]*(?:https?:)?//[^)'"\s]+"""
+)
+
+
+def manual_edit_security_mode() -> str:
+    """默认 warn（只警告并记录）；``STUDIO_MANUAL_EDIT_SECURITY_MODE=block`` 才阻断。"""
+    raw = (os.environ.get(MANUAL_EDIT_SECURITY_MODE_ENV) or "").strip().lower()
+    return MODE_BLOCK if raw == MODE_BLOCK else MODE_WARN
+
+
+def _is_absolute_url(value: str) -> bool:
+    normalized = _normalize_url(value)
+    return normalized.startswith(("http://", "https://", "//"))
+
+
+def _hard_finding(rule: str, category: str, message: str, evidence: str) -> Dict[str, Any]:
+    return {
+        "rule": rule,
+        "severity": SEVERITY_HIGH,
+        "category": category,
+        "message": message,
+        "evidence": _clip(evidence),
+        "hard_block": True,
+    }
+
+
+def _hard_hits(html: str) -> List[Dict[str, Any]]:
+    """检测三类硬阻断：路径越界、内网/本机敏感地址、明显外发凭据。"""
+    text = html or ""
+    hits: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    def add(rule: str, category: str, message: str, evidence: str) -> None:
+        key = (rule, _clip(evidence))
+        if key in seen:
+            return
+        seen.add(key)
+        hits.append(_hard_finding(rule, category, message, evidence))
+
+    urls: List[str] = []
+    for match in _ATTR_URL_RE.finditer(text):
+        urls.append(match.group(1) or match.group(2) or "")
+    for match in _CSS_URL_RE.finditer(text):
+        urls.append(match.group(1) or "")
+    for url in urls:
+        if _PATH_TRAVERSAL_RE.search(url):
+            add(
+                "path_traversal",
+                "path_traversal",
+                "资源地址试图越出工作区目录（路径穿越或本地文件协议）。",
+                url,
+            )
+        if _INTERNAL_HOST_RE.search(url) or _normalize_url(url).startswith(
+            ("//localhost", "//127.", "//10.", "//192.168.")
+        ):
+            add(
+                "internal_address",
+                "internal_address",
+                "页面访问本机或内网敏感地址，可能被用于探测内网服务。",
+                url,
+            )
+
+    for match in _FORM_RE.finditer(text):
+        action = match.group("url") or ""
+        body = match.group("body") or ""
+        if _is_absolute_url(action) and _SENSITIVE_INPUT_RE.search(body):
+            add(
+                "credential_exfiltration",
+                "credential_exfiltration",
+                "表单把密码/凭据类输入提交到外部地址，存在明显外发凭据风险。",
+                f"<form action={action}>",
+            )
+
+    for match in _SCRIPT_RE.finditer(text):
+        body = match.group("body") or ""
+        if _CREDENTIAL_READ_RE.search(body) and _OUTBOUND_RE.search(body):
+            add(
+                "credential_exfiltration",
+                "credential_exfiltration",
+                "脚本读取 Cookie/本地存储并发送到外部地址，存在明显外发凭据风险。",
+                "<script>…document.cookie/localStorage + 外部请求…</script>",
+            )
+    return hits
+
+
+def scan_manual_edit(html: str, *, mode: Optional[str] = None) -> Dict[str, Any]:
+    """手动编辑专用安全扫描：默认 warn，命中只警告并记录；block 模式只阻断三类。
+
+    返回 ``mode/blocked/hard_block_hits/warnings/counts``。``blocked`` 仅在
+    block 模式且命中三类硬阻断时为 True；其余规则永远只警告。
+    """
+    active_mode = (mode or manual_edit_security_mode()).strip().lower()
+    if active_mode not in (MODE_WARN, MODE_BLOCK):
+        active_mode = MODE_WARN
+    generic = scan_artifact(html or "", source="manual_edit")
+    warnings: List[Dict[str, Any]] = []
+    for item in generic.get("findings") or []:
+        warnings.append({**item, "hard_block": False, "category": item.get("category", "")})
+    hits = _hard_hits(html or "")
+    warning_keys = {(item.get("rule"), item.get("evidence")) for item in warnings}
+    for item in hits:
+        key = (item.get("rule"), item.get("evidence"))
+        if key not in warning_keys:
+            warnings.append(item)
+            warning_keys.add(key)
+    hard_block_hits = sorted({item["rule"] for item in hits})
+    blocked = active_mode == MODE_BLOCK and bool(hard_block_hits)
+    counts: Dict[str, int] = {}
+    for item in warnings:
+        severity = str(item.get("severity") or SEVERITY_LOW)
+        counts[severity] = counts.get(severity, 0) + 1
+    return {
+        "mode": active_mode,
+        "blocked": blocked,
+        "hard_block_hits": hard_block_hits,
+        "warnings": warnings,
+        "counts": counts,
+        "summary": (
+            "手动编辑安全扫描命中硬阻断，已拒绝提交。"
+            if blocked
+            else (
+                f"手动编辑安全扫描有 {len(warnings)} 条提示（{active_mode} 模式，已记录）。"
+                if warnings
+                else "手动编辑安全扫描无提示。"
+            )
+        ),
+    }
 
 
 def _flag_values(argv: Sequence[str], *names: str) -> List[str]:
