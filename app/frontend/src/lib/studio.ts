@@ -41,7 +41,10 @@ export interface ProjectSummary {
   name: string;
   description?: string | null;
   status?: string | null;
+  /** 当前指针指向的版本行号（仅内部排序与定位，不作为用户可见版本号）。 */
   current_version?: number | null;
+  /** 当前指针指向版本的 tag（v1、v5）；当前指向草稿时为空。 */
+  current_version_tag?: string | null;
   preview_ready?: boolean | null;
   version_count: number;
   updated_at?: string | null;
@@ -70,7 +73,6 @@ export interface MessageMeta {
   requirement?: string;
   approved?: boolean;
   version_id?: number;
-  version_no?: number;
   title?: string;
   sections?: string[];
   interactions?: string[];
@@ -96,11 +98,37 @@ export interface StudioMessage {
 
 export interface VersionSummary {
   id: number;
-  version_no: number;
+  /** 内部草稿行号（动作序），只用于排序与定位；用户可见版本标识只认 tag。 */
+  internal_version_no?: number | null;
   label?: string | null;
   created_at?: string | null;
   /** Phase 19：最近一次行为验收结论；为空表示未验收或验收未启用。 */
   acceptance_status?: AcceptanceStatus | null;
+  /** 版本 tag（v1、v5）；为空表示这条记录仍是草稿，尚未“存为版本”。 */
+  tag?: string | null;
+  /** 变更类型（initial/revision/feature/manual_edit）；旧版本可能为空。 */
+  change_kind?: GenerationMode | null;
+  /** 该版本提交是否为当前指针的祖先（即是否在当前主线上）；旁支为 false。 */
+  on_mainline?: boolean;
+}
+
+/** 草稿层的一条提交：每次用户动作一次提交，不占版本号、不共用版本编号。 */
+export interface DraftCommit {
+  sha: string;
+  parent_sha?: string | null;
+  committed_at?: string | null;
+  /** 该提交是否为当前指针的祖先（即是否在当前主线上）；旁支为 false。 */
+  on_mainline: boolean;
+}
+
+export interface VersionList {
+  project_id: number;
+  versions: VersionSummary[];
+}
+
+export interface DraftList {
+  project_id: number;
+  drafts: DraftCommit[];
 }
 
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_applicable';
@@ -195,8 +223,10 @@ export interface AcceptanceDecision {
   id: number;
   action: AcceptanceDecisionAction;
   version_id: number;
-  version_no: number;
-  project_current_version?: number | null;
+  /** 对外只给版本 tag；未存为版本时为 null（草稿）。 */
+  version_tag?: string | null;
+  /** 当前指针指向版本的 tag；指向草稿时为空。 */
+  project_current_version_tag?: string | null;
   created_at?: string | null;
 }
 
@@ -208,7 +238,8 @@ export interface FeatureEntry {
 
 export interface FeatureDiff {
   previous_version_id: number;
-  previous_version_no: number;
+  /** 对比基准的版本 tag；草稿为空。 */
+  previous_version_tag?: string | null;
   added: FeatureEntry[];
   removed: FeatureEntry[];
   kept_count: number;
@@ -669,6 +700,37 @@ export const studioApi = {
       data: {},
     });
     return res.data as VersionDetail;
+  },
+
+  /** 版本卡列表：只含已显式“存为版本”的 tag；草稿走 listDrafts。 */
+  async listVersions(projectId: number, limit = 100): Promise<VersionList> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/versions?limit=${limit}`,
+      method: 'GET',
+      data: {},
+    });
+    return res.data as VersionList;
+  },
+
+  /** 草稿层列表：草稿分支上的提交（新→旧）；与版本列表分开取、不共用编号。 */
+  async listDrafts(projectId: number, limit = 50): Promise<DraftList> {
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/projects/${projectId}/drafts?limit=${limit}`,
+      method: 'GET',
+      data: {},
+    });
+    return res.data as DraftList;
+  },
+
+  /** 显式“存为版本”：把某个草稿提交打成不可变 tag；重复调用幂等复用。 */
+  async saveVersion(versionId: number, projectId?: number): Promise<VersionSummary> {
+    const suffix = projectId != null ? `?project_id=${encodeURIComponent(String(projectId))}` : '';
+    const res = await client.apiCall.invoke({
+      url: `/api/v1/studio/versions/${versionId}/save${suffix}`,
+      method: 'POST',
+      data: {},
+    });
+    return res.data as VersionSummary;
   },
 
   async restore(projectId: number, versionId: number): Promise<ProjectSummary> {

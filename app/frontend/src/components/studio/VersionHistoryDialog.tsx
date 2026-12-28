@@ -7,6 +7,7 @@ import {
   type AcceptanceRepair,
   type AcceptanceReport,
   type AcceptanceResultRecord,
+  type DraftCommit,
   type FeatureEntry,
   type VersionDetail,
   type VersionSummary,
@@ -49,6 +50,18 @@ const repairTone = (status: string) => {
   if (status === 'passed') return 'text-emerald-600';
   if (status === 'failed') return 'text-red-600';
   return 'text-amber-700';
+};
+
+const formatDateTime = (raw?: string | null): string => {
+  if (!raw) return '时间未记录';
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return '时间未记录';
+  return date.toLocaleString('zh-CN');
+};
+
+const MAINLINE_LABELS: Record<'main' | 'aside', string> = {
+  main: '当前主线',
+  aside: '旁支',
 };
 
 const evidenceText = (value: unknown): string => {
@@ -135,8 +148,12 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 interface VersionHistoryDialogProps {
   open: boolean;
   projectId: number;
+  /** 只含已显式“存为版本”的 tag；草稿单独走 drafts。 */
   versions: VersionSummary[];
-  activeVersion?: number | null;
+  /** 草稿分支上的提交；与版本列表分段展示，不共用编号。 */
+  drafts?: DraftCommit[];
+  /** 当前指针指向的版本行 id；用于标记“当前”和判断是否可恢复。 */
+  currentVersionId?: number | null;
   busy?: boolean;
   onClose: () => void;
   onRestore: (version: VersionSummary) => void;
@@ -158,7 +175,8 @@ export function VersionHistoryDialog({
   open,
   projectId,
   versions,
-  activeVersion,
+  drafts = [],
+  currentVersionId,
   busy = false,
   onClose,
   onRestore,
@@ -170,8 +188,8 @@ export function VersionHistoryDialog({
   onRemoveRegressionAssertions,
 }: VersionHistoryDialogProps) {
   const activeId = useMemo(
-    () => versions.find((item) => item.version_no === activeVersion)?.id ?? versions[0]?.id ?? null,
-    [versions, activeVersion]
+    () => currentVersionId ?? versions[0]?.id ?? null,
+    [versions, currentVersionId]
   );
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<VersionDetail | null>(null);
@@ -261,7 +279,7 @@ export function VersionHistoryDialog({
   const snapshotMissing = detail?.feature_snapshot_status === 'missing' || !snapshot;
   const diff = detail?.feature_diff ?? null;
   const diffReason = detail?.feature_diff_reason ?? null;
-  const isActive = detail != null && detail.version_no === activeVersion;
+  const isActive = detail != null && detail.id === currentVersionId;
   const latestReport = reports[0] ?? null;
   const failedRegressionIds = latestReport
     ? Array.from(
@@ -333,7 +351,7 @@ export function VersionHistoryDialog({
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-3">
           <h2 className="text-[13px] font-semibold text-ink">版本详情</h2>
           <span className="mono text-[11px] text-ink-faint">
-            {versions.length} 个版本
+            {versions.length} 个版本 · {drafts.length} 份草稿
           </span>
           <button
             type="button"
@@ -346,24 +364,61 @@ export function VersionHistoryDialog({
         </header>
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          <nav aria-label="版本列表" className="studio-scroll max-h-40 shrink-0 overflow-auto border-b border-line md:max-h-none md:w-[180px] md:border-b-0 md:border-r">
-            {versions.map((version) => (
-              <button
-                key={version.id}
-                type="button"
-                onClick={() => setSelectedId(version.id)}
-                aria-current={version.id === selectedId ? 'true' : undefined}
-                className={`block w-full border-b border-line/60 px-3 py-2 text-left transition-colors last:border-b-0 ${
-                  version.id === selectedId ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft hover:bg-paper'
-                }`}
-              >
-                <span className="mono block text-[11.5px]">v{version.version_no}</span>
-                <span className="mt-0.5 block truncate text-[11.5px]">
-                  {version.label || '未命名版本'}
-                  {version.version_no === activeVersion ? ' · 当前' : ''}
-                </span>
-              </button>
-            ))}
+          <nav aria-label="版本与草稿列表" className="studio-scroll max-h-48 shrink-0 overflow-auto border-b border-line md:max-h-none md:w-[200px] md:border-b-0 md:border-r">
+            <section aria-label="版本列表">
+              <p className="sticky top-0 border-b border-line/60 bg-canvas px-3 py-1.5 text-[10.5px] font-medium text-ink-faint">
+                版本（{versions.length}）
+              </p>
+              {versions.length ? versions.map((version) => (
+                <button
+                  key={version.id}
+                  type="button"
+                  onClick={() => setSelectedId(version.id)}
+                  aria-current={version.id === selectedId ? 'true' : undefined}
+                  className={`block w-full border-b border-line/60 px-3 py-2 text-left transition-colors last:border-b-0 ${
+                    version.id === selectedId ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft hover:bg-paper'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <span className="mono text-[11.5px] font-medium">{version.tag ?? '未存为版本'}</span>
+                    {version.id === currentVersionId ? (
+                      <span className="rounded bg-brand-soft px-1 text-[10px] text-brand-ink">当前</span>
+                    ) : null}
+                    <span className={`rounded border px-1 text-[10px] ${version.on_mainline === false ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-line text-ink-faint'}`}>
+                      {version.on_mainline === false ? MAINLINE_LABELS.aside : MAINLINE_LABELS.main}
+                    </span>
+                  </span>
+                  <span className="mt-0.5 block truncate text-[11.5px]">
+                    {version.label || '未命名版本'}
+                    {version.change_kind ? ` · ${CHANGE_KIND_LABELS[version.change_kind] ?? version.change_kind}` : ''}
+                  </span>
+                  <span className="mono mt-0.5 block truncate text-[10.5px] text-ink-faint">
+                    {formatDateTime(version.created_at)} ·{' '}
+                    {version.acceptance_status ? (ACCEPTANCE_LABELS[version.acceptance_status] ?? version.acceptance_status) : '未验收'}
+                  </span>
+                </button>
+              )) : (
+                <p className="px-3 py-2 text-[11.5px] text-ink-faint">还没有存为版本的记录。</p>
+              )}
+            </section>
+            <section aria-label="草稿列表" className="border-t border-line">
+              <p className="sticky top-0 border-b border-line/60 bg-canvas px-3 py-1.5 text-[10.5px] font-medium text-ink-faint">
+                草稿（{drafts.length}）
+              </p>
+              <p className="px-3 pt-1.5 text-[10.5px] leading-[1.5] text-ink-faint">
+                每次生成或编辑提交留在这里，不占版本号。
+              </p>
+              {drafts.length ? drafts.map((draft) => (
+                <div key={draft.sha} className="border-b border-line/60 px-3 py-1.5 last:border-b-0">
+                  <span className="mono block truncate text-[11.5px] text-ink-soft">{draft.sha.slice(0, 7)}</span>
+                  <span className="mono mt-0.5 block truncate text-[10.5px] text-ink-faint">
+                    {formatDateTime(draft.committed_at)} · {draft.on_mainline ? '当前主线' : '旁支'}
+                  </span>
+                </div>
+              )) : (
+                <p className="px-3 py-2 text-[11.5px] text-ink-faint">还没有草稿提交。</p>
+              )}
+            </section>
           </nav>
 
           <div className="studio-scroll min-h-0 flex-1 overflow-auto p-4">
@@ -381,10 +436,10 @@ export function VersionHistoryDialog({
               <div className="space-y-4">
                 <div>
                   <p className="text-[14px] font-semibold text-ink">
-                    v{detail.version_no} · {detail.label || '未命名版本'}
+                    {detail.tag ?? '草稿'} · {detail.label || '未命名版本'}
                   </p>
                   <p className="mono mt-1 text-[11px] text-ink-faint">
-                    {detail.created_at ? new Date(detail.created_at).toLocaleString('zh-CN') : '创建时间未记录'}
+                    {formatDateTime(detail.created_at)}
                   </p>
                 </div>
 
@@ -400,8 +455,16 @@ export function VersionHistoryDialog({
                   </Field>
                   <Field label="上一版">
                     {detail.previous_version
-                      ? `v${detail.previous_version.version_no}${detail.previous_version.label ? ` · ${detail.previous_version.label}` : ''}`
+                      ? `${detail.previous_version.tag ?? '草稿'}${detail.previous_version.label ? ` · ${detail.previous_version.label}` : ''}`
                       : '无'}
+                  </Field>
+                  <Field label="位置">
+                    {detail.on_mainline === false ? '旁支（不在当前主线上，仍可恢复）' : '当前主线'}
+                  </Field>
+                  <Field label="验收状态">
+                    {detail.acceptance_status
+                      ? (ACCEPTANCE_LABELS[detail.acceptance_status] ?? detail.acceptance_status)
+                      : '未验收'}
                   </Field>
                 </dl>
 
@@ -462,7 +525,7 @@ export function VersionHistoryDialog({
                         )}
                       </div>
                       <p className="text-[11.5px] text-ink-faint">
-                        保留 {diff.kept_count} 项；对比基准 v{diff.previous_version_no}。
+                        保留 {diff.kept_count} 项；对比基准 {diff.previous_version_tag ?? '草稿'}。
                       </p>
                     </div>
                   ) : (
@@ -657,6 +720,26 @@ export function VersionHistoryDialog({
                     </div>
                   )}
                 </Field>
+
+                <details className="rounded border border-line bg-paper px-3 py-2">
+                  <summary className="cursor-pointer text-[11.5px] font-medium text-ink-faint">
+                    技术信息（仅排查用）
+                  </summary>
+                  <dl className="mt-2 grid gap-1.5 text-[11.5px] text-ink-soft">
+                    <div className="flex gap-2">
+                      <dt className="shrink-0 text-ink-faint">版本标识</dt>
+                      <dd className="mono">{detail.tag ?? '无（草稿，尚未存为版本）'}</dd>
+                    </div>
+                    <div className="flex gap-2">
+                      <dt className="shrink-0 text-ink-faint">内部行号（仅内部排序，仅供排查）</dt>
+                      <dd className="mono">{detail.internal_version_no ?? '未记录'}</dd>
+                    </div>
+                    <div className="flex gap-2">
+                      <dt className="shrink-0 text-ink-faint">版本记录 id</dt>
+                      <dd className="mono">{detail.id}</dd>
+                    </div>
+                  </dl>
+                </details>
               </div>
             )}
           </div>
@@ -664,9 +747,11 @@ export function VersionHistoryDialog({
 
         <footer className="flex h-12 shrink-0 items-center gap-2 border-t border-line px-3">
           {isActive ? (
-            <span className="text-[11.5px] text-ink-faint">这已是当前版本</span>
+            <span className="text-[11.5px] text-ink-faint">这已是当前内容</span>
           ) : (
-            <span className="text-[11.5px] text-ink-faint">恢复会把该版本写回项目当前页。</span>
+            <span className="text-[11.5px] text-ink-faint">
+              恢复只切换项目内容与指针，并记录恢复前的指针；之后可再恢复回去。
+            </span>
           )}
           <button
             type="button"
@@ -674,12 +759,16 @@ export function VersionHistoryDialog({
             onClick={() => {
               if (detail && !isActive) onRestore({
                 id: detail.id,
-                version_no: detail.version_no,
+                internal_version_no: detail.internal_version_no,
                 label: detail.label,
                 created_at: detail.created_at,
+                acceptance_status: detail.acceptance_status,
+                tag: detail.tag,
+                change_kind: detail.change_kind,
+                on_mainline: detail.on_mainline,
               });
             }}
-            className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-md bg-brand px-3 text-[12px] font-medium text-white transition-opacity disabled:opacity-40"
+            className="ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-brand px-3 text-[12px] font-medium text-white transition-opacity disabled:opacity-40"
           >
             <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.9} />
             恢复此版本

@@ -124,7 +124,7 @@ export function ProjectRail({
                       </span>
                       <span className="mono block text-[10.5px] leading-4 text-ink-faint">
                         {project.version_count > 0
-                          ? `v${project.current_version ?? project.version_count} · ${project.version_count} 个版本`
+                          ? `${project.current_version_tag ?? '草稿'} · ${project.version_count} 个版本`
                           : '草稿'}
                       </span>
                     </span>

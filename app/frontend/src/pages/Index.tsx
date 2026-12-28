@@ -12,7 +12,7 @@ import { ToolConfirmationCard } from '@/components/studio/ToolConfirmationCard';
 import { VersionHistoryDialog } from '@/components/studio/VersionHistoryDialog';
 import { useBuildTerminal } from '@/hooks/useBuildTerminal';
 import { StudioOperation } from '@/lib/studio-operation';
-import { describeError, readAcceptanceFailure, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
+import { describeError, readAcceptanceFailure, readPendingConfirmation, studioApi, type BuildResponse, type ChangePayload, type DraftCommit, type GenerationMode, type ModelOption, type OutlinePayload, type PendingConfirmation, type PlanPayload, type ProjectDetail, type ProjectSummary, type QuestionAnswerResponse, type StudioMessage, type VersionSummary } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 
 const SUGGESTIONS = ['一个记录每日饮水量的追踪器，带进度环', '团队任务看板，支持新增、拖动状态、筛选', '个人记账本，按分类统计月度支出', '读书笔记库，支持标签和搜索'];
@@ -30,7 +30,7 @@ const confirmPendingChange = (pending: PendingConfirmation): boolean => {
     );
   }
   const labels = (pending.removed ?? []).filter(Boolean).join('、') || '未说明的功能';
-  return window.confirm(`本次变更会移除未在需求中明确说明的功能：${labels}。确认继续发布新版本？`);
+  return window.confirm(`本次变更会移除未在需求中明确说明的功能：${labels}。确认继续保存本次修改？`);
 };
 
 /** Phase 19：验收未执行或无可执行断言时，必须由用户显式确认，且不记为“验收通过”。 */
@@ -40,7 +40,7 @@ const confirmAcceptance = (status: 'unverified' | 'not_applicable'): boolean => 
     status === 'not_applicable'
       ? '本次改动没有可执行的行为可以验收。'
       : '行为验收未能执行（预览或验收环境不可用）。';
-  return window.confirm(`${reason}新版本将标记为「未验收」并设为当前版本，是否继续？`);
+  return window.confirm(`${reason}当前内容将标记为「未验收」，是否继续？`);
 };
 
 export default function StudioPage() {
@@ -48,7 +48,11 @@ export default function StudioPage() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectSummary | null>(null);
   const [messages, setMessages] = useState<StudioMessage[]>([]);
+  // 版本列表只含已显式“存为版本”的 tag；草稿提交走独立的 drafts 列表。
   const [versions, setVersions] = useState<VersionSummary[]>([]);
+  const [drafts, setDrafts] = useState<DraftCommit[]>([]);
+  // 当前指针指向的版本行；没有 tag 表示当前内容仍是草稿，可“存为版本”。
+  const [currentVersion, setCurrentVersion] = useState<VersionSummary | null>(null);
   const [artifactHtml, setArtifactHtml] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [activeVersion, setActiveVersion] = useState<number | null>(null);
@@ -84,17 +88,27 @@ export default function StudioPage() {
     setActiveProject(project);
     setProjects(previous => [project, ...previous.filter(item => item.id !== project.id)]);
   };
-  const applyDetail = (detail: ProjectDetail) => {
+  /** 草稿与版本分两次取：版本只含 tag，草稿只含提交，两者不共用编号。 */
+  const loadVersionLists = async (projectId: number) => {
+    const [versionList, draftList] = await Promise.all([
+      studioApi.listVersions(projectId),
+      studioApi.listDrafts(projectId),
+    ]);
+    setVersions(versionList.versions);
+    setDrafts(draftList.drafts);
+  };
+  const applyDetail = async (detail: ProjectDetail) => {
     updateSummary(detail.project);
     setMessages(detail.messages);
-    setVersions(detail.versions);
     setArtifactHtml(detail.current_artifact ?? null);
     setPreviewUrl(null);
     setActiveVersion(detail.project.current_version ?? null);
+    setCurrentVersion(detail.versions.find(item => item.internal_version_no === detail.project.current_version) ?? null);
     setEditing(false);
     setVersionsOpen(false);
     setChangeIntent('auto');
     setConfirmTick(tick => tick + 1);
+    await loadVersionLists(detail.project.id);
   };
 
   useEffect(() => {
@@ -112,14 +126,14 @@ export default function StudioPage() {
 
   const startNewProject = () => {
     if (operation.busy) return;
-    setActiveProject(null); setMessages([]); setVersions([]); setArtifactHtml(null); setPreviewUrl(null);
+    setActiveProject(null); setMessages([]); setVersions([]); setDrafts([]); setCurrentVersion(null); setArtifactHtml(null); setPreviewUrl(null);
     setActiveVersion(null); setError(null); setMobileTab('chat'); setDrawer(false); setChangeIntent('auto');
     terminal.reset();
   };
   const openProject = (project: ProjectSummary) => operation.run(async () => {
     setStageLabel('正在读取项目…');
     try {
-      applyDetail(await studioApi.getProject(project.id));
+      await applyDetail(await studioApi.getProject(project.id));
       setDrawer(false);
       void terminal.loadLatest(project.id);
     }
@@ -131,7 +145,7 @@ export default function StudioPage() {
       await studioApi.deleteProject(project.id);
       setProjects(previous => previous.filter(item => item.id !== project.id));
       if (activeProject?.id === project.id) {
-        setActiveProject(null); setMessages([]); setVersions([]); setArtifactHtml(null); setPreviewUrl(null); setActiveVersion(null);
+        setActiveProject(null); setMessages([]); setVersions([]); setDrafts([]); setCurrentVersion(null); setArtifactHtml(null); setPreviewUrl(null); setActiveVersion(null);
         terminal.reset();
       }
     } finally { setStageLabel(''); }
@@ -190,12 +204,11 @@ export default function StudioPage() {
         }
         const buildId = await terminal.begin(project.id);
         terminal.watch(project.id, buildId);
-        const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
         await studioApi.plan(project.id, text, selectedProfile, buildId, {
-          base_version_id: baseVersion?.id,
+          base_version_id: currentVersion?.id,
           change_kind: changeIntent === 'auto' ? undefined : changeIntent,
         });
-        applyDetail(await studioApi.getProject(project.id));
+        await applyDetail(await studioApi.getProject(project.id));
       } finally { setStageLabel(''); }
     });
   };
@@ -249,7 +262,7 @@ export default function StudioPage() {
         }
       }
     }
-    setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存新版本并重跑预览…');
+    setStageLabel(params.html ? '正在保存编辑并重跑预览…' : '正在保存修改并重跑预览…');
     const payload: ChangePayload = {
       requirement: params.requirement,
       plan_summary: params.planSummary,
@@ -278,7 +291,7 @@ export default function StudioPage() {
           confirmAcceptance(acceptance.status)
         ) {
           payload.confirm_acceptance = true;
-          setStageLabel('正在按确认结果发布未验收版本…');
+          setStageLabel('正在按确认结果保存未验收内容…');
           continue;
         }
         const pending = readPendingConfirmation(failure);
@@ -289,7 +302,7 @@ export default function StudioPage() {
           setStageLabel('正在按确认结果整页重做页面…');
         } else {
           payload.confirm_feature_removal = true;
-          setStageLabel('正在按确认结果发布新版本…');
+          setStageLabel('正在按确认结果保存修改…');
         }
       }
     }
@@ -301,7 +314,7 @@ export default function StudioPage() {
     if (operation.busy || !plan || !req || !activeProject || message.meta.approved) return;
     const projectId = activeProject.id;
     const selectedProfile = profile;
-    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    const baseVersion = currentVersion;
     const generationMode: GenerationMode | undefined = changeIntent === 'auto' ? undefined : changeIntent;
     const revisionNote = changeIntent === 'revision' ? req : undefined;
     let built: BuildResponse | null = null;
@@ -321,8 +334,8 @@ export default function StudioPage() {
           });
         }
         updateSummary(built.project);
-        setArtifactHtml(built.artifact_html); setActiveVersion(built.version.version_no);
-        applyDetail(await studioApi.getProject(projectId));
+        setArtifactHtml(built.artifact_html); setActiveVersion(built.version.internal_version_no ?? null);
+        await applyDetail(await studioApi.getProject(projectId));
         // applyDetail 会按“刚打开项目”的语义清空预览地址，构建成功后必须再写回。
         setPreviewUrl(built.preview_url ?? null);
         setMobileTab('preview');
@@ -334,7 +347,7 @@ export default function StudioPage() {
     if (operation.busy || !activeProject) return;
     const projectId = activeProject.id;
     const selectedProfile = profile;
-    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    const baseVersion = currentVersion;
     let answered: QuestionAnswerResponse | null = null;
     void operation.run(async () => {
       setStageLabel('正在整理补充信息并重新生成计划…');
@@ -352,13 +365,13 @@ export default function StudioPage() {
           base_version_id: baseVersion?.id,
           change_kind: changeIntent === 'auto' ? undefined : changeIntent,
         });
-        applyDetail(await studioApi.getProject(projectId));
+        await applyDetail(await studioApi.getProject(projectId));
       } finally { setStageLabel(''); }
     });
   };
 
   const restoreVersion = (version: VersionSummary) => {
-    if (!activeProject || operation.busy || version.version_no === activeVersion) return;
+    if (!activeProject || operation.busy || version.id === currentVersion?.id) return;
     const projectId = activeProject.id;
     let restored = false;
     void operation.run(async () => {
@@ -371,12 +384,31 @@ export default function StudioPage() {
           // 已恢复但网页尚未读到，清除旧预览，避免把旧网页标为当前版。
           setArtifactHtml(null); setPreviewUrl(null);
         }
-        const detail = await studioApi.getVersion(version.id);
-        setArtifactHtml(detail.artifact_html ?? null); setPreviewUrl(null); setActiveVersion(detail.version_no);
-        applyDetail(await studioApi.getProject(projectId));
+        const detail = await studioApi.getVersion(version.id, projectId);
+        setArtifactHtml(detail.artifact_html ?? null); setPreviewUrl(null);
+        await applyDetail(await studioApi.getProject(projectId));
       } catch (failure) {
-        if (restored) throw new Error(`已恢复到v${version.version_no}，但读取页面失败；重试仅重新读取。${describeError(failure)}`);
+        // 用户可见文案只写 tag（草稿写“草稿”），不暴露内部行号。
+        if (restored) throw new Error(`已恢复到 ${version.tag ?? '草稿'}，但读取页面失败；重试仅重新读取。${describeError(failure)}`);
         throw failure;
+      } finally { setStageLabel(''); }
+    });
+  };
+
+  /** 把当前草稿显式存为版本；无 tag 的当前行才可存。 */
+  const saveCurrentVersion = () => {
+    if (!activeProject || !currentVersion || currentVersion.tag || operation.busy) return;
+    const projectId = activeProject.id;
+    const versionId = currentVersion.id;
+    void operation.run(async () => {
+      setStageLabel('正在把当前草稿存为版本…');
+      try {
+        await studioApi.saveVersion(versionId, projectId);
+        const detail = await studioApi.getProject(projectId);
+        updateSummary(detail.project);
+        setActiveVersion(detail.project.current_version ?? null);
+        setCurrentVersion(detail.versions.find(item => item.internal_version_no === detail.project.current_version) ?? null);
+        await loadVersionLists(projectId);
       } finally { setStageLabel(''); }
     });
   };
@@ -387,11 +419,10 @@ export default function StudioPage() {
 
   const submitRevision = () => {
     const note = revision.trim();
-    if (!note || operation.busy || !activeProject || activeVersion == null || models.length === 0) return;
+    if (!note || operation.busy || !activeProject || !currentVersion || models.length === 0) return;
     const projectId = activeProject.id;
     const selectedProfile = profile;
-    const baseVersion = versions.find(item => item.version_no === activeVersion);
-    if (!baseVersion) return;
+    const baseVersion = currentVersion;
     let built: BuildResponse | null = null;
     void operation.run(async () => {
       setBuilding(true);
@@ -408,8 +439,8 @@ export default function StudioPage() {
           });
         }
         updateSummary(built.project);
-        setArtifactHtml(built.artifact_html); setActiveVersion(built.version.version_no);
-        applyDetail(await studioApi.getProject(projectId));
+        setArtifactHtml(built.artifact_html); setActiveVersion(built.version.internal_version_no ?? null);
+        await applyDetail(await studioApi.getProject(projectId));
         // 同上：详情刷新不得覆盖本次构建刚取得的沙箱预览地址。
         setPreviewUrl(built.preview_url ?? null);
         setRevision('');
@@ -421,7 +452,7 @@ export default function StudioPage() {
   const submitEdit = (html: string, note: string) => {
     if (operation.busy || !activeProject) return;
     const projectId = activeProject.id;
-    const baseVersion = activeVersion != null ? versions.find(item => item.version_no === activeVersion) : undefined;
+    const baseVersion = currentVersion;
     let built: BuildResponse | null = null;
     void operation.run(async () => {
       setBuilding(true);
@@ -440,9 +471,9 @@ export default function StudioPage() {
         }
         updateSummary(built.project);
         setArtifactHtml(built.artifact_html);
-        setActiveVersion(built.version.version_no);
+        setActiveVersion(built.version.internal_version_no ?? null);
         setEditing(false);
-        applyDetail(await studioApi.getProject(projectId));
+        await applyDetail(await studioApi.getProject(projectId));
         setPreviewUrl(built.preview_url ?? null);
         setMobileTab('preview');
       } finally { setBuilding(false); setStageLabel(''); }
@@ -458,7 +489,7 @@ export default function StudioPage() {
     <main className="flex min-w-0 flex-1 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-4">
         <button aria-label="打开项目列表" disabled={busy} onClick={() => setDrawer(true)} className="p-2 md:hidden"><Menu size={18} /></button>
-        <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `v${activeProject.current_version ?? 0} · ${activeProject.version_count} 个版本` : '共享工作台'}</p></div>
+        <div className="min-w-0"><h1 className="truncate text-sm font-semibold text-ink">{activeProject?.name || '新的原型'}</h1><p className="mono text-[10.5px] text-ink-soft">{activeProject ? `${activeProject.current_version_tag ?? '草稿'} · ${versions.length} 个版本 · ${drafts.length} 份草稿` : '共享工作台'}</p></div>
         <div className="ml-auto flex gap-1 lg:hidden">{(['chat', 'preview'] as const).map(tab => <button key={tab} disabled={busy} onClick={() => setMobileTab(tab)} className={cn('rounded px-2 py-1 text-xs', mobileTab === tab ? 'bg-brand-soft text-brand-ink' : 'text-ink-soft')}>{tab === 'chat' ? '对话' : '预览'}</button>)}</div>
       </header>
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -471,7 +502,7 @@ export default function StudioPage() {
               <p className="mt-3 text-sm leading-7 text-ink-soft">
                 {models.length === 0
                   ? '请先在设置中添加自己的 API Key。添加前输入框不可用，只能查看已有项目。'
-                  : '生成会调用你配置的 API。每次成功构建会保存为独立历史版本。'}
+                  : '生成会调用你配置的 API。生成和编辑先落在草稿，点“存为版本”后才进入版本列表。'}
               </p>
               {models.length === 0 && (
                 <button
@@ -495,7 +526,7 @@ export default function StudioPage() {
               if (!activeProject) return;
               setStageLabel('正在刷新继续生成的结果…');
               try {
-                applyDetail(await studioApi.getProject(activeProject.id));
+                await applyDetail(await studioApi.getProject(activeProject.id));
               } finally { setStageLabel(''); }
             })}
           />
@@ -508,12 +539,12 @@ export default function StudioPage() {
               onCompleted={() => operation.run(async () => {
                 setStageLabel('正在刷新恢复结果…');
                 try {
-                  applyDetail(await studioApi.getProject(activeProject.id));
+                  await applyDetail(await studioApi.getProject(activeProject.id));
                 } finally { setStageLabel(''); }
               })}
             />
           )}
-          {activeProject && activeVersion != null && (
+          {activeProject && currentVersion && (
             <div className="border-t border-line bg-paper px-4 py-2">
               <div className="mx-auto flex w-full max-w-[720px] items-center gap-2">
                 <input
@@ -531,7 +562,7 @@ export default function StudioPage() {
                   disabled={!revision.trim() || busy || models.length === 0}
                   className="inline-flex h-9 shrink-0 items-center rounded-md bg-brand px-3 text-[12.5px] font-medium text-white transition-colors hover:bg-[#A93A0A] disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  生成新版本
+                  生成修改
                 </button>
               </div>
             </div>
@@ -547,17 +578,17 @@ export default function StudioPage() {
             profile={profile}
             onProfileChange={value => { if (!operation.busy) setProfile(value); }}
             suggestions={!messages.length && models.length > 0 ? SUGGESTIONS : []}
-            hint={models.length === 0 ? '添加 API Key 后才能输入并生成。' : activeProject && activeVersion != null ? '自动判断会保留当前成品；也可显式选择新增功能或修改当前成品。' : '先取得计划，确认后保存 HTML 与版本。'}
+            hint={models.length === 0 ? '添加 API Key 后才能输入并生成。' : activeProject && currentVersion ? '自动判断会保留当前成品；也可显式选择新增功能或修改当前成品。生成的修改先落在草稿，存为版本后才进入版本列表。' : '先取得计划，确认后保存 HTML 与草稿。'}
             changeIntent={changeIntent}
             onChangeIntent={value => { if (!operation.busy) setChangeIntent(value); }}
-            showChangeIntent={Boolean(activeProject && activeVersion != null)}
+            showChangeIntent={Boolean(activeProject && currentVersion)}
           />
         </section>
         <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden lg:flex', mobileTab === 'preview' ? 'flex' : 'hidden')}>
           {editing && artifactHtml ? (
             <ArtifactEditor initialHtml={artifactHtml} busy={busy} readOnly={busy} onSave={submitEdit} onCancel={() => setEditing(false)} />
           ) : (
-            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} activeVersion={activeVersion} onRestore={restoreVersion} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} onShowVersions={() => setVersionsOpen(true)} />
+            <ArtifactPreview html={artifactHtml} previewUrl={previewUrl} title={activeProject?.name || '原型'} busy={busy} stageLabel={stageLabel} versions={versions} currentVersion={currentVersion} activeVersion={activeVersion} hasHistory={versions.length > 0 || drafts.length > 0} onRestore={restoreVersion} onSaveVersion={activeProject ? saveCurrentVersion : undefined} restoring={busy} onAction={action => operation.run(action)} onEdit={() => setEditing(true)} onShowVersions={() => setVersionsOpen(true)} />
           )}
         </div>
       </div>
@@ -565,7 +596,8 @@ export default function StudioPage() {
         open={versionsOpen}
         projectId={activeProject?.id ?? 0}
         versions={versions}
-        activeVersion={activeVersion}
+        drafts={drafts}
+        currentVersionId={currentVersion?.id ?? null}
         busy={busy}
         onClose={() => setVersionsOpen(false)}
         onRestore={version => { setVersionsOpen(false); restoreVersion(version); }}
@@ -574,13 +606,14 @@ export default function StudioPage() {
           if (!projectId) return;
           void operation.run(async () => {
             setStageLabel('正在刷新项目版本…');
-            try { applyDetail(await studioApi.getProject(projectId)); }
+            try { await applyDetail(await studioApi.getProject(projectId)); }
             finally { setStageLabel(''); }
           });
         }}
         onManualFix={detail => {
           setArtifactHtml(detail.artifact_html ?? null);
-          setActiveVersion(detail.version_no);
+          setCurrentVersion(detail);
+          setActiveVersion(detail.internal_version_no ?? null);
           setPreviewUrl(null);
           setVersionsOpen(false);
           setEditing(true);
@@ -604,7 +637,7 @@ export default function StudioPage() {
                 removeAssertionIds: assertionIds,
                 confirmAssertionRemoval: true,
               });
-              applyDetail(await studioApi.getProject(projectId));
+              await applyDetail(await studioApi.getProject(projectId));
             } finally { setStageLabel(''); }
           });
         }}

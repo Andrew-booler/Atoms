@@ -10,9 +10,16 @@ interface ArtifactPreviewProps {
   title: string;
   busy: boolean;
   stageLabel: string;
+  /** 已显式“存为版本”的版本列表；草稿不出现在这里。 */
   versions: VersionSummary[];
+  /** 当前指针指向的版本行；无 tag 表示当前内容仍是草稿。 */
+  currentVersion?: VersionSummary | null;
   activeVersion?: number | null;
+  /** 是否展示历史入口（有版本或有草稿时为 true）。 */
+  hasHistory?: boolean;
   onRestore: (version: VersionSummary) => void;
+  /** 把当前草稿显式存为版本；无草稿可存时按钮禁用。 */
+  onSaveVersion?: () => void;
   restoring: boolean;
   onAction: (action: () => Promise<void>) => Promise<void>;
   onEdit: () => void;
@@ -28,8 +35,11 @@ export function ArtifactPreview({
   busy,
   stageLabel,
   versions,
+  currentVersion,
   activeVersion,
+  hasHistory,
   onRestore,
+  onSaveVersion,
   restoring,
   onAction,
   onEdit,
@@ -38,6 +48,10 @@ export function ArtifactPreview({
   const [viewport, setViewport] = useState<Viewport>('desktop');
   const [reloadKey, setReloadKey] = useState(0);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  // 用户可见的版本标识只认 tag；当前指针指向草稿时下拉显示占位文案。
+  const currentTag = currentVersion?.tag ?? '';
+  const canSaveVersion = Boolean(currentVersion && !currentVersion.tag);
+  const showHistory = hasHistory ?? versions.length > 0;
 
   const document_ = useMemo(() => {
     if (!html) return '';
@@ -69,7 +83,7 @@ export function ArtifactPreview({
         </span>
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {versions.length > 0 && onShowVersions && (
+          {showHistory && onShowVersions && (
             <button
               type="button"
               aria-label="版本详情"
@@ -83,23 +97,34 @@ export function ArtifactPreview({
           {versions.length > 0 && (
             <select
               aria-label="选择版本"
-              value={activeVersion ?? ''}
+              value={currentTag}
               onChange={(event) => {
-                const picked = versions.find(
-                  (item) => String(item.version_no) === event.target.value
-                );
+                const picked = versions.find((item) => item.tag === event.target.value);
                 if (picked) onRestore(picked);
               }}
               disabled={restoring || busy}
               className="mono h-7 max-w-[96px] rounded-md border border-line-strong bg-paper px-1.5 text-[11px] text-ink-soft outline-none transition-colors hover:border-ink-faint disabled:opacity-50 sm:max-w-[150px]"
             >
+              {currentTag ? null : <option value="">草稿（未存为版本）</option>}
               {versions.map((version) => (
-                <option key={version.id} value={version.version_no}>
-                  v{version.version_no}
-                  {version.version_no === activeVersion ? ' · 当前' : ''}
+                <option key={version.id} value={version.tag ?? ''}>
+                  {version.tag ?? '未存为版本'}
+                  {version.id === currentVersion?.id ? ' · 当前' : ''}
+                  {version.on_mainline === false ? ' · 旁支' : ''}
                 </option>
               ))}
             </select>
+          )}
+          {onSaveVersion && (
+            <button
+              type="button"
+              onClick={onSaveVersion}
+              disabled={!canSaveVersion || restoring || busy}
+              title={canSaveVersion ? '把当前草稿存为不可变版本' : '当前没有可存为版本的草稿'}
+              className="inline-flex h-7 shrink-0 items-center rounded-md border border-brand px-2 text-[11.5px] font-medium text-brand-ink transition-colors hover:bg-brand-soft disabled:cursor-not-allowed disabled:border-line disabled:text-ink-faint disabled:opacity-60"
+            >
+              存为版本
+            </button>
           )}
 
           <div
