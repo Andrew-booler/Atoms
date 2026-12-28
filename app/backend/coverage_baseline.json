@@ -15,6 +15,10 @@
     "branches": 100,
     "lines": 100
   },
+  "core/request_id.py": {
+    "branches": 100,
+    "lines": 100
+  },
   "core/workspace.py": {
     "branches": 83,
     "lines": 91
@@ -134,6 +138,10 @@
   "services/agent_tool_calling.py": {
     "branches": 79,
     "lines": 85
+  },
+  "services/ai_call_archive.py": {
+    "branches": 90,
+    "lines": 94
   },
   "services/ai_usage.py": {
     "branches": 88,
