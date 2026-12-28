@@ -65,6 +65,10 @@ async def test_version_cards_list_only_tagged_versions_and_keep_drafts_separate(
     assert "version_no" not in card and "confirmed_no" not in card
     assert card["internal_version_no"] == first["version"]["internal_version_no"]
 
+    # 版本数只计已存为版本：此时有两条版本行（一条已存、一条仍是草稿），摘要计数应为 1。
+    detail = (await client.get(f"{API}/projects/{project_id}")).json()
+    assert detail["project"]["version_count"] == 1
+
     # 第二条仍是草稿：不进版本卡列表，草稿列表条数不变。
     assert second["version"]["tag"] is None
     drafts_after = await client.get(f"{API}/projects/{project_id}/drafts")

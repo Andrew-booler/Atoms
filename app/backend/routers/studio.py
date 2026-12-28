@@ -386,10 +386,12 @@ async def _current_version_tag(db: AsyncSession, project: Projects) -> Optional[
 
 
 async def _summary(db: AsyncSession, project: Projects) -> ProjectSummary:
+    # 版本数只计已存为版本（有 tag）的记录；草稿单独走 /drafts，不混进版本口径（ADR-0054）。
     count = await db.scalar(
         select(func.count(Studio_versions.id)).where(
             Studio_versions.project_id == project.id,
             Studio_versions.user_id == project.user_id,
+            Studio_versions.tag.is_not(None),
         )
     )
     return ProjectSummary(
