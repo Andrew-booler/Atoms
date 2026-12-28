@@ -54,6 +54,7 @@ const project: ProjectSummary = {
   id: 101,
   name: '演示项目',
   current_version: 2,
+  current_version_tag: 'v2',
   version_count: 2,
 };
 const draftProject: ProjectSummary = { id: 102, name: '草稿项目', version_count: 0 };
@@ -660,13 +661,14 @@ describe('预览', () => {
 
 describe('版本', () => {
   const versions: VersionSummary[] = [
-    { id: 202, version_no: 2 },
-    { id: 201, version_no: 1 },
+    { id: 202, internal_version_no: 2, tag: 'v2', label: '加夜间模式', change_kind: 'feature', on_mainline: true },
+    { id: 201, internal_version_no: 1, tag: 'v1', label: '第一版', change_kind: 'initial', on_mainline: true },
   ];
   const detail: VersionDetail = {
     id: 202,
     project_id: 101,
-    version_no: 2,
+    internal_version_no: 2,
+    tag: 'v2',
     label: '加夜间模式',
     artifact_html: html,
     change_kind: 'feature',
@@ -685,27 +687,28 @@ describe('版本', () => {
       ],
     },
     feature_snapshot_status: 'stored',
-    previous_version: { id: 201, version_no: 1, label: '第一版' },
+    previous_version: { id: 201, internal_version_no: 1, tag: 'v1', label: '第一版' },
     feature_diff: {
       previous_version_id: 201,
-      previous_version_no: 1,
+      previous_version_tag: 'v1',
       added: [{ key: 'night', label: '夜间模式' }],
       removed: [{ key: 'export', label: '导出报表' }],
       kept_count: 1,
       renamed: [],
     },
     feature_diff_reason: null,
+    on_mainline: true,
   };
 
-  it('版本-单元-01：序号与记录id分离', () => {
-    render(<ArtifactPreview {...previewProps({ html, activeVersion: 1, versions })} />);
+  it('版本-单元-01：标签与记录id分离', () => {
+    render(<ArtifactPreview {...previewProps({ html, currentVersion: versions[0], activeVersion: 2, versions })} />);
 
     const select = screen.getByLabelText('选择版本') as HTMLSelectElement;
-    expect(select).toHaveValue('1');
+    expect(select).toHaveValue('v2');
     expect(select.options).toHaveLength(2);
-    expect(select.options[0].text).toContain('v2');
-    expect(select.options[1].text).toContain('v1 · 当前');
-    expect(select.textContent).not.toContain('v201');
+    expect(select.options[0].text).toContain('v2 · 当前');
+    expect(select.options[1].text).toContain('v1');
+    expect(select.textContent).not.toContain('202');
   });
 
   it('版本-单元-02：无版本不显示选择器及执行中禁用', async () => {
@@ -716,12 +719,12 @@ describe('版本', () => {
 
     const onRestore = vi.fn();
     const view = render(
-      <ArtifactPreview {...previewProps({ html, busy: true, versions, onRestore })} />
+      <ArtifactPreview {...previewProps({ html, busy: true, versions, currentVersion: versions[1], onRestore })} />
     );
     expect(screen.getByLabelText('选择版本')).toBeDisabled();
-    view.rerender(<ArtifactPreview {...previewProps({ html, versions, onRestore })} />);
+    view.rerender(<ArtifactPreview {...previewProps({ html, versions, currentVersion: versions[1], onRestore })} />);
 
-    await user.selectOptions(screen.getByLabelText('选择版本'), '2');
+    await user.selectOptions(screen.getByLabelText('选择版本'), 'v2');
     expect(onRestore).toHaveBeenCalledWith(versions[0]);
   });
 
@@ -755,7 +758,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={loadDetail}
@@ -786,7 +789,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={loadDetail}
@@ -809,7 +812,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={null}
+        currentVersionId={null}
         onClose={vi.fn()}
         onRestore={onRestore}
         loadDetail={loadDetail}
@@ -821,9 +824,13 @@ describe('版本', () => {
     await user.click(screen.getByRole('button', { name: '恢复此版本' }));
     expect(onRestore).toHaveBeenCalledWith({
       id: 202,
-      version_no: 2,
+      internal_version_no: 2,
       label: '加夜间模式',
       created_at: undefined,
+      acceptance_status: undefined,
+      tag: 'v2',
+      change_kind: 'feature',
+      on_mainline: true,
     });
   });
 
@@ -865,7 +872,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -889,8 +896,8 @@ describe('版本', () => {
       id: 1,
       action: 'risk_publish',
       version_id: 202,
-      version_no: 2,
-      project_current_version: 2,
+      version_tag: 'v2',
+      project_current_version_tag: 'v2',
     });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     const report: AcceptanceReport = {
@@ -923,7 +930,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         onRiskPublished={onRiskPublished}
@@ -977,7 +984,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -1011,7 +1018,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -1019,7 +1026,7 @@ describe('版本', () => {
       />
     );
 
-    expect(await screen.findByText('未验收')).toBeInTheDocument();
+    expect((await screen.findAllByText('未验收')).length).toBeGreaterThan(0);
     expect(screen.getByText(/本次没有执行断言/)).toBeInTheDocument();
     expect(screen.queryByText('验收通过')).toBeNull();
   });
@@ -1071,7 +1078,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -1137,7 +1144,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -1188,7 +1195,7 @@ describe('版本', () => {
         open
         projectId={101}
         versions={versions}
-        activeVersion={2}
+        currentVersionId={202}
         onClose={vi.fn()}
         onRestore={vi.fn()}
         loadDetail={vi.fn().mockResolvedValue(detail)}
@@ -1204,6 +1211,81 @@ describe('版本', () => {
 
     await user.click(screen.getByRole('button', { name: '确认删除并重新验收' }));
     expect(onRemove).toHaveBeenCalledWith(detail, ['tiles_count']);
+  });
+
+  it('版本-单元-15：版本与草稿分段展示且不共用编号', async () => {
+    const drafts = [
+      { sha: 'abcdef1234567890', parent_sha: null, committed_at: '2026-12-28T10:00:00Z', on_mainline: true },
+    ];
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        drafts={drafts}
+        currentVersionId={202}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(detail)}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
+      />
+    );
+
+    expect(await screen.findByText('版本（2）')).toBeInTheDocument();
+    expect(screen.getByText('草稿（1）')).toBeInTheDocument();
+    // 草稿只显示提交摘要，不参与版本编号。
+    expect(screen.getByText('abcdef1')).toBeInTheDocument();
+    expect(screen.queryByText('v3')).toBeNull();
+    expect(screen.getByText(/每次生成或编辑提交留在这里/)).toBeInTheDocument();
+  });
+
+  it('版本-单元-16：存为版本按钮反映当前有无可存内容', async () => {
+    const user = userEvent.setup();
+    const onSaveVersion = vi.fn();
+    const draftVersion: VersionSummary = { id: 303, internal_version_no: 3, tag: null, label: '未存草稿' };
+    const view = render(
+      <ArtifactPreview
+        {...previewProps({ html, versions, currentVersion: draftVersion, onSaveVersion })}
+      />
+    );
+
+    const save = screen.getByRole('button', { name: '存为版本' });
+    expect(save).toBeEnabled();
+    expect(screen.getByLabelText('选择版本')).toHaveValue('');
+    expect(screen.getByText('草稿（未存为版本）')).toBeInTheDocument();
+    await user.click(save);
+    expect(onSaveVersion).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <ArtifactPreview
+        {...previewProps({ html, versions, currentVersion: versions[0], onSaveVersion })}
+      />
+    );
+    expect(screen.getByRole('button', { name: '存为版本' })).toBeDisabled();
+    expect(screen.getByLabelText('选择版本')).toHaveValue('v2');
+  });
+
+  it('版本-单元-17：内部行号只出现在技术信息折叠区', async () => {
+    const technical: VersionDetail = { ...detail, internal_version_no: 42, tag: 'v5' };
+    render(
+      <VersionHistoryDialog
+        open
+        projectId={101}
+        versions={versions}
+        currentVersionId={202}
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        loadDetail={vi.fn().mockResolvedValue(technical)}
+        loadAcceptance={vi.fn().mockResolvedValue([])}
+      />
+    );
+
+    expect(await screen.findByText('v5 · 加夜间模式')).toBeInTheDocument();
+    expect(screen.getByText('技术信息（仅排查用）')).toBeInTheDocument();
+    expect(screen.getByText('内部行号（仅内部排序，仅供排查）')).toBeInTheDocument();
+    // 主界面不出现内部行号，只在折叠的技术信息里。
+    expect(screen.queryByText('v42')).toBeNull();
+    expect(screen.getByText('42')).toBeInTheDocument();
   });
 });
 
